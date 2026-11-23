@@ -254,6 +254,50 @@ async def test_probes_are_listed_and_switched(ansible):
     assert "ngap is not started or stopped by the controller" in await error(server, "stop_metric", metric="ngap")
 
 
+async def test_every_change_is_recorded_with_the_state_before_and_after(ansible, tmp_path):
+    monitoring = manager(profile(metrics=SESSION))
+    await monitoring.deploy(quiet=True)
+    tools = NadorTools(monitoring, runs=tmp_path)
+    server = build_server(tools)
+    await call(server, "stop_metric", metric="rtt")
+    await error(server, "remove_metric", metric="ngap")
+    changes = (await call(server, "list_changes"))["changes"]
+    stop, failed = changes
+    assert stop["tool"] == "stop_metric"
+    assert stop["arguments"] == {"metric": "rtt"}
+    assert (stop["before"]["running"], stop["after"]["running"]) == (True, False)
+    assert stop["after"]["options"]["on_demand"] is True
+    assert failed["error"] == "ngap is not deployed"
+    assert "after" not in failed
+    logged = [json.loads(line) for line in (tmp_path / "nador_changes.jsonl").read_text().splitlines()]
+    assert logged == changes
+    assert json.loads(await resource(server, "nador://changes"))["count"] == 2
+    lines = [line[9:] for line in mcp_server.RunningServer(None, None, "", tools).changes().splitlines()]
+    assert lines == ["stop_metric rtt: running -> deployed, stopped", "remove_metric ngap: FAILED ngap is not deployed"]
+
+
+def test_the_change_lines_of_traffic_and_experiments():
+    def line(tool, arguments, **outcome):
+        return mcp_server._change_line(
+            {"time": "2026-11-24T12:00:00+00:00", "tool": tool, "arguments": arguments} | outcome
+        )
+
+    assert (
+        line("run_traffic", {"client": "ue1"}, result={"received_mbps": 98.8})
+        == "12:00:00 run_traffic ue1: 98.8 Mbps received"
+    )
+    assert (
+        line("run_traffic", {"client": "ue1"}, result={"error": "no server"}) == "12:00:00 run_traffic ue1: no server"
+    )
+    assert line("start_experiment", {"name": "load"}, result={"run": "x"}) == "12:00:00 start_experiment load"
+    assert line("end_section", {}, result=None) == "12:00:00 end_section"
+    deployed = {"deployed": True, "running": True}
+    assert (
+        line("deploy_metric", {"metric": "rtt"}, before=None, after=deployed)
+        == "12:00:00 deploy_metric rtt: off -> running"
+    )
+
+
 # Handover
 
 

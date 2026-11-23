@@ -94,6 +94,22 @@ Tools that change something, marked as such for the client and left out by `--re
 `query_metric` only reads catalog metrics, not arbitrary PromQL, and every answer says what it was computed from
 (query, selector, time range), so an agent's conclusion can be checked.
 
+## Seeing what the agent changed
+
+Every call of a tool that changes something is recorded, even when it fails: when, which tool, with which arguments,
+its outcome and, for a metric, its state before and after (deployed, running, options). The record is:
+
+- `nador_changes.jsonl` in the runs folder, one JSON line per change, kept across restarts;
+- the `list_changes` tool and the `nador://changes` resource, for the agent itself;
+- `mcp.changes()` in the notebook that runs `serve`:
+
+```text
+12:04:31 deploy_metric rtt: off -> running
+12:05:10 run_traffic sim_ue: 98.8 Mbps received
+12:06:02 stop_metric rtt: running -> deployed, stopped
+12:06:40 remove_metric ngap: FAILED ngap is not deployed
+```
+
 ## Limits
 
 - `nador-mcp` does not rewrite the saved deployment model: after `deploy_metric`, `remove_metric`, `start_metric`

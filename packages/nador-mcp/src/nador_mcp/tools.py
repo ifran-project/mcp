@@ -6,12 +6,14 @@ or Loki or flood its own context, and carries what it was computed from (query, 
 
 import asyncio
 import functools
+import inspect
 import json
 import math
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractContextManager, AsyncExitStack, asynccontextmanager, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -45,6 +47,34 @@ MAX_TRAFFIC_SECONDS = 120
 
 class ToolFailure(Exception):
     """An expected failure, explained to the agent (unknown metric, no run started, unreachable backend...)."""
+
+
+def _changes(method: Callable[..., Any]) -> Callable[..., Any]:
+    """A tool that changes something: each call is recorded (``NadorTools.changes``), even when it fails."""
+
+    @functools.wraps(method)
+    async def tool(self: "NadorTools", *args: Any, **kwargs: Any) -> Any:
+        bound = inspect.signature(method).bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        arguments = {name: value for name, value in bound.arguments.items() if name != "self"}
+        metric = arguments.get("metric")
+        change: dict[str, Any] = {"time": datetime.now(UTC).isoformat(timespec="seconds"), "tool": method.__name__}
+        change |= {"arguments": arguments}
+        if metric is not None:
+            change["before"] = self._metric_state(metric)
+        try:
+            result = method(self, *args, **kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as error:
+            self._record(change | {"error": str(error)})
+            raise
+        if metric is not None:
+            change["after"] = self._metric_state(metric)
+        self._record(change | {"result": result})
+        return result
+
+    return tool
 
 
 def _bounded(value: int, low: int, high: int, name: str) -> int:
@@ -91,6 +121,8 @@ class NadorTools:
         self._watch: HandoverWatch | None = None
         self._iperf: Iperf | None = None
         self._tests = 0
+        self.changes: list[dict[str, Any]] = []
+        self.changes_file = self.runs / "nador_changes.jsonl"
 
     # --- context ----------------------------------------------------------------------------------------------------
 
@@ -121,6 +153,34 @@ class NadorTools:
             "ran": components(model.ran),
             "ues": sorted(self.monitoring.metamodel.ues),
         }
+
+    def list_changes(self, limit: int = 50) -> dict[str, Any]:
+        """What the tools changed since the server started, newest last, with each outcome.
+
+        Starts, stops, deployments and removals of metrics (with the metric's state before and after), iperf3 tests
+        and experiment runs.
+        """
+        limit = _bounded(limit, 1, 1000, "limit")
+        return {"count": len(self.changes), "file": str(self.changes_file), "changes": self.changes[-limit:]}
+
+    def _metric_state(self, metric: Any) -> dict[str, Any] | None:
+        """A metric of the profile: deployed, running and its options."""
+        metrics = self.monitoring.deployment_model.monitoring.metrics
+        if not isinstance(metric, str) or metric not in type(metrics).model_fields:
+            return None
+        options = metrics.get(metric)
+        return {
+            "deployed": options is not None,
+            "running": metrics.running(metric),
+            "options": options.model_dump(mode="json") if options is not None else None,
+        }
+
+    def _record(self, change: dict[str, Any]) -> None:
+        """Keep a change in memory and append it to nador_changes.jsonl in the runs folder."""
+        self.changes.append(change)
+        self.changes_file.parent.mkdir(parents=True, exist_ok=True)
+        with self.changes_file.open("a") as log:
+            log.write(json.dumps(change, default=str) + "\n")
 
     # --- metrics ----------------------------------------------------------------------------------------------------
 
@@ -280,6 +340,7 @@ class NadorTools:
             ]
         }
 
+    @_changes
     async def start_metric(
         self, metric: str, imsis: list[str] | None = None, slices: list[str] | None = None, at: list[str] | None = None
     ) -> dict[str, Any]:
@@ -290,6 +351,7 @@ class NadorTools:
             raise ToolFailure(str(error)) from error
         return {"metric": metric, "running": True}
 
+    @_changes
     async def stop_metric(self, metric: str) -> dict[str, Any]:
         """Stop a deployed probe metric; start_metric resumes it."""
         try:
@@ -298,6 +360,7 @@ class NadorTools:
             raise ToolFailure(str(error)) from error
         return {"metric": metric, "running": False}
 
+    @_changes
     async def deploy_metric(self, metric: str, options: dict[str, Any] | bool = True) -> dict[str, Any]:
         """Deploy a metric on the running monitoring, or redeploy it with new options (reinstalls its releases).
 
@@ -309,6 +372,7 @@ class NadorTools:
             raise ToolFailure(str(error)) from error
         return {"metric": metric, "profile_path": metric_path(metric), "deployed": True}
 
+    @_changes
     async def remove_metric(self, metric: str) -> dict[str, Any]:
         """Undeploy a metric, uninstalling the releases nothing else needs; its data stops."""
         try:
@@ -319,6 +383,7 @@ class NadorTools:
 
     # --- traffic ----------------------------------------------------------------------------------------------------
 
+    @_changes
     async def setup_traffic(
         self, server: str, interface: str, clients: list[str], physical_ues: bool = False
     ) -> dict[str, Any]:
@@ -335,6 +400,7 @@ class NadorTools:
             raise ToolFailure(str(error)) from error
         return {"server": server, "ue_addresses": self._iperf.ue_ips}
 
+    @_changes
     async def run_traffic(
         self, client: str, direction: Literal["uplink", "downlink"], seconds: int = 10
     ) -> dict[str, Any]:
@@ -376,6 +442,7 @@ class NadorTools:
 
     # --- experiments ------------------------------------------------------------------------------------------------
 
+    @_changes
     async def start_experiment(self, name: str) -> dict[str, Any]:
         """Start recording an experiment run: setup snapshot, UE context and, at the end, metrics and logs."""
         if self._run is not None:
@@ -386,6 +453,7 @@ class NadorTools:
         self._run = run
         return {"run": directory.name, "directory": str(directory)}
 
+    @_changes
     def start_section(self, name: str) -> dict[str, Any]:
         """Mark the start of a named section (a test, a load level...) of the run."""
         run = self._active_run()
@@ -399,8 +467,12 @@ class NadorTools:
         self._section = (name, section)
         return {"section": name, "started": time.time()}
 
+    @_changes
     def end_section(self) -> dict[str, Any]:
         """Mark the end of the open section."""
+        return self._close_section()
+
+    def _close_section(self) -> dict[str, Any]:
         if self._section is None:
             raise ToolFailure("No section is open")
         name, section = self._section
@@ -408,11 +480,12 @@ class NadorTools:
         self._section = None
         return {"section": name, "ended": time.time()}
 
+    @_changes
     async def finish_experiment(self) -> dict[str, Any]:
         """End the run and collect its evidence (metrics, logs, CSI...); return its summary."""
         run = self._active_run()
         if self._section is not None:
-            self.end_section()
+            self._close_section()
         self._run = None
         with suppress(RuntimeError):  # incomplete collection: recorded in the metadata returned below
             await run.__aexit__(None, None, None)

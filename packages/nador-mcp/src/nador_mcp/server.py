@@ -78,6 +78,10 @@ def build_server(tools: NadorTools, *, read_only: bool = False) -> MCPServer:
     def metrics() -> dict[str, Any]:
         return tools.list_metrics()
 
+    @server.resource("nador://changes", mime_type="application/json", description=tools.list_changes.__doc__)
+    def changes() -> dict[str, Any]:
+        return tools.list_changes(limit=1000)
+
     readers = (
         tools.list_metrics,
         tools.query_metric,
@@ -89,6 +93,7 @@ def build_server(tools: NadorTools, *, read_only: bool = False) -> MCPServer:
         tools.handover_report,
         tools.list_runs,
         tools.read_run,
+        tools.list_changes,
     )
     for method in readers:
         server.tool(annotations=READ)(_explained(method))
@@ -123,8 +128,12 @@ def _uvicorn(config: Any) -> Any:
 class RunningServer:
     """The NADOR MCP server running in the background of a notebook; ``url`` is where clients connect."""
 
-    def __init__(self, uvicorn_server: Any, task: asyncio.Task, url: str) -> None:
-        self._server, self._task, self.url = uvicorn_server, task, url
+    def __init__(self, uvicorn_server: Any, task: asyncio.Task, url: str, tools: NadorTools) -> None:
+        self._server, self._task, self.url, self.tools = uvicorn_server, task, url, tools
+
+    def changes(self) -> str:
+        """What the agent changed so far, one line each: when, which tool, on what, and the outcome."""
+        return "\n".join(_change_line(change) for change in self.tools.changes) or "No change yet"
 
     @property
     def running(self) -> bool:
@@ -176,7 +185,30 @@ async def serve(  # noqa: PLR0913 - the options of nador-mcp
             await task
             raise RuntimeError("The NADOR MCP server stopped while starting")
         await asyncio.sleep(0.05)
-    return RunningServer(server, task, f"http://{host}:{bound}/mcp")
+    return RunningServer(server, task, f"http://{host}:{bound}/mcp", tools)
+
+
+def _change_line(change: dict[str, Any]) -> str:
+    """One change as a line: ``12:04:31 deploy_metric rtt: off -> running`` or the error."""
+    arguments = change["arguments"]
+    subject = arguments.get("metric") or arguments.get("name") or arguments.get("client") or arguments.get("server")
+    line = f"{change['time'][11:19]} {change['tool']}" + (f" {subject}" if subject else "")
+    if "error" in change:
+        return f"{line}: FAILED {change['error']}"
+    if "before" in change:
+        return f"{line}: {_state(change['before'])} -> {_state(change['after'])}"
+    result = change.get("result") or {}
+    if "received_mbps" in result:
+        return f"{line}: {result['received_mbps']} Mbps received"
+    if "error" in result:
+        return f"{line}: {result['error']}"
+    return line
+
+
+def _state(state: dict[str, Any] | None) -> str:
+    if not state or not state["deployed"]:
+        return "off"
+    return "running" if state["running"] else "deployed, stopped"
 
 
 def main(argv: list[str] | None = None) -> None:
