@@ -1,4 +1,4 @@
-"""``nador-mcp`` as an MCP client starts it: a process on stdio, restoring a saved deployment."""
+"""The server as clients reach it: ``nador-mcp`` started on stdio, and ``serve`` from a notebook over HTTP."""
 
 import json
 import sys
@@ -8,6 +8,8 @@ import yaml
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
 from support import manager, options, profile
+
+from nador.mcp import serve
 
 
 @pytest.mark.integration
@@ -23,3 +25,34 @@ async def test_the_command_serves_a_saved_deployment_on_stdio(tmp_path):
         status = await client.call_tool("probe_status", {})
     assert {"query_metric", "handover_report", "start_experiment"} <= tools
     assert [metric["metric"] for metric in json.loads(status.content[0].text)["metrics"]] == ["rtt"]
+
+
+@pytest.mark.integration
+async def test_a_notebook_serves_its_live_deployment_over_http(tmp_path):
+    running = await serve(manager(profile(metrics={"rtt": options("rtt")})), port=0, runs=tmp_path, read_only=True)
+    try:
+        assert running.client_command() == f"claude mcp add --transport http nador {running.url}"
+        async with Client(running.url) as client:
+            tools = {tool.name for tool in (await client.list_tools()).tools}
+            status = await client.call_tool("probe_status", {})
+        assert "start_experiment" not in tools
+        assert json.loads(status.content[0].text)["metrics"][0]["metric"] == "rtt"
+    finally:
+        await running.stop()
+    assert not running.running
+
+
+async def test_the_server_only_listens_on_this_machine():
+    with pytest.raises(ValueError, match="loopback address only"):
+        await serve(manager(profile()), host="0.0.0.0")  # noqa: S104 - what is refused
+
+
+@pytest.mark.integration
+async def test_a_busy_port_is_reported():
+    first = await serve(manager(profile()), port=0)
+    try:
+        port = int(first.url.rsplit(":", 1)[1].split("/")[0])
+        with pytest.raises(OSError, match=f"Cannot serve on 127.0.0.1:{port}"):
+            await serve(manager(profile()), port=port)
+    finally:
+        await first.stop()

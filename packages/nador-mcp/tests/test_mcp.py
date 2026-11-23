@@ -17,14 +17,17 @@ from nador.mcp import server as mcp_server
 from nador.mcp import tools as mcp_tools
 
 SESSION = {"rtt": options("rtt")}
-WRITE_TOOLS = {"start_metric", "stop_metric", "start_experiment", "start_section", "end_section", "finish_experiment"}
+WRITE_TOOLS = {
+    *("start_metric", "stop_metric", "deploy_metric", "remove_metric", "setup_traffic", "run_traffic"),
+    *("start_experiment", "start_section", "end_section", "finish_experiment"),
+}
 
 
 def nador(metrics=None, *, read_only=False, **kwargs):
     return build_server(NadorTools(manager(profile(metrics=metrics)), **kwargs), read_only=read_only)
 
 
-async def call(server: MCPServer, tool: str, **arguments):
+async def call(server: MCPServer, tool: str, /, **arguments):
     """The tool's answer as JSON, or the error the agent reads."""
     async with Client(server) as client:
         result = await client.call_tool(tool, arguments)
@@ -34,7 +37,7 @@ async def call(server: MCPServer, tool: str, **arguments):
     return json.loads(text)
 
 
-async def error(server: MCPServer, tool: str, **arguments) -> str:
+async def error(server: MCPServer, tool: str, /, **arguments) -> str:
     async with Client(server) as client:
         result = await client.call_tool(tool, arguments)
     assert result.is_error
@@ -359,3 +362,94 @@ def test_the_command_serves_the_saved_deployment_on_stdio(monkeypatch):
     ((server, transport),) = served
     assert transport == "stdio"
     assert server.name == "nador"
+
+
+# Changing what is monitored
+
+
+async def test_a_metric_is_deployed_and_removed_on_the_running_monitoring(ansible):
+    monitoring = manager(profile())
+    await monitoring.deploy(quiet=True)
+    server = build_server(NadorTools(monitoring))
+    ansible.clear()
+    answer = await call(server, "deploy_metric", metric="rtt", options=options("rtt"))
+    assert answer == {"metric": "rtt", "profile_path": "metrics.e2e.rtt", "deployed": True}
+    assert "monitoring-controller" in ansible.releases("install")
+    assert monitoring.deployment_model.monitoring.metrics.available("rtt")
+    assert await call(server, "remove_metric", metric="rtt") == {"metric": "rtt", "deployed": False}
+    assert not monitoring.deployment_model.monitoring.metrics.available("rtt")
+    assert "rtt is not deployed" in await error(server, "remove_metric", metric="rtt")
+    assert "Unknown metric 'latency'" in await error(server, "deploy_metric", metric="latency")
+    async with Client(build_server(NadorTools(monitoring), read_only=True)) as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+    assert "deploy_metric" not in tools
+
+
+# Traffic
+
+
+class FakeIperf:
+    managers = []
+
+    def __init__(self, manager, clients):
+        self.ue_ips = {client: f"10.45.0.{i + 2}" for i, client in enumerate(clients)}
+
+    @classmethod
+    async def setup(cls, manager, *, server, interface, clients):
+        if server == "node9":
+            raise ValueError("Unknown server node 'node9'; nodes: ['node1']")
+        cls.managers.append(type(manager).__name__)
+        return cls(manager, clients)
+
+    async def run(self, client, direction, duration):
+        if direction == "uplink":
+            return {"error": "unable to connect to server"}
+        received = {"bits_per_second": 98.765e6}
+        return {"end": {"sum_sent": {"bits_per_second": 1e8, "retransmits": 3}, "sum_received": received}}
+
+
+class UEManagement:
+    """IFRAN's UE manager, which needs the gNB addresses of a deployed RAN."""
+
+    def __init__(self, preceding):
+        self.deployment_model = preceding.deployment_model
+
+
+async def test_a_ran_without_addresses_cannot_run_traffic():
+    answer = await error(nador(), "setup_traffic", server="node1", interface="oaitun_ue1", clients=["sim_ue"])
+    assert "reference gNB/DU 'gnb' with unknown address" in answer
+
+
+async def test_traffic_runs_from_the_ues_and_is_saved_in_the_recording_run(tmp_path, http, monkeypatch):
+    monkeypatch.setattr(mcp_tools, "Iperf", FakeIperf)
+    monkeypatch.setattr(mcp_tools, "UEManagement", UEManagement)
+    http.routes["/api/v1/query_range"] = lambda q: matrix()
+    monkeypatch.setattr(collectors, "prometheus_connection", through(http.url))
+    server = nador(runs=tmp_path, run_options={"collect_setup": False, "collect_ue_context": False})
+    assert "Call setup_traffic first" in await error(server, "run_traffic", client="ue1", direction="downlink")
+    assert "Unknown server node 'node9'" in await error(
+        server, "setup_traffic", server="node9", interface="oaitun_ue1", clients=["ue1"]
+    )
+    setup = await call(server, "setup_traffic", server="node1", interface="oaitun_ue1", clients=["ue1"])
+    assert setup == {"server": "node1", "ue_addresses": {"ue1": "10.45.0.2"}}
+    await call(server, "setup_traffic", server="node1", interface="ppp0", clients=["ue1"], physical_ues=True)
+    assert FakeIperf.managers[-2:] == ["UEManagement", "ProvisioningManagement"]
+    assert "Unknown client 'ue2'" in await error(server, "run_traffic", client="ue2", direction="downlink")
+    assert "seconds must be between 1 and 120" in await error(
+        server, "run_traffic", client="ue1", direction="downlink", seconds=600
+    )
+    test = await call(server, "run_traffic", client="ue1", direction="downlink", seconds=5)
+    assert test == {
+        "test": "ue1_downlink_1",
+        "seconds": 5,
+        "saved": None,
+        "sent_mbps": 100.0,
+        "received_mbps": 98.77,
+        "retransmits": 3,
+    }
+    await call(server, "start_experiment", name="load")
+    failed = await call(server, "run_traffic", client="ue1", direction="uplink")
+    assert failed["error"] == "unable to connect to server"
+    assert failed["saved"].endswith("ue1_uplink_2.json")
+    run = await call(server, "finish_experiment")
+    assert run["iperf"] == ["ue1_uplink_2  ERROR unable to connect to server"]

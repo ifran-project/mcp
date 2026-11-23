@@ -13,11 +13,12 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import AbstractContextManager, AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from ifran.deployment import ProvisioningManagement, RANManagement
+from ifran.deployment import ProvisioningManagement, RANManagement, UEManagement
 from ifran.deployment.base import BaseManagement
 from ifran.models.deployment import DeploymentModel
+from ifran.utils.utils import ReferenceNotFoundError
 
 from nador.artifacts import ExperimentRun, iperf_summary
 from nador.artifacts.loki_export import query_logs
@@ -30,6 +31,7 @@ from nador.config import CONTROLLER_METRICS, METRIC_GROUPS, metric_path
 from nador.deployment import MonitoringManagement
 from nador.handover import HandoverReport, HandoverWatch
 from nador.probes import HOST_PROBES
+from nador.traffic import Iperf
 
 KUBECONFIG = "/etc/kubernetes/admin.conf"
 MAX_MINUTES = 60
@@ -38,6 +40,7 @@ MAX_SERIES = 50
 MAX_LOG_LINES = 500
 MAX_LINE_CHARS = 500
 MAX_UES = 500
+MAX_TRAFFIC_SECONDS = 120
 
 
 class ToolFailure(Exception):
@@ -86,6 +89,8 @@ class NadorTools:
         self._run: ExperimentRun | None = None
         self._section: tuple[str, AbstractContextManager[None]] | None = None
         self._watch: HandoverWatch | None = None
+        self._iperf: Iperf | None = None
+        self._tests = 0
 
     # --- context ----------------------------------------------------------------------------------------------------
 
@@ -293,6 +298,60 @@ class NadorTools:
             raise ToolFailure(str(error)) from error
         return {"metric": metric, "running": False}
 
+    async def deploy_metric(self, metric: str, options: dict[str, Any] | bool = True) -> dict[str, Any]:
+        """Deploy a metric on the running monitoring, or redeploy it with new options (reinstalls its releases).
+
+        ``options`` are written as in monitoring.yaml: every option of the metric, or true for one without options.
+        """
+        try:
+            await self.monitoring.deploy_probe(metric, options, quiet=True)
+        except ValueError as error:
+            raise ToolFailure(str(error)) from error
+        return {"metric": metric, "profile_path": metric_path(metric), "deployed": True}
+
+    async def remove_metric(self, metric: str) -> dict[str, Any]:
+        """Undeploy a metric, uninstalling the releases nothing else needs; its data stops."""
+        try:
+            await self.monitoring.remove_probe(metric, quiet=True)
+        except ValueError as error:
+            raise ToolFailure(str(error)) from error
+        return {"metric": metric, "deployed": False}
+
+    # --- traffic ----------------------------------------------------------------------------------------------------
+
+    async def setup_traffic(
+        self, server: str, interface: str, clients: list[str], physical_ues: bool = False
+    ) -> dict[str, Any]:
+        """Prepare iperf3 between UEs (``clients``) and a server node: install it, find each UE's tunnel address.
+
+        ``clients`` are UE containers, or UE machines reached over SSH with ``physical_ues``; ``interface`` is their
+        tunnel interface (oaitun_ue1, tun_srsue...).
+        """
+        base = self._ifran()
+        try:
+            manager = ProvisioningManagement(preceding=base) if physical_ues else UEManagement(preceding=base)
+            self._iperf = await Iperf.setup(manager, server=server, interface=interface, clients=clients)
+        except (ValueError, RuntimeError, ReferenceNotFoundError) as error:
+            raise ToolFailure(str(error)) from error
+        return {"server": server, "ue_addresses": self._iperf.ue_ips}
+
+    async def run_traffic(
+        self, client: str, direction: Literal["uplink", "downlink"], seconds: int = 10
+    ) -> dict[str, Any]:
+        """Run an iperf3 test from a UE (uplink or downlink) and return its throughput; saved in the recording run."""
+        if self._iperf is None:
+            raise ToolFailure("Call setup_traffic first")
+        if client not in self._iperf.ue_ips:
+            raise ToolFailure(f"Unknown client {client!r}: {sorted(self._iperf.ue_ips)}")
+        seconds = _bounded(seconds, 1, MAX_TRAFFIC_SECONDS, "seconds")
+        report = await self._iperf.run(client, direction, seconds)
+        self._tests += 1
+        name = f"{client}_{direction}_{self._tests}"
+        saved = None
+        if self._run is not None:
+            saved = str(self._run.save_json(f"{name}.json", report))
+        return {"test": name, "seconds": seconds, "saved": saved} | _throughput(report)
+
     # --- handover ---------------------------------------------------------------------------------------------------
 
     async def watch_handover(self, source: str, target: str, cucp: str = "cucp") -> dict[str, Any]:
@@ -439,6 +498,18 @@ async def _get(function: Any, *args: Any) -> Any:
         return await asyncio.to_thread(function, *args)
     except (OSError, ValueError) as error:
         raise ToolFailure(f"Prometheus: {error}") from error
+
+
+def _throughput(report: dict[str, Any]) -> dict[str, Any]:
+    """Sent and received throughput and retransmissions of an iperf3 report, or its error."""
+    if "end" not in report:
+        return {"error": report.get("error", "no iperf3 report")}
+    sent, received = report["end"].get("sum_sent", {}), report["end"].get("sum_received", {})
+    return {
+        "sent_mbps": round(sent["bits_per_second"] / 1e6, 2) if "bits_per_second" in sent else None,
+        "received_mbps": round(received["bits_per_second"] / 1e6, 2) if "bits_per_second" in received else None,
+        "retransmits": sent.get("retransmits"),
+    }
 
 
 def _report(report: HandoverReport) -> dict[str, Any]:

@@ -2,7 +2,8 @@
 
 NADOR's MCP server lets an AI agent (Claude Code, Claude Desktop or any client of the
 [Model Context Protocol](https://modelcontextprotocol.io)) read the monitoring of a deployment and record
-experiments: metrics, logs, UEs, probes, handovers and experiment runs, each as a tool with bounded answers.
+experiments: metrics, logs, UEs, probes, handovers, iperf3 tests and experiment runs, each as a tool with bounded
+answers.
 NADOR does not change the 5G network itself: deploying or reconfiguring the core and the RAN is IFRAN's part.
 
 ## Starting it
@@ -47,6 +48,22 @@ With Claude Desktop or another client, add it to the client's `mcpServers` confi
 | `--prometheus-url`, `--loki-url` | SSH tunnel | Reach Prometheus or Loki directly instead of through the control node |
 | `--read-only` | off | Leave out every tool that changes something |
 
+### From a notebook
+
+`nador.mcp.serve` serves the live deployment of a notebook over HTTP, in the background, with the same tools: no
+files to save, and an experiment the agent records goes to the same `results` folder as yours.
+
+```python
+from nador.mcp import serve
+
+mcp = await serve(monitoring)      # http://127.0.0.1:8765/mcp; same options as nador-mcp
+print(mcp.client_command())        # claude mcp add --transport http nador http://127.0.0.1:8765/mcp
+...
+await mcp.stop()
+```
+
+The server has no authentication, so it only listens on this machine (a loopback address).
+
 ## What the agent gets
 
 Resources give the context: `nador://network` (core and RAN components, nodes, UEs; no credentials),
@@ -70,6 +87,8 @@ Tools that change something, marked as such for the client and left out by `--re
 | Tool | What it does |
 | --- | --- |
 | `start_metric`, `stop_metric` | start, stop or rescope a probe metric (rtt, throughput, host probes...) without reinstalling |
+| `deploy_metric`, `remove_metric` | deploy a metric with its options, or undeploy it, on the running monitoring (Helm releases are installed, upgraded or uninstalled) |
+| `setup_traffic`, `run_traffic` | install iperf3 on a server node and the UEs, then run a test from a UE (at most 120 s); saved in the recording run |
 | `start_experiment`, `start_section`, `end_section`, `finish_experiment` | record an experiment run and collect its evidence ([Experiments](experiments.md)) |
 
 `query_metric` only reads catalog metrics, not arbitrary PromQL, and every answer says what it was computed from
@@ -77,7 +96,8 @@ Tools that change something, marked as such for the client and left out by `--re
 
 ## Limits
 
-- Changing the monitoring profile (`deploy_probe`, a redeploy) is not a tool: do it in the notebook.
-- `start_metric` and `stop_metric` change the running probes, not the saved deployment model.
+- `nador-mcp` does not rewrite the saved deployment model: after `deploy_metric`, `remove_metric`, `start_metric`
+  or `stop_metric`, the cluster and the saved file differ. With `serve`, the tools change the notebook's own
+  `monitoring`, which you can save as usual.
 - Metrics that need RAN settings (`ran_kpis` with OCUDU, `csi`) are set up with `configure_ran_monitoring`
   before the RAN is deployed, not through the server.
