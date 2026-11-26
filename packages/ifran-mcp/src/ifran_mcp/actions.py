@@ -1,8 +1,9 @@
 """Actions: work that takes minutes, started by a tool and followed with a handle.
 
 A tool that starts an action returns at once an ``Action`` with its handle; the agent then checks it with
-``get_action`` until it is done or failed. One action runs at a time, and each one is recorded in a JSON-lines file
-(one line when it starts, one when it ends), so a person can see what an agent did.
+``get_action`` until it is done or failed. A short change (seconds) can instead run inline with ``run``: it is
+recorded the same way. One action runs at a time, and each one is recorded in a JSON-lines file (one line when it
+starts, one when it ends), so a person can see what an agent did.
 
 ``ActionRunner`` is used by IFRAN's server, and by the servers of libraries built on IFRAN, such as NADOR.
 """
@@ -20,7 +21,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from ifran.mcp.results import Action, ActionList
 
-# What an action runs: it may return what a command printed on each machine.
+# What an action runs: it may return what it reports, such as what a command printed on each machine.
 Work = Callable[[], Awaitable[dict[str, str] | None]]
 
 
@@ -39,18 +40,29 @@ class ActionRunner:
         running = self.running()
         if running:
             raise ToolError(f"{running.action} ({running.tool}) is still running; get_action tells when it ends")
-        action = Action(
-            action=f"action-{secrets.token_hex(4)}",
-            tool=tool,
-            arguments=arguments,
-            state="running",
-            started=datetime.now(UTC).isoformat(timespec="seconds"),
-        )
-        self.actions[action.action] = action
-        self._record(action)
+        action = self._new(tool, arguments)
         task = asyncio.create_task(self._run(action, work, when_done))
         self._tasks.add(task)  # keep a reference until it ends
         task.add_done_callback(self._tasks.discard)
+        return action
+
+    async def run(self, tool: str, arguments: dict[str, Any], work: Work) -> Action:
+        """Run ``work`` now, for a short change, recorded as an action; a failure is recorded, then raised again."""
+        running = self.running()
+        if running:
+            raise ToolError(f"{running.action} ({running.tool}) is still running; get_action tells when it ends")
+        action = self._new(tool, arguments)
+        start = time.monotonic()
+        try:
+            action.output = await work()
+            action.state = "done"
+        except BaseException as exc:
+            action.state = "failed"
+            action.error = str(exc) or type(exc).__name__
+            raise
+        finally:
+            action.seconds = round(time.monotonic() - start, 1)
+            self._record(action)
         return action
 
     def get(self, handle: str) -> Action:
@@ -77,6 +89,19 @@ class ActionRunner:
             lines.append(f"{line}: {action.error}" if action.error else line)
         return "\n".join(lines) or "No action yet"
 
+    def _new(self, tool: str, arguments: dict[str, Any]) -> Action:
+        """A new running action, kept and recorded."""
+        action = Action(
+            action=f"action-{secrets.token_hex(4)}",
+            tool=tool,
+            arguments=arguments,
+            state="running",
+            started=datetime.now(UTC).isoformat(timespec="seconds"),
+        )
+        self.actions[action.action] = action
+        self._record(action)
+        return action
+
     async def _run(self, action: Action, work: Work, when_done: Callable[[], None] | None) -> None:
         start = time.monotonic()
         try:
@@ -96,5 +121,6 @@ class ActionRunner:
             self._record(action)
 
     def _record(self, action: Action) -> None:
+        self.record_file.parent.mkdir(parents=True, exist_ok=True)
         with self.record_file.open("a", encoding="utf-8") as f:
             f.write(json.dumps(action.model_dump(mode="json")) + "\n")

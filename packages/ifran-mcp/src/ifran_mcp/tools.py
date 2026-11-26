@@ -257,7 +257,8 @@ class IfranTools:
             for name, component in updated.items():
                 target[name] = component
 
-        return self._start("configure", {"layer": layer, "components": components}, MANAGERS[layer], run)
+        # Setting fields needs no reconciliation: the layer may be configured before what it depends on is deployed.
+        return self._start("configure", {"layer": layer, "components": components}, BaseManagement, run)
 
     async def provision(
         self,
