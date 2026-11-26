@@ -63,19 +63,34 @@ UENames = Annotated[list[str] | None, Field(default=None, description="The UEs t
 class IfranTools:
     """IFRAN's actions, served to an AI agent: one deployment, one action at a time."""
 
-    def __init__(self, metamodel_file: str | Path, deployment_model_file: str | Path) -> None:
+    def __init__(
+        self, metamodel: MetaModel, deployment_model: DeploymentModel, deployment_model_file: str | Path
+    ) -> None:
+        """Serve ``metamodel`` and ``deployment_model``; the deployment model is saved to its file after each action.
+
+        In a notebook, give the models of a manager: ``IfranTools(ran.metamodel, ran.deployment_model, "model.yaml")``.
+        """
+        self.metamodel = metamodel.model_copy(deep=True)
+        self.deployment_model = deployment_model.model_copy(deep=True)
         self.deployment_model_file = Path(deployment_model_file)
         self.actions_file = self.deployment_model_file.with_name("ifran_actions.jsonl")
-        self.metamodel = MetaModel.from_yaml_file(str(metamodel_file))
-        self.deployment_model = DeploymentModel.from_yaml_file(str(self.deployment_model_file))
         self.actions: dict[str, Action] = {}
         self._tasks: set[asyncio.Task] = set()
+
+    @classmethod
+    def from_files(cls, metamodel_file: str | Path, deployment_model_file: str | Path) -> "IfranTools":
+        """Serve the models saved in these files (YAML)."""
+        return cls(
+            MetaModel.from_yaml_file(str(metamodel_file)),
+            DeploymentModel.from_yaml_file(str(deployment_model_file)),
+            deployment_model_file,
+        )
 
     # Context, served as a resource.
 
     def deployment(self) -> dict[str, Any]:
         """The merged metamodel and deployment model, with credentials hidden."""
-        merged = self._manager(BaseManagement).output_merged()
+        merged = self.manager(BaseManagement).output_merged()
         return _hide_secrets(merged)
 
     # Tools that only read.
@@ -129,7 +144,7 @@ class IfranTools:
         known = self._components(layer)
         if component not in known:
             raise ToolError(f"No {layer} component {component!r}; {layer} components: {sorted(known)}")
-        manager: Any = self._manager(MANAGERS[layer])  # a HelmManagement: core, RIC, RAN or UEs
+        manager: Any = self.manager(MANAGERS[layer])  # a HelmManagement: core, RIC, RAN or UEs
         try:
             logs = await manager.get_logs(
                 components=[component], since_seconds=since_minutes * 60, flatten=False, quiet=True
@@ -163,14 +178,18 @@ class IfranTools:
 
         Deploy them in this order. COTS UEs are not deployed but configured and connected (manage_ues).
         """
-        return self._start("deploy", {"layer": layer}, MANAGERS[layer], lambda manager: manager.deploy(quiet=True))
+        return self.start_action(
+            "deploy", {"layer": layer}, MANAGERS[layer], lambda manager: manager.deploy(quiet=True)
+        )
 
     async def remove(self, layer: Annotated[Layer, Field(description="What to remove")]) -> Action:
         """Remove one layer: the containerized UEs, the RAN, the RIC, the core or the Kubernetes cluster.
 
         Remove them in this order, the reverse of deploy.
         """
-        return self._start("remove", {"layer": layer}, MANAGERS[layer], lambda manager: manager.remove(quiet=True))
+        return self.start_action(
+            "remove", {"layer": layer}, MANAGERS[layer], lambda manager: manager.remove(quiet=True)
+        )
 
     async def manage_ues(
         self,
@@ -188,7 +207,7 @@ class IfranTools:
         async def run(manager: Any) -> None:
             await getattr(manager, operation)(ues=ues, quiet=True)
 
-        return self._start("manage_ues", {"operation": operation, "ues": ues}, UEManagement, run)
+        return self.start_action("manage_ues", {"operation": operation, "ues": ues}, UEManagement, run)
 
     async def manage_subscribers(
         self,
@@ -204,7 +223,7 @@ class IfranTools:
         async def run(manager: Any) -> None:
             await getattr(manager, f"{operation}_ues")(ues=ues, quiet=True)
 
-        return self._start("manage_subscribers", {"operation": operation, "ues": ues}, CoreManagement, run)
+        return self.start_action("manage_subscribers", {"operation": operation, "ues": ues}, CoreManagement, run)
 
     async def provision(
         self,
@@ -225,7 +244,9 @@ class IfranTools:
         async def run(manager: Any) -> None:
             await getattr(manager, operation)(resources=resources, quiet=True)
 
-        return self._start("provision", {"operation": operation, "resources": resources}, ProvisioningManagement, run)
+        return self.start_action(
+            "provision", {"operation": operation, "resources": resources}, ProvisioningManagement, run
+        )
 
     async def unprovision(
         self,
@@ -240,7 +261,7 @@ class IfranTools:
         async def run(manager: Any) -> None:
             await manager.unprovision(resources=resources, quiet=True)
 
-        return self._start("unprovision", {"resources": resources}, ProvisioningManagement, run)
+        return self.start_action("unprovision", {"resources": resources}, ProvisioningManagement, run)
 
     async def run_command(
         self,
@@ -266,16 +287,48 @@ class IfranTools:
             return {name: text[-MAX_OUTPUT:] for name, text in output.items()}
 
         arguments = {"target": target, "names": names, "command": command, "sudo": sudo}
-        return self._start("run_command", arguments, ProvisioningManagement, run)
+        return self.start_action("run_command", arguments, ProvisioningManagement, run)
 
-    # Helpers.
+    # For these tools, and for the tools that a library built on IFRAN adds to the server (``server.Extension``).
 
-    def _manager(self, kind: type[BaseManagement]) -> BaseManagement:
-        """An IFRAN manager built from the current models, as a notebook builds one."""
+    def manager(self, kind: type[BaseManagement]) -> BaseManagement:
+        """An IFRAN manager of this ``kind``, built from the current models as a notebook builds one."""
         try:
             return kind(metamodel=self.metamodel, deployment_model=self.deployment_model)
         except Exception as exc:  # the models do not fit together (a missing reference...)
             raise ToolError(f"IFRAN cannot use the deployment: {exc}") from exc
+
+    def start_action(
+        self,
+        tool: str,
+        arguments: dict[str, Any],
+        kind: type[BaseManagement],
+        run: Callable[[Any], Awaitable[dict[str, str] | None]],
+    ) -> Action:
+        """Start ``run(manager)`` in the background, with a manager of this ``kind``, and return its handle.
+
+        One action runs at a time; it is recorded when it starts and when it ends, and the deployment model it updated
+        is kept and saved, even when it failed. ``run`` may return what a command printed on each machine.
+        """
+        running = self._running()
+        if running:
+            raise ToolError(f"{running.action} ({running.tool}) is still running; get_action tells when it ends")
+        manager = self.manager(kind)
+        action = Action(
+            action=f"action-{secrets.token_hex(4)}",
+            tool=tool,
+            arguments=arguments,
+            state="running",
+            started=datetime.now(UTC).isoformat(timespec="seconds"),
+        )
+        self.actions[action.action] = action
+        self._record(action)
+        task = asyncio.create_task(self._run(action, manager, run))
+        self._tasks.add(task)  # keep a reference until it ends
+        task.add_done_callback(self._tasks.discard)
+        return action
+
+    # Helpers.
 
     def _components(self, layer: HelmLayer) -> list[str]:
         """The components of a layer deployed with Helm."""
@@ -290,32 +343,6 @@ class IfranTools:
 
     def _running(self) -> Action | None:
         return next((action for action in self.actions.values() if action.state == "running"), None)
-
-    def _start(
-        self,
-        tool: str,
-        arguments: dict[str, Any],
-        kind: type[BaseManagement],
-        run: Callable[[Any], Awaitable[dict[str, str] | None]],
-    ) -> Action:
-        """Start an action in the background and return its handle."""
-        running = self._running()
-        if running:
-            raise ToolError(f"{running.action} ({running.tool}) is still running; get_action tells when it ends")
-        manager = self._manager(kind)
-        action = Action(
-            action=f"action-{secrets.token_hex(4)}",
-            tool=tool,
-            arguments=arguments,
-            state="running",
-            started=datetime.now(UTC).isoformat(timespec="seconds"),
-        )
-        self.actions[action.action] = action
-        self._record(action)
-        task = asyncio.create_task(self._run(action, manager, run))
-        self._tasks.add(task)  # keep a reference until it ends
-        task.add_done_callback(self._tasks.discard)
-        return action
 
     async def _run(
         self, action: Action, manager: BaseManagement, run: Callable[[Any], Awaitable[dict[str, str] | None]]
