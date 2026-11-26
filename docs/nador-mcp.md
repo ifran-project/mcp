@@ -77,10 +77,11 @@ Tools that only read:
 | `query_metric` | one catalog metric over the last minutes (at most 60), at most 120 points per series |
 | `check_metrics` | the scrape targets that fail, and which metrics have data |
 | `search_logs` | the last log lines (at most 500) of pods, filtered by namespace, pod, container and text; `quiet_layers` leaves out RAN log layers below `keep_from`, as an experiment run's `loki_drop` does ([Logs](logs.md)) |
-| `ue_context` | the UEs of the UE mapper (IMSI, IP, slice, tunnels) and their RNTI in the RAN |
-| `probe_status` | each metric of the profile: running, and whether it can be started or stopped |
-| `watch_handover`, `handover_report` | the step-by-step report of an F1 handover ([Handover report](handover.md)) |
+| `get_ue_context` | the UEs of the UE mapper (IMSI, IP, slice, tunnels) and their RNTI in the RAN |
+| `get_probe_status` | each metric of the profile: running, and whether it can be started or stopped |
+| `watch_handover`, `get_handover_report` | the step-by-step report of an F1 handover ([Handover report](handover.md)): `watch_handover` returns a `watch` handle for the report |
 | `list_runs`, `read_run` | the experiment runs: outcome, warnings (caveats about the collected data, such as an OAI pod with several cells), timeline, collection errors, iperf results, files |
+| `list_changes` | what the tools changed (see below) |
 
 Tools that change something, marked as such for the client and left out by `--read-only`:
 
@@ -88,11 +89,31 @@ Tools that change something, marked as such for the client and left out by `--re
 | --- | --- |
 | `start_metric`, `stop_metric` | start, stop or rescope a probe metric (rtt, throughput, host probes...) without reinstalling |
 | `deploy_metric`, `remove_metric` | deploy a metric with its options, or undeploy it, on the running monitoring (Helm releases are installed, upgraded or uninstalled) |
-| `setup_traffic`, `run_traffic` | install iperf3 on a server node and the UEs, then run a test from a UE (at most 120 s); saved in the recording run |
-| `start_experiment`, `start_section`, `end_section`, `finish_experiment` | record an experiment run and collect its evidence ([Experiments](experiments.md)) |
+| `setup_traffic`, `run_traffic` | install iperf3 on a server node and the UEs (`setup_traffic` returns a `traffic` handle), then run a test from a UE (at most 120 s), saved in an experiment if one is given |
+| `start_experiment`, `start_section`, `end_section`, `finish_experiment` | record an experiment run and collect its evidence ([Experiments](experiments.md)); `start_experiment` returns an `experiment` handle that the others take, one experiment at a time |
 
 `query_metric` only reads catalog metrics, not arbitrary PromQL, and every answer says what it was computed from
 (query, selector, time range), so an agent's conclusion can be checked.
+
+## How it follows MCP
+
+- **Inputs and outputs are declared.** Each tool's `inputSchema` carries its limits (`minutes` from 1 to 60, at most
+  500 log lines, iperf3 tests of at most 120 s...) and a description of each parameter, so the model sees them before
+  calling; a call outside them is refused. Each tool has an `outputSchema`, and its answer is the matching
+  `structuredContent`, with the same JSON as text for older clients.
+- **Errors the agent can fix are tool errors.** An unknown metric, a closed section or an unreachable Prometheus comes
+  back as a tool result with `isError` and a message that says what to do; an unexpected failure gives only the
+  tool's name, the details staying in the server's log.
+- **No hidden state between calls.** An experiment, a watched handover and an iperf3 setup are kept under a handle
+  that a tool returns and the next calls take (`experiment`, `watch`, `traffic`). Handles last until the server
+  stops.
+- **Each tool says what it may do.** Every tool has a title and annotations: read only, or changes something, and
+  whether that is destructive (`remove_metric`) or can be repeated safely. Clients treat them as hints.
+- **Calls are rate-limited**: at most 60 tool calls a minute; a call over the limit is refused with the time to wait.
+- **The tools are listed in a fixed order** (`TOOLS` in `nador/mcp/server.py`).
+
+The code is in three files: `tools.py` (what each tool does), `results.py` (what each tool returns) and `server.py`
+(the list of tools, the rate limit and the change record, and how the server is started).
 
 ## Seeing what the agent changed
 
@@ -117,3 +138,5 @@ its outcome and, for a metric, its state before and after (deployed, running, op
   `monitoring`, which you can save as usual.
 - Metrics that need RAN settings (`ran_kpis` with OCUDU, `csi`) are set up with `configure_ran_monitoring`
   before the RAN is deployed, not through the server.
+- The server has no authentication: `serve` only listens on a loopback address, and `nador-mcp` talks only to the
+  client that started it (stdio).

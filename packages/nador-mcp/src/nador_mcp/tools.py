@@ -1,26 +1,40 @@
-"""What the NADOR MCP server does, without the protocol: each method is one tool and returns plain JSON data.
+"""What the NADOR MCP server does: each public method of ``NadorTools`` is one tool.
 
-Every answer is bounded (time window, number of series, lines and points), so an agent cannot overload Prometheus
-or Loki or flood its own context, and carries what it was computed from (query, selector, time range).
+How to read a tool:
+
+* its parameters, with their limits (``Field(ge=..., le=...)``) and descriptions, become the tool's ``inputSchema``:
+  the client checks a call against it, and the model sees the limits before calling;
+* its return type, a model of ``results.py``, becomes its ``outputSchema``;
+* its docstring is the description the model reads to choose the tool;
+* a failure the agent can fix (unknown metric, no section open, Prometheus unreachable...) raises ``ToolError``: the
+  agent receives the message as a tool error (``isError``) and can try again differently.
+
+State shared between calls (an experiment being recorded, a handover being watched, an iperf3 setup) is kept under
+an explicit handle that a tool returns and the next calls take, as the MCP specification recommends: the server
+keeps no hidden per-connection state. Handles last until the server stops.
+
+Every answer is bounded (time window, series, lines, points), so an agent cannot overload Prometheus or Loki or flood
+its own context, and says what it was computed from (query, selector, time range), so its conclusions can be checked.
 """
 
 import asyncio
-import functools
-import inspect
 import json
 import math
 import re
+import secrets
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from contextlib import AbstractContextManager, AsyncExitStack, asynccontextmanager, suppress
-from datetime import UTC, datetime
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from ifran.deployment import ProvisioningManagement, RANManagement, UEManagement
 from ifran.deployment.base import BaseManagement
 from ifran.models.deployment import DeploymentModel
 from ifran.utils.utils import ReferenceNotFoundError
+from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import Field
 
 from nador.artifacts import ExperimentRun, iperf_summary
 from nador.artifacts.loki_export import log_query, query_logs, ran_log_filter
@@ -31,74 +45,44 @@ from nador.artifacts.timeline import safe_name
 from nador.artifacts.ue_sampler import inventory_record
 from nador.config import CONTROLLER_METRICS, METRIC_GROUPS, metric_path
 from nador.deployment import MonitoringManagement
-from nador.handover import HandoverReport, HandoverWatch
+from nador.handover import HandoverWatch
+from nador.mcp import results
 from nador.probes import HOST_PROBES
 from nador.traffic import Iperf
 
 KUBECONFIG = "/etc/kubernetes/admin.conf"
-MAX_MINUTES = 60
-MAX_POINTS = 120
-MAX_SERIES = 50
-MAX_LOG_LINES = 500
-MAX_LINE_CHARS = 500
-MAX_UES = 500
-MAX_TRAFFIC_SECONDS = 120
+MAX_POINTS = 120  # per series
+MAX_LINE_CHARS = 500  # per log line
+
+# The parameters several tools share, with their limits
+Minutes = Annotated[int, Field(ge=1, le=60, description="How many minutes back, up to now")]
+Metric = Annotated[str, Field(description="A metric name of the profile, as get_probe_status lists them (rtt...)")]
+ExperimentHandle = Annotated[str, Field(description="The experiment handle start_experiment returned")]
 
 
-class ToolFailure(Exception):
-    """An expected failure, explained to the agent (unknown metric, no run started, unreachable backend...)."""
+@dataclass
+class Experiment:
+    """An experiment being recorded, and its open section if there is one."""
+
+    run: ExperimentRun
+    section: tuple[str, AbstractContextManager[None]] | None = None
 
 
-def _changes(method: Callable[..., Any]) -> Callable[..., Any]:
-    """A tool that changes something: each call is recorded (``NadorTools.changes``), even when it fails."""
+@dataclass
+class Traffic:
+    """An iperf3 setup: the server and the client UEs it can run tests from."""
 
-    @functools.wraps(method)
-    async def tool(self: "NadorTools", *args: Any, **kwargs: Any) -> Any:
-        bound = inspect.signature(method).bind(self, *args, **kwargs)
-        bound.apply_defaults()
-        arguments = {name: value for name, value in bound.arguments.items() if name != "self"}
-        metric = arguments.get("metric")
-        change: dict[str, Any] = {"time": datetime.now(UTC).isoformat(timespec="seconds"), "tool": method.__name__}
-        change |= {"arguments": arguments}
-        if metric is not None:
-            change["before"] = self._metric_state(metric)
-        try:
-            result = method(self, *args, **kwargs)
-            if inspect.isawaitable(result):
-                result = await result
-        except Exception as error:
-            self._record(change | {"error": str(error)})
-            raise
-        if metric is not None:
-            change["after"] = self._metric_state(metric)
-        self._record(change | {"result": result})
-        return result
-
-    return tool
-
-
-def _bounded(value: int, low: int, high: int, name: str) -> int:
-    if not low <= value <= high:
-        raise ToolFailure(f"{name} must be between {low} and {high}")
-    return value
-
-
-def _number(value: str) -> float | None:
-    number = float(value)
-    return number if math.isfinite(number) else None
-
-
-def _quote(value: str) -> str:
-    """A LogQL string literal."""
-    return json.dumps(value)
+    iperf: Iperf
+    tests: int = 0
 
 
 class NadorTools:
     """The tools of the NADOR MCP server, on one deployment.
 
-    ``monitoring`` is the deployed monitoring (``MonitoringManagement.from_yaml_files``). Prometheus and Loki are
-    reached through SSH tunnels to the Kubernetes control node, or directly at ``prometheus_url`` and ``loki_url``.
-    Experiment runs are written and read under ``runs``, with ``run_options`` (``RunOptions`` fields).
+    ``monitoring`` is the deployed monitoring. Prometheus and Loki are reached through SSH tunnels to the Kubernetes
+    control node, or directly at ``prometheus_url`` and ``loki_url``. Experiment runs are written and read under
+    ``runs``, with ``run_options`` (``RunOptions`` fields); every change a tool makes is kept in ``changes`` and in
+    ``nador_changes.jsonl`` of the runs folder.
     """
 
     def __init__(
@@ -111,20 +95,23 @@ class NadorTools:
         run_options: dict[str, Any] | None = None,
     ) -> None:
         self.monitoring = monitoring
-        self.run_options = run_options or {}
         self.runs = Path(runs)
         self.prometheus_url = prometheus_url
         self.loki_url = loki_url
+        self.run_options = run_options or {}
         self.catalog = {query["name"]: query["query"] for query in load_queries(None)}
-        self._run: ExperimentRun | None = None
-        self._section: tuple[str, AbstractContextManager[None]] | None = None
-        self._watch: HandoverWatch | None = None
-        self._iperf: Iperf | None = None
-        self._tests = 0
         self.changes: list[dict[str, Any]] = []
-        self.changes_file = self.runs / "nador_changes.jsonl"
+        # The state kept between calls, by handle
+        self._experiments: dict[str, Experiment] = {}
+        self._watches: dict[str, HandoverWatch] = {}
+        self._traffic: dict[str, Traffic] = {}
 
-    # --- context ----------------------------------------------------------------------------------------------------
+    @property
+    def changes_file(self) -> Path:
+        """Where every change is kept, across restarts."""
+        return self.runs / "nador_changes.jsonl"
+
+    # --- context (served as resources) -----------------------------------------------------------------------------
 
     def profile(self) -> dict[str, Any]:
         """The monitoring profile as deployed: metrics, targets, images (no chart values)."""
@@ -154,95 +141,76 @@ class NadorTools:
             "ues": sorted(self.monitoring.metamodel.ues),
         }
 
-    def list_changes(self, limit: int = 50) -> dict[str, Any]:
-        """What the tools changed since the server started, newest last, with each outcome.
+    # --- metrics ---------------------------------------------------------------------------------------------------
 
-        Starts, stops, deployments and removals of metrics (with the metric's state before and after), iperf3 tests
-        and experiment runs.
-        """
-        limit = _bounded(limit, 1, 1000, "limit")
-        return {"count": len(self.changes), "file": str(self.changes_file), "changes": self.changes[-limit:]}
-
-    def _metric_state(self, metric: Any) -> dict[str, Any] | None:
-        """A metric of the profile: deployed, running and its options."""
-        metrics = self.monitoring.deployment_model.monitoring.metrics
-        if not isinstance(metric, str) or metric not in type(metrics).model_fields:
-            return None
-        options = metrics.get(metric)
-        return {
-            "deployed": options is not None,
-            "running": metrics.running(metric),
-            "options": options.model_dump(mode="json") if options is not None else None,
-        }
-
-    def _record(self, change: dict[str, Any]) -> None:
-        """Keep a change in memory and append it to nador_changes.jsonl in the runs folder."""
-        self.changes.append(change)
-        self.changes_file.parent.mkdir(parents=True, exist_ok=True)
-        with self.changes_file.open("a") as log:
-            log.write(json.dumps(change, default=str) + "\n")
-
-    # --- metrics ----------------------------------------------------------------------------------------------------
-
-    def list_metrics(self, contains: str = "") -> dict[str, Any]:
-        """The metrics ``query_metric`` can read, with their PromQL; ``contains`` filters their names."""
+    def list_metrics(
+        self, contains: Annotated[str, Field(description="Keep the names that contain this text")] = ""
+    ) -> results.MetricList:
+        """List the metrics query_metric can read, with their PromQL."""
         names = [name for name in self.catalog if contains.lower() in name.lower()]
-        return {"count": len(names), "metrics": [{"name": name, "query": self.catalog[name]} for name in names]}
+        metrics = [results.CatalogMetric(name=name, query=self.catalog[name]) for name in names]
+        return results.MetricList(count=len(metrics), metrics=metrics)
 
     async def query_metric(
-        self, name: str, minutes: int = 5, labels: dict[str, str] | None = None, max_series: int = 20
-    ) -> dict[str, Any]:
-        """The last ``minutes`` of a catalog metric, at most 120 points per series; ``labels`` keeps matching series."""
+        self,
+        name: Annotated[str, Field(description="A metric name from list_metrics")],
+        minutes: Minutes = 5,
+        labels: Annotated[dict[str, str] | None, Field(description="Keep the series with these labels")] = None,
+        max_series: Annotated[int, Field(ge=1, le=50, description="At most this many series")] = 20,
+    ) -> results.MetricValues:
+        """Read the last minutes of a catalog metric, at most 120 points per series."""
         if name not in self.catalog:
-            raise ToolFailure(f"Unknown metric {name!r}: list_metrics gives the metric names")
-        minutes = _bounded(minutes, 1, MAX_MINUTES, "minutes")
-        max_series = _bounded(max_series, 1, MAX_SERIES, "max_series")
+            raise ToolError(f"Unknown metric {name!r}: list_metrics gives the metric names")
         end = time.time()
         start = end - minutes * 60
         step = max(1, minutes * 60 // MAX_POINTS)
         query = self.catalog[name]
         async with self._prometheus() as url:
-            payload = await _get(query_range, url, query, start, end, f"{step}s")
+            payload = await _prometheus_read(query_range, url, query, start, end, f"{step}s")
         if payload.get("status") != "success":
-            raise ToolFailure(f"Prometheus: {payload.get('error', payload)}")
+            raise ToolError(f"Prometheus: {payload.get('error', payload)}")
         wanted = labels or {}
-        series = [
+        matching = [
             item for item in payload["data"]["result"] if all(item["metric"].get(k) == v for k, v in wanted.items())
         ]
-        return {
-            "metric": name,
-            "query": query,
-            "start": start,
-            "end": end,
-            "step_s": step,
-            "series_total": len(series),
-            "truncated": len(series) > max_series,
-            "series": [
-                {
-                    "labels": item["metric"],
-                    "points": [[float(t), _number(v)] for t, v in item["values"]],
-                    "last": _number(item["values"][-1][1]) if item["values"] else None,
-                }
-                for item in series[:max_series]
-            ],
-        }
+        series = [
+            results.Series(
+                labels=item["metric"],
+                points=[(float(t), _number(v)) for t, v in item["values"]],
+                last=_number(item["values"][-1][1]) if item["values"] else None,
+            )
+            for item in matching[:max_series]
+        ]
+        return results.MetricValues(
+            metric=name,
+            query=query,
+            start=start,
+            end=end,
+            step_s=step,
+            series_total=len(matching),
+            truncated=len(matching) > max_series,
+            series=series,
+        )
 
-    async def check_metrics(self, names: list[str] | None = None, minutes: int = 5) -> dict[str, Any]:
-        """Scrape targets that fail, and which catalog metrics (``names``, else all) have data in the last minutes."""
-        minutes = _bounded(minutes, 1, MAX_MINUTES, "minutes")
+    async def check_metrics(
+        self,
+        names: Annotated[list[str] | None, Field(description="Metric names from list_metrics; all if empty")] = None,
+        minutes: Minutes = 5,
+    ) -> results.MetricsCheck:
+        """Check which scrape targets fail and which catalog metrics have data in the last minutes."""
         unknown = sorted(set(names or []) - self.catalog.keys())
         if unknown:
-            raise ToolFailure(f"Unknown metrics: {unknown}")
+            raise ToolError(f"Unknown metrics: {unknown}; list_metrics gives the metric names")
         end = time.time()
         start = end - minutes * 60
         status: dict[str, list[str]] = {}
         errors: dict[str, str] = {}
         async with self._prometheus() as url:
-            targets = await _get(check_targets, url)
+            targets = await _prometheus_read(check_targets, url)
             for name in names or list(self.catalog):
                 try:
-                    payload = await _get(query_range, url, self.catalog[name], start, end, "15s")
-                except ToolFailure as error:
+                    payload = await _prometheus_read(query_range, url, self.catalog[name], start, end, "15s")
+                except ToolError as error:
                     errors[name] = str(error)
                     continue
                 summary = summarize_query(payload)
@@ -251,34 +219,38 @@ class NadorTools:
                 else:
                     status.setdefault(summary["status"], []).append(name)
         unhealthy = [target for target in targets["targets"] if target["health"] != "up"]
-        return {
-            "minutes": minutes,
-            "scrape_targets": {"count": targets["count"], "unhealthy": unhealthy},
-            "metrics": status,
-            "errors": errors,
-        }
+        return results.MetricsCheck(
+            minutes=minutes,
+            scrape_targets=results.ScrapeTargets(count=targets["count"], unhealthy=unhealthy),
+            metrics=status,
+            errors=errors,
+        )
+
+    # --- logs ------------------------------------------------------------------------------------------------------
 
     async def search_logs(
         self,
         *,
-        namespace: str | None = None,
-        pod: str | None = None,
-        container: str | None = None,
-        contains: str | None = None,
-        quiet_layers: list[str] | None = None,
-        keep_from: str = "warning",
-        minutes: int = 10,
-        limit: int = 100,
-    ) -> dict[str, Any]:
-        """The last ``limit`` log lines of the pods (``pod`` is a name prefix) that contain a text, oldest first.
+        namespace: Annotated[str | None, Field(description="Kubernetes namespace (core, ran...)")] = None,
+        pod: Annotated[str | None, Field(description="Beginning of the pod names")] = None,
+        container: Annotated[str | None, Field(description="Container name")] = None,
+        contains: Annotated[str | None, Field(description="Keep the lines that contain this text")] = None,
+        quiet_layers: Annotated[
+            list[str] | None,
+            Field(description="gNB/CU/DU log layers to quiet (PHY, MAC, RLC, PDCP, RRC, NGAP, F1AP...)"),
+        ] = None,
+        keep_from: Annotated[
+            Literal["info", "warning", "error", "none"],
+            Field(description="Lowest level kept of the quiet layers; none leaves them out entirely"),
+        ] = "warning",
+        minutes: Minutes = 10,
+        limit: Annotated[int, Field(ge=1, le=500, description="At most this many lines, the newest")] = 100,
+    ) -> results.LogLines:
+        """Read the last log lines of the pods, oldest first.
 
-        ``quiet_layers`` leaves out the gNB/CU/DU log lines of these layers (PHY, MAC, RLC, RRC, NGAP, F1AP...,
-        in OCUDU and OAI logs) below ``keep_from`` (info, warning, error, or none: the whole layer), as the
-        ``loki_drop`` of an experiment run does; other lines are untouched. Use it to see past chatty layers
-        (OCUDU's PHY at info writes a line per slot).
+        quiet_layers leaves out the gNB/CU/DU lines of these layers below keep_from, in OCUDU and OAI logs, as an
+        experiment run's loki_drop does; use it to see past chatty layers (OCUDU's PHY at info writes a line per slot).
         """
-        minutes = _bounded(minutes, 1, MAX_MINUTES, "minutes")
-        limit = _bounded(limit, 1, MAX_LOG_LINES, "limit")
         matchers = [f"namespace={_quote(namespace)}" if namespace else 'namespace=~".+"']
         if pod:
             matchers.append(f"pod=~{_quote(re.escape(pod) + '.*')}")
@@ -287,41 +259,43 @@ class NadorTools:
         try:
             dropped = ran_log_filter(quiet_layers, keep_from) if quiet_layers else []
         except ValueError as error:
-            raise ToolFailure(str(error)) from error
+            raise ToolError(str(error)) from error
         selector = log_query("{" + ", ".join(matchers) + "}" + (f" |= {_quote(contains)}" if contains else ""), dropped)
         end_ns = time.time_ns()
         start_ns = end_ns - minutes * 60 * 1_000_000_000
         async with self._loki() as url:
             try:
                 records = await asyncio.to_thread(
-                    functools.partial(query_logs, direction="backward"), url, selector, start_ns, end_ns, limit
+                    query_logs, url, selector, start_ns, end_ns, limit, direction="backward"
                 )
             except (OSError, ValueError, RuntimeError) as error:
-                raise ToolFailure(f"Loki: {error}") from error
-        return {
-            "selector": selector,
-            "dropped_lines_matching": dropped,
-            "minutes": minutes,
-            "truncated": len(records) >= limit,
-            "lines": [
-                {
-                    "time_ns": int(record["timestamp_ns"]),
-                    "pod": record["labels"].get("pod"),
-                    "container": record["labels"].get("container"),
-                    "line": record["line"][:MAX_LINE_CHARS],
-                }
-                for record in records
-            ],
-        }
+                raise ToolError(f"Loki: {error}") from error
+        lines = [
+            results.LogLine(
+                time_ns=int(record["timestamp_ns"]),
+                pod=record["labels"].get("pod"),
+                container=record["labels"].get("container"),
+                line=record["line"][:MAX_LINE_CHARS],
+            )
+            for record in records
+        ]
+        return results.LogLines(
+            selector=selector,
+            dropped_lines_matching=dropped,
+            minutes=minutes,
+            truncated=len(records) >= limit,
+            lines=lines,
+        )
 
-    # --- UEs --------------------------------------------------------------------------------------------------------
+    # --- UEs and probes --------------------------------------------------------------------------------------------
 
-    async def ue_context(self, limit: int = 100) -> dict[str, Any]:
-        """The UEs the UE mapper knows (IMSI, IP, slice, tunnels...) and the RNTI of each in the RAN."""
-        limit = _bounded(limit, 1, MAX_UES, "limit")
+    async def get_ue_context(
+        self, limit: Annotated[int, Field(ge=1, le=500, description="At most this many UEs")] = 100
+    ) -> results.UeContext:
+        """Get the UEs the UE mapper knows (IMSI, IP, slice, tunnels...) and the RNTI of each in the RAN."""
         model = self.monitoring.deployment_model
         if not model.monitoring.needs_session_stack:
-            raise ToolFailure("The UE mapper is not deployed: turn on a session metric (rtt, throughput...)")
+            raise ToolError("The UE mapper is not deployed: deploy a session metric (rtt, throughput...) first")
         path = (
             f"/api/v1/namespaces/{model.monitoring.namespace}/services/http:ue-mapper-api:8080/proxy/"
             f"inventory/ues?limit={limit}"
@@ -330,234 +304,311 @@ class NadorTools:
         rntis = []
         if model.monitoring.metrics.ran_kpis or model.monitoring.metrics.csi:
             async with self._prometheus() as url:
-                payload = await _get(http_json, f"{url.rstrip('/')}/api/v1/query", {"query": "ran_ue_info"})
+                payload = await _prometheus_read(http_json, f"{url.rstrip('/')}/api/v1/query", {"query": "ran_ue_info"})
             rntis = [item["metric"] for item in payload.get("data", {}).get("result", [])]
-        return inventory | {"rntis": rntis}
+        return results.UeContext(inventory=inventory, rntis=rntis)
 
-    # --- probes -----------------------------------------------------------------------------------------------------
-
-    def probe_status(self) -> dict[str, Any]:
-        """Each metric of the profile: deployed, running, and whether start_metric/stop_metric can switch it."""
+    def get_probe_status(self) -> results.ProbeStatus:
+        """Get each metric of the profile: running, and whether start_metric and stop_metric can switch it."""
         metrics = self.monitoring.deployment_model.monitoring.metrics
-        return {
-            "metrics": [
-                {
-                    "metric": name,
-                    "profile_path": metric_path(name),
-                    "running": metrics.running(name),
-                    "switchable": name in CONTROLLER_METRICS or name in HOST_PROBES,
-                }
-                for names in METRIC_GROUPS.values()
-                for name in names
-                if metrics.available(name)
-            ]
-        }
+        states = [
+            results.ProbeState(
+                metric=name,
+                profile_path=metric_path(name),
+                running=metrics.running(name),
+                switchable=name in CONTROLLER_METRICS or name in HOST_PROBES,
+            )
+            for names in METRIC_GROUPS.values()
+            for name in names
+            if metrics.available(name)
+        ]
+        return results.ProbeStatus(metrics=states)
 
-    @_changes
     async def start_metric(
-        self, metric: str, imsis: list[str] | None = None, slices: list[str] | None = None, at: list[str] | None = None
-    ) -> dict[str, Any]:
-        """Start a deployed probe metric, or change its scope (UEs, slices, gNB/UPF), without reinstalling."""
+        self,
+        metric: Metric,
+        imsis: Annotated[list[str] | None, Field(description="Only these UEs (IMSIs)")] = None,
+        slices: Annotated[list[str] | None, Field(description="Only these slices (SST-SD)")] = None,
+        at: Annotated[list[str] | None, Field(description="Only at these RAN or UPF components")] = None,
+    ) -> results.MetricState:
+        """Start a deployed probe metric, or change its scope (UEs, slices, gNB/UPF), without reinstalling it."""
         try:
             await self.monitoring.start(metric, imsis=imsis, slices=slices, at=at, quiet=True)
         except ValueError as error:
-            raise ToolFailure(str(error)) from error
-        return {"metric": metric, "running": True}
+            raise ToolError(str(error)) from error
+        return self._metric(metric)
 
-    @_changes
-    async def stop_metric(self, metric: str) -> dict[str, Any]:
+    async def stop_metric(self, metric: Metric) -> results.MetricState:
         """Stop a deployed probe metric; start_metric resumes it."""
         try:
             await self.monitoring.stop(metric, quiet=True)
         except ValueError as error:
-            raise ToolFailure(str(error)) from error
-        return {"metric": metric, "running": False}
+            raise ToolError(str(error)) from error
+        return self._metric(metric)
 
-    @_changes
-    async def deploy_metric(self, metric: str, options: dict[str, Any] | bool = True) -> dict[str, Any]:
-        """Deploy a metric on the running monitoring, or redeploy it with new options (reinstalls its releases).
-
-        ``options`` are written as in monitoring.yaml: every option of the metric, or true for one without options.
-        """
+    async def deploy_metric(
+        self,
+        metric: Metric,
+        options: Annotated[
+            dict[str, Any] | bool,
+            Field(description="Every option of the metric, as in monitoring.yaml; true for a metric without options"),
+        ] = True,
+    ) -> results.MetricState:
+        """Deploy a metric on the running monitoring, or redeploy it with new options (reinstalls its Helm releases)."""
         try:
             await self.monitoring.deploy_probe(metric, options, quiet=True)
         except ValueError as error:
-            raise ToolFailure(str(error)) from error
-        return {"metric": metric, "profile_path": metric_path(metric), "deployed": True}
+            raise ToolError(str(error)) from error
+        return self._metric(metric)
 
-    @_changes
-    async def remove_metric(self, metric: str) -> dict[str, Any]:
-        """Undeploy a metric, uninstalling the releases nothing else needs; its data stops."""
+    async def remove_metric(self, metric: Metric) -> results.MetricState:
+        """Remove a metric: uninstall the Helm releases nothing else needs; its data stops."""
         try:
             await self.monitoring.remove_probe(metric, quiet=True)
         except ValueError as error:
-            raise ToolFailure(str(error)) from error
-        return {"metric": metric, "deployed": False}
+            raise ToolError(str(error)) from error
+        return self._metric(metric)
 
-    # --- traffic ----------------------------------------------------------------------------------------------------
+    def metric_state(self, metric: str) -> dict[str, Any] | None:
+        """A metric of the profile, for the change record: deployed, running and its options; None if unknown."""
+        metrics = self.monitoring.deployment_model.monitoring.metrics
+        if metric not in type(metrics).model_fields:
+            return None
+        options = metrics.get(metric)
+        return {
+            "deployed": options is not None,
+            "running": metrics.running(metric),
+            "options": options.model_dump(mode="json") if options is not None else None,
+        }
 
-    @_changes
+    def _metric(self, metric: str) -> results.MetricState:
+        metrics = self.monitoring.deployment_model.monitoring.metrics
+        return results.MetricState(
+            metric=metric, deployed=metrics.get(metric) is not None, running=metrics.running(metric)
+        )
+
+    # --- traffic ---------------------------------------------------------------------------------------------------
+
     async def setup_traffic(
-        self, server: str, interface: str, clients: list[str], physical_ues: bool = False
-    ) -> dict[str, Any]:
-        """Prepare iperf3 between UEs (``clients``) and a server node: install it, find each UE's tunnel address.
-
-        ``clients`` are UE containers, or UE machines reached over SSH with ``physical_ues``; ``interface`` is their
-        tunnel interface (oaitun_ue1, tun_srsue...).
-        """
+        self,
+        server: Annotated[str, Field(description="The node that runs the iperf3 server")],
+        interface: Annotated[str, Field(description="The UEs' tunnel interface (oaitun_ue1, tun_srsue...)")],
+        clients: Annotated[list[str], Field(min_length=1, description="The UEs to run tests from")],
+        physical_ues: Annotated[bool, Field(description="UE machines reached over SSH, not UE containers")] = False,
+    ) -> results.TrafficSetup:
+        """Prepare iperf3 between UEs and a server node: install it and find each UE's tunnel address."""
         base = self._ifran()
         try:
             manager = ProvisioningManagement(preceding=base) if physical_ues else UEManagement(preceding=base)
-            self._iperf = await Iperf.setup(manager, server=server, interface=interface, clients=clients)
+            iperf = await Iperf.setup(manager, server=server, interface=interface, clients=clients)
         except (ValueError, RuntimeError, ReferenceNotFoundError) as error:
-            raise ToolFailure(str(error)) from error
-        return {"server": server, "ue_addresses": self._iperf.ue_ips}
+            raise ToolError(str(error)) from error
+        handle = _handle("traffic")
+        self._traffic[handle] = Traffic(iperf)
+        return results.TrafficSetup(traffic=handle, server=server, ue_addresses=iperf.ue_ips)
 
-    @_changes
     async def run_traffic(
-        self, client: str, direction: Literal["uplink", "downlink"], seconds: int = 10
-    ) -> dict[str, Any]:
-        """Run an iperf3 test from a UE (uplink or downlink) and return its throughput; saved in the recording run."""
-        if self._iperf is None:
-            raise ToolFailure("Call setup_traffic first")
-        if client not in self._iperf.ue_ips:
-            raise ToolFailure(f"Unknown client {client!r}: {sorted(self._iperf.ue_ips)}")
-        seconds = _bounded(seconds, 1, MAX_TRAFFIC_SECONDS, "seconds")
-        report = await self._iperf.run(client, direction, seconds)
-        self._tests += 1
-        name = f"{client}_{direction}_{self._tests}"
-        saved = None
-        if self._run is not None:
-            saved = str(self._run.save_json(f"{name}.json", report))
-        return {"test": name, "seconds": seconds, "saved": saved} | _throughput(report)
+        self,
+        traffic: Annotated[str, Field(description="The handle setup_traffic returned")],
+        client: Annotated[str, Field(description="One of the UEs given to setup_traffic")],
+        direction: Literal["uplink", "downlink"],
+        seconds: Annotated[int, Field(ge=1, le=120, description="Duration of the test")] = 10,
+        experiment: Annotated[str | None, Field(description="Save the report in this experiment")] = None,
+    ) -> results.TrafficTest:
+        """Run an iperf3 test from a UE, uplink or downlink, and return its throughput."""
+        setup = self._traffic.get(traffic)
+        if setup is None:
+            raise ToolError(f"Unknown traffic {traffic!r}: setup_traffic gives one")
+        if client not in setup.iperf.ue_ips:
+            raise ToolError(f"Unknown client {client!r}: the clients are {sorted(setup.iperf.ue_ips)}")
+        run = self._experiment(experiment).run if experiment else None
+        report = await setup.iperf.run(client, direction, seconds)
+        setup.tests += 1
+        name = f"{client}_{direction}_{setup.tests}"
+        saved = str(run.save_json(f"{name}.json", report)) if run else None
+        return results.TrafficTest(test=name, seconds=seconds, saved=saved, **_throughput(report))
 
-    # --- handover ---------------------------------------------------------------------------------------------------
+    # --- handover --------------------------------------------------------------------------------------------------
 
-    async def watch_handover(self, source: str, target: str, cucp: str = "cucp") -> dict[str, Any]:
-        """Note the RAN containers before an F1 handover from ``source`` to ``target``; then trigger it."""
+    async def watch_handover(
+        self,
+        source: Annotated[str, Field(description="The source DU")],
+        target: Annotated[str, Field(description="The target DU")],
+        cucp: Annotated[str, Field(description="The CU (OAI) or CU-CP (OCUDU) of both DUs")] = "cucp",
+    ) -> results.HandoverWatchStarted:
+        """Note the RAN containers before an F1 handover from source to target; trigger the handover after this."""
         try:
-            self._watch = await HandoverWatch(
+            watch = await HandoverWatch(
                 RANManagement(preceding=self._ifran()), source=source, target=target, cucp=cucp
             ).start()
         except ValueError as error:
-            raise ToolFailure(str(error)) from error
-        return {"watching": {"cucp": cucp, "source": source, "target": target}}
+            raise ToolError(str(error)) from error
+        handle = _handle("watch")
+        self._watches[handle] = watch
+        return results.HandoverWatchStarted(watch=handle, cucp=cucp, source=source, target=target)
 
-    async def handover_report(self, ue: str) -> dict[str, Any]:
-        """Each step of the handover watched, proved or not by a log line, and the diagnosis of the first missing one.
+    async def get_handover_report(
+        self,
+        watch: Annotated[str, Field(description="The handle watch_handover returned")],
+        ue: Annotated[
+            str, Field(description="The CU UE ID with OAI; the C-RNTI in the source cell (0x4601) with OCUDU")
+        ],
+    ) -> results.HandoverResult:
+        """Get each step of the watched handover, proved or not by a log line, and why the first missing one failed."""
+        handover = self._watches.get(watch)
+        if handover is None:
+            raise ToolError(f"Unknown watch {watch!r}: call watch_handover before triggering the handover")
+        identifier: int | str = ue
+        if handover.implementation == "oai":
+            if not ue.isdigit():
+                raise ToolError(f"With OAI, ue is the CU UE ID (a number), not {ue!r}")
+            identifier = int(ue)
+        report = await handover.report(identifier, quiet=True)
+        steps = [
+            results.HandoverStep(step=s.key, title=s.title, ok=s.ok, detail=s.detail, evidence=s.evidence)
+            for s in report.steps
+        ]
+        return results.HandoverResult(
+            implementation=report.implementation,
+            ue=report.ue,
+            source=report.source,
+            target=report.target,
+            success=report.success,
+            diagnosis=report.diagnosis,
+            steps=steps,
+            aftermath=report.aftermath,
+            rntis=report.rntis,
+            ue_location=report.ue_location,
+            restarts=report.restarts,
+        )
 
-        ``ue`` is the CU UE ID with OAI, the C-RNTI in the source cell (``0x4601``) with OCUDU.
+    # --- experiments -----------------------------------------------------------------------------------------------
+
+    async def start_experiment(
+        self, name: Annotated[str, Field(min_length=1, max_length=80, description="Name of the experiment")]
+    ) -> results.ExperimentStarted:
+        """Start recording an experiment run: setup snapshot, UE context and, at the end, metrics and logs.
+
+        One experiment is recorded at a time; finish_experiment ends it.
         """
-        if self._watch is None:
-            raise ToolFailure("Call watch_handover before triggering the handover")
-        identifier: int | str = int(ue) if self._watch.implementation == "oai" else ue
-        return _report(await self._watch.report(identifier, quiet=True))
-
-    # --- experiments ------------------------------------------------------------------------------------------------
-
-    @_changes
-    async def start_experiment(self, name: str) -> dict[str, Any]:
-        """Start recording an experiment run: setup snapshot, UE context and, at the end, metrics and logs."""
-        if self._run is not None:
-            raise ToolFailure(f"The run {self._run.name!r} is still recording: finish_experiment first")
+        if self._experiments:
+            (recording,) = self._experiments
+            raise ToolError(f"The experiment {recording!r} is still recording: finish_experiment first")
         directory = self.runs / f"{time.strftime('%Y%m%d-%H%M%S')}-{safe_name(name)}"
         run = ExperimentRun(directory, name=name, monitoring=self.monitoring, **self.run_options)
         await run.__aenter__()
-        self._run = run
-        return {"run": directory.name, "directory": str(directory)}
+        self._experiments[directory.name] = Experiment(run)
+        return results.ExperimentStarted(experiment=directory.name, directory=str(directory))
 
-    @_changes
-    def start_section(self, name: str) -> dict[str, Any]:
-        """Mark the start of a named section (a test, a load level...) of the run."""
-        run = self._active_run()
-        if self._section is not None:
-            raise ToolFailure(f"The section {self._section[0]!r} is open: end_section first")
-        section = run.section(name)
+    def start_section(
+        self,
+        experiment: ExperimentHandle,
+        name: Annotated[str, Field(min_length=1, description="Name of the section (a test, a load level...)")],
+    ) -> results.Section:
+        """Mark the start of a named section of the experiment; end_section closes it."""
+        recording = self._experiment(experiment)
+        if recording.section is not None:
+            raise ToolError(f"The section {recording.section[0]!r} is open: end_section first")
+        section = recording.run.section(name)
         try:
             section.__enter__()
         except ValueError as error:
-            raise ToolFailure(str(error)) from error
-        self._section = (name, section)
-        return {"section": name, "started": time.time()}
+            raise ToolError(str(error)) from error
+        recording.section = (name, section)
+        return results.Section(experiment=experiment, section=name, time=time.time())
 
-    @_changes
-    def end_section(self) -> dict[str, Any]:
-        """Mark the end of the open section."""
-        return self._close_section()
-
-    def _close_section(self) -> dict[str, Any]:
-        if self._section is None:
-            raise ToolFailure("No section is open")
-        name, section = self._section
+    def end_section(self, experiment: ExperimentHandle) -> results.Section:
+        """Mark the end of the experiment's open section."""
+        recording = self._experiment(experiment)
+        if recording.section is None:
+            raise ToolError("No section is open: start_section first")
+        name, section = recording.section
         section.__exit__(None, None, None)
-        self._section = None
-        return {"section": name, "ended": time.time()}
+        recording.section = None
+        return results.Section(experiment=experiment, section=name, time=time.time())
 
-    @_changes
-    async def finish_experiment(self) -> dict[str, Any]:
-        """End the run and collect its evidence (metrics, logs, CSI...); return its summary."""
-        run = self._active_run()
-        if self._section is not None:
-            self._close_section()
-        self._run = None
-        with suppress(RuntimeError):  # incomplete collection: recorded in the metadata returned below
-            await run.__aexit__(None, None, None)
-        return self.read_run(run.directory.name)
+    async def finish_experiment(self, experiment: ExperimentHandle) -> results.Run:
+        """End the experiment (and its open section) and collect its evidence (metrics, logs...); return the run."""
+        recording = self._experiment(experiment)
+        if recording.section is not None:
+            self.end_section(experiment)
+        del self._experiments[experiment]
+        with suppress(RuntimeError):  # an incomplete collection is recorded in the run's metadata, returned below
+            await recording.run.__aexit__(None, None, None)
+        return self.read_run(experiment)
 
-    def list_runs(self) -> dict[str, Any]:
-        """The experiment runs under the runs folder, newest first."""
-        runs = []
-        for metadata in sorted(self.runs.glob("*/experiment_metadata.json"), reverse=True):
-            data = json.loads(metadata.read_text())
-            runs.append(
-                {
-                    "run": metadata.parent.name,
-                    "name": data.get("name"),
-                    "status": data.get("status"),
-                    "warnings": len(data.get("warnings", [])),
-                }
+    def list_runs(self) -> results.RunList:
+        """List the experiment runs of the runs folder, newest first, with their number of warnings."""
+        entries = []
+        for path in sorted(self.runs.glob("*/experiment_metadata.json"), reverse=True):
+            metadata = json.loads(path.read_text())
+            entries.append(
+                results.RunEntry(
+                    run=path.parent.name,
+                    name=metadata.get("name"),
+                    status=metadata.get("status"),
+                    warnings=len(metadata.get("warnings", [])),
+                )
             )
-        return {"runs": runs}
+        return results.RunList(runs=entries)
 
-    def read_run(self, run: str) -> dict[str, Any]:
-        """A run's outcome, warnings, timeline, collection errors, iperf results and files.
-
-        ``warnings`` are caveats about the collected data that did not fail the run, such as an OAI gNB or DU pod
-        that served several cells (its L1 metrics are then not per cell): take them into account before concluding.
-        """
+    def read_run(
+        self, run: Annotated[str, Field(description="A run from list_runs (or an experiment handle)")]
+    ) -> results.Run:
+        """Read an experiment run: its outcome, warnings, timeline, collection errors, iperf3 results and files."""
         directory = (self.runs / run).resolve()
         if directory.parent != self.runs.resolve() or not (directory / "experiment_metadata.json").is_file():
-            raise ToolFailure(f"Unknown run {run!r}: list_runs gives the runs")
+            raise ToolError(f"Unknown run {run!r}: list_runs gives the runs")
         metadata = json.loads((directory / "experiment_metadata.json").read_text())
         recap = directory / "timeline_recap.txt"
         iperf = iperf_summary(directory)
-        return {
-            "run": run,
-            "warnings": metadata.get("warnings", []),
-            "metadata": metadata,
-            "timeline": recap.read_text().splitlines() if recap.is_file() else [],
-            "iperf": [] if iperf.startswith("No iperf report") else iperf.splitlines(),
-            "files": sorted(path.name + ("/" if path.is_dir() else "") for path in directory.iterdir()),
-        }
+        return results.Run(
+            run=run,
+            status=metadata.get("status"),
+            warnings=metadata.get("warnings", []),
+            metadata=metadata,
+            timeline=recap.read_text().splitlines() if recap.is_file() else [],
+            iperf=[] if iperf.startswith("No iperf report") else iperf.splitlines(),
+            files=sorted(path.name + ("/" if path.is_dir() else "") for path in directory.iterdir()),
+        )
 
-    def _active_run(self) -> ExperimentRun:
-        if self._run is None:
-            raise ToolFailure("No experiment is recording: start_experiment first")
-        return self._run
+    def _experiment(self, handle: str) -> Experiment:
+        if handle not in self._experiments:
+            raise ToolError(f"No experiment {handle!r} is recording: start_experiment gives one")
+        return self._experiments[handle]
 
-    # --- access -----------------------------------------------------------------------------------------------------
+    # --- what the tools changed ------------------------------------------------------------------------------------
+
+    def list_changes(
+        self, limit: Annotated[int, Field(ge=1, le=1000, description="At most this many, the newest")] = 50
+    ) -> results.ChangeList:
+        """List what the tools changed since the server started, newest last, with each outcome.
+
+        Starts, stops, deployments and removals of metrics (with the metric's state before and after), iperf3 tests
+        and experiments.
+        """
+        return results.ChangeList(count=len(self.changes), file=str(self.changes_file), changes=self.changes[-limit:])
+
+    def record(self, change: dict[str, Any]) -> None:
+        """Keep a change in memory and append it to nador_changes.jsonl in the runs folder."""
+        self.changes.append(change)
+        self.changes_file.parent.mkdir(parents=True, exist_ok=True)
+        with self.changes_file.open("a") as log:
+            log.write(json.dumps(change, default=str) + "\n")
+
+    # --- access to Prometheus, Loki and the cluster ----------------------------------------------------------------
 
     @asynccontextmanager
     async def _prometheus(self) -> AsyncIterator[str]:
-        """Prometheus' URL: given, or a tunnel open while the context is."""
+        """Prometheus' URL: the given one, or an SSH tunnel open while the context is."""
         async with self._backend("Prometheus", self.prometheus_url, prometheus_connection) as url:
             yield url
 
     @asynccontextmanager
     async def _loki(self) -> AsyncIterator[str]:
-        """Loki's URL: given, or a tunnel open while the context is."""
+        """Loki's URL: the given one, or an SSH tunnel open while the context is."""
         if not self.monitoring.deployment_model.monitoring.metrics.log_groups and not self.loki_url:
-            raise ToolFailure("No logs are collected: turn on ran.logs, core.logs or host.logs")
+            raise ToolError("No logs are collected: deploy ran_logs, core_logs or host_logs first")
         async with self._backend("Loki", self.loki_url, loki_connection) as url:
             yield url
 
@@ -570,7 +621,7 @@ class NadorTools:
             try:
                 opened = await stack.enter_async_context(connection(self.monitoring))
             except (RuntimeError, ValueError, TimeoutError) as error:
-                raise ToolFailure(f"{name} is not reachable: {error}") from error
+                raise ToolError(f"{name} is not reachable: {error}") from error
             yield opened
 
     def _ifran(self) -> BaseManagement:
@@ -583,19 +634,35 @@ class NadorTools:
     async def _kubectl(self, *args: str) -> str:
         master = self.monitoring.deployment_model.params.k8s.master_node
         if master is None:
-            raise ToolFailure("The deployment has no Kubernetes control node")
+            raise ToolError("The deployment has no Kubernetes control node")
         output = await ProvisioningManagement(preceding=self._ifran()).run_node_command(
             command=["kubectl", "--kubeconfig", KUBECONFIG, *args], nodes=[master], become=True, quiet=True
         )
         return str(output)
 
 
-async def _get(function: Any, *args: Any) -> Any:
-    """An HTTP read of Prometheus in a thread; a failure is explained, not a crash."""
+def _handle(kind: str) -> str:
+    """A new handle: its kind and a random part (``watch-3f9a1c2b``)."""
+    return f"{kind}-{secrets.token_hex(4)}"
+
+
+async def _prometheus_read(function: Any, *args: Any) -> Any:
+    """A read of Prometheus, in a thread; a failure is a tool error, not a crash."""
     try:
         return await asyncio.to_thread(function, *args)
     except (OSError, ValueError) as error:
-        raise ToolFailure(f"Prometheus: {error}") from error
+        raise ToolError(f"Prometheus: {error}") from error
+
+
+def _number(value: str) -> float | None:
+    """A Prometheus value; None for NaN or infinity, which JSON cannot carry."""
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _quote(value: str) -> str:
+    """A LogQL string literal."""
+    return json.dumps(value)
 
 
 def _throughput(report: dict[str, Any]) -> dict[str, Any]:
@@ -607,23 +674,4 @@ def _throughput(report: dict[str, Any]) -> dict[str, Any]:
         "sent_mbps": round(sent["bits_per_second"] / 1e6, 2) if "bits_per_second" in sent else None,
         "received_mbps": round(received["bits_per_second"] / 1e6, 2) if "bits_per_second" in received else None,
         "retransmits": sent.get("retransmits"),
-    }
-
-
-def _report(report: HandoverReport) -> dict[str, Any]:
-    return {
-        "implementation": report.implementation,
-        "ue": report.ue,
-        "source": report.source,
-        "target": report.target,
-        "success": report.success,
-        "diagnosis": report.diagnosis,
-        "steps": [
-            {"step": step.key, "title": step.title, "ok": step.ok, "detail": step.detail, "evidence": step.evidence}
-            for step in report.steps
-        ],
-        "aftermath": report.aftermath,
-        "rntis": report.rntis,
-        "ue_location": report.ue_location,
-        "restarts": report.restarts,
     }

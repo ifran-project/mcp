@@ -10,62 +10,151 @@ or from a notebook, on the live deployment, for a client that connects over HTTP
     # claude mcp add --transport http nador http://127.0.0.1:8765/mcp
     await mcp.stop()
 
-Read-only tools observe; the tools that change something (start or stop a probe, record an experiment) are marked
-as such for the client, and ``--read-only`` (``read_only=True``) leaves them out.
+This file only puts NADOR's tools (``tools.py``) on MCP: ``TOOLS`` lists them, with what each may change, and
+``Guard`` sees every call to limit the call rate and record what changed. ``--read-only`` leaves out every tool that
+changes something.
 """
 
 import argparse
 import asyncio
 import contextlib
-import functools
 import ipaddress
 import socket
-from collections.abc import Callable, Iterator
+import time
+from collections import deque
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
 import yaml
+from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
-from mcp_types import ToolAnnotations
+from mcp_types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import BaseModel
 
 from nador.deployment import MonitoringManagement
-from nador.mcp.tools import NadorTools, ToolFailure
+from nador.mcp.tools import NadorTools
 
 INSTRUCTIONS = """\
-NADOR monitors a 5G network deployed by IFRAN (core, RAN, UEs). Read the network and profile resources first.
-Metrics: list_metrics gives the names, query_metric reads one over the last minutes, check_metrics tells which
-have data. search_logs reads the pods' logs, ue_context maps UEs (IMSI, IP, slice, RNTI). For an F1 handover, call
-watch_handover before it is triggered and handover_report after. Experiments: start_experiment, start_section and
-end_section around each test, finish_experiment collects the evidence; setup_traffic then run_traffic runs iperf3
-from the UEs. deploy_metric and remove_metric change what is monitored (they reinstall Helm releases). NADOR does
-not change the 5G network itself.
+NADOR monitors a 5G network deployed by IFRAN (core, RAN, UEs); it does not change the network itself.
+Read the nador://network and nador://profile resources first.
+Metrics: list_metrics names them, query_metric reads one, check_metrics tells which have data.
+search_logs reads the pods' logs; get_ue_context maps the UEs (IMSI, IP, slice, RNTI).
+Handover: watch_handover before triggering it, then get_handover_report with the watch it returned.
+Experiments: start_experiment returns an experiment handle for start_section, end_section, run_traffic and
+finish_experiment; setup_traffic returns a traffic handle for run_traffic (iperf3 from the UEs).
+deploy_metric and remove_metric change what is monitored (they reinstall Helm releases).
 """
 
-READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
-CHANGE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
-REMOVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False)
-RECORD = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
+# What a tool may do, for the client (clients treat annotations as hints, not guarantees)
+READS = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+CHANGES = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+REMOVES = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False)
+RECORDS = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
+
+# Every tool, in the order clients list them: the NadorTools method, its title, and what it may do
+TOOLS = (
+    ("list_metrics", "List the metrics", READS),
+    ("query_metric", "Read a metric", READS),
+    ("check_metrics", "Check the metrics", READS),
+    ("search_logs", "Search the logs", READS),
+    ("get_ue_context", "Get the UEs", READS),
+    ("get_probe_status", "Get the probes", READS),
+    ("watch_handover", "Watch a handover", READS),
+    ("get_handover_report", "Get a handover report", READS),
+    ("list_runs", "List the experiment runs", READS),
+    ("read_run", "Read an experiment run", READS),
+    ("list_changes", "List what the tools changed", READS),
+    ("start_metric", "Start a metric", CHANGES),
+    ("stop_metric", "Stop a metric", CHANGES),
+    ("deploy_metric", "Deploy a metric", CHANGES),
+    ("remove_metric", "Remove a metric", REMOVES),
+    ("setup_traffic", "Set up iperf3", CHANGES),
+    ("run_traffic", "Run an iperf3 test", RECORDS),
+    ("start_experiment", "Start an experiment", RECORDS),
+    ("start_section", "Start a section", RECORDS),
+    ("end_section", "End a section", RECORDS),
+    ("finish_experiment", "Finish an experiment", RECORDS),
+)
+CHANGING_TOOLS = {name for name, _, annotations in TOOLS if not annotations.read_only_hint}
+
+MAX_CALLS_PER_MINUTE = 60  # every tool call counts
+MINUTE = 60.0
 
 
-def _explained(method: Callable[..., Any]) -> Callable[..., Any]:
-    """A tool whose expected failures reach the agent with their reason."""
+class Guard:
+    """Sees every request to the server: limits the rate of tool calls and records the calls that change something.
 
-    @functools.wraps(method)
-    async def tool(*args: Any, **kwargs: Any) -> Any:
+    A call over the limit is refused as a tool error, which tells the agent when to try again. A call of a tool that
+    changes something is recorded (``NadorTools.record``), even when it fails: when, which tool, its arguments and
+    its outcome, and for a metric its state before and after.
+    """
+
+    def __init__(self, tools: NadorTools, max_calls_per_minute: int = MAX_CALLS_PER_MINUTE) -> None:
+        self.tools = tools
+        self.max_calls_per_minute = max_calls_per_minute
+        self.calls: deque[float] = deque()  # times of the calls of the last minute
+
+    async def __call__(self, ctx: ServerRequestContext[Any, Any], call_next: CallNext) -> HandlerResult:
+        """Handle one request: other requests than tool calls pass through unchanged."""
+        if ctx.method != "tools/call":
+            return await call_next(ctx)
+        if wait := self._wait():
+            return _tool_error(f"Too many tool calls: at most {self.max_calls_per_minute} a minute; retry in {wait} s")
+        params = ctx.params or {}
+        tool, arguments = params.get("name"), params.get("arguments") or {}
+        if tool not in CHANGING_TOOLS:
+            return await call_next(ctx)
+        metric = arguments.get("metric") if isinstance(arguments.get("metric"), str) else None
+        change: dict[str, Any] = {
+            "time": datetime.now(UTC).isoformat(timespec="seconds"),
+            "tool": tool,
+            "arguments": arguments,
+        }
+        if metric:
+            change["before"] = self.tools.metric_state(metric)
         try:
-            result = method(*args, **kwargs)
-            return await result if hasattr(result, "__await__") else result
-        except ToolFailure as failure:
-            raise ToolError(str(failure)) from failure
+            result = await call_next(ctx)
+        except Exception as error:
+            self.tools.record(change | {"error": str(error)})
+            raise
+        answer = result.model_dump(by_alias=True) if isinstance(result, BaseModel) else result or {}
+        if answer.get("isError"):
+            message = " ".join(item.get("text", "") for item in answer.get("content", []))
+            change["error"] = message.removeprefix(f"Error executing tool {tool}: ")  # the SDK's prefix
+        else:
+            change["result"] = answer.get("structuredContent")
+            if metric:
+                change["after"] = self.tools.metric_state(metric)
+        self.tools.record(change)
+        return result
 
-    return tool
+    def _wait(self) -> int:
+        """Seconds until a new call is allowed; 0 if it is, and then the call is counted."""
+        now = time.monotonic()
+        while self.calls and now - self.calls[0] >= MINUTE:
+            self.calls.popleft()
+        if len(self.calls) >= self.max_calls_per_minute:
+            return max(1, round(MINUTE - (now - self.calls[0])))
+        self.calls.append(now)
+        return 0
 
 
-def build_server(tools: NadorTools, *, read_only: bool = False) -> MCPServer:
-    """The MCP server of these tools; ``read_only`` leaves out the tools that change something."""
-    server = MCPServer("nador", instructions=INSTRUCTIONS)
+def build_server(
+    tools: NadorTools, *, read_only: bool = False, max_calls_per_minute: int = MAX_CALLS_PER_MINUTE
+) -> MCPServer:
+    """The MCP server of these tools; ``read_only`` leaves out every tool that changes something."""
+    server = MCPServer(
+        "nador",
+        title="NADOR",
+        version=version("nador"),
+        instructions=INSTRUCTIONS,
+        middleware=[Guard(tools, max_calls_per_minute)],
+    )
 
+    # Resources: context the agent (or the user, in the client) can read without calling a tool
     @server.resource("nador://network", mime_type="application/json", description=tools.network.__doc__)
     def network() -> dict[str, Any]:
         return tools.network()
@@ -76,60 +165,35 @@ def build_server(tools: NadorTools, *, read_only: bool = False) -> MCPServer:
 
     @server.resource("nador://metrics", mime_type="application/json", description=tools.list_metrics.__doc__)
     def metrics() -> dict[str, Any]:
-        return tools.list_metrics()
+        return tools.list_metrics().model_dump()
 
     @server.resource("nador://changes", mime_type="application/json", description=tools.list_changes.__doc__)
     def changes() -> dict[str, Any]:
-        return tools.list_changes(limit=1000)
+        return tools.list_changes(limit=1000).model_dump()
 
-    readers = (
-        tools.list_metrics,
-        tools.query_metric,
-        tools.check_metrics,
-        tools.search_logs,
-        tools.ue_context,
-        tools.probe_status,
-        tools.watch_handover,
-        tools.handover_report,
-        tools.list_runs,
-        tools.read_run,
-        tools.list_changes,
-    )
-    for method in readers:
-        server.tool(annotations=READ)(_explained(method))
-    if not read_only:
-        for method in (tools.start_metric, tools.stop_metric, tools.deploy_metric, tools.setup_traffic):
-            server.tool(annotations=CHANGE)(_explained(method))
-        server.tool(annotations=REMOVE)(_explained(tools.remove_metric))
-        recorders = (
-            tools.start_experiment,
-            tools.start_section,
-            tools.end_section,
-            tools.finish_experiment,
-            tools.run_traffic,
-        )
-        for method in recorders:
-            server.tool(annotations=RECORD)(_explained(method))
+    for name, title, annotations in TOOLS:
+        if read_only and name in CHANGING_TOOLS:
+            continue
+        server.add_tool(getattr(tools, name), name=name, title=title, annotations=annotations, structured_output=True)
     return server
 
 
-def _uvicorn(config: Any) -> Any:
-    """The uvicorn server without its signal handlers: a notebook kernel keeps its own (interrupt, shutdown)."""
-    import uvicorn  # noqa: PLC0415 - comes with the mcp extra
+def _tool_error(message: str) -> CallToolResult:
+    """A tool result the agent reads as an error (``isError``)."""
+    return CallToolResult(content=[TextContent(type="text", text=message)], is_error=True)
 
-    class Server(uvicorn.Server):
-        @contextlib.contextmanager
-        def capture_signals(self) -> Iterator[None]:
-            yield
 
-    return Server(config)
+# --- serving from a notebook, over HTTP --------------------------------------------------------------------------
 
 
 class RunningServer:
     """The NADOR MCP server running in the background of a notebook; ``url`` is where clients connect."""
 
     def __init__(self, uvicorn_server: Any, task: asyncio.Task, url: str, tools: NadorTools) -> None:
-        self._server, self._task, self.url, self.tools = uvicorn_server, task, url, tools
+        self._server = uvicorn_server
+        self._task = task
+        self.url = url
+        self.tools = tools
 
     def changes(self) -> str:
         """What the agent changed so far, one line each: when, which tool, on what, and the outcome."""
@@ -162,8 +226,8 @@ async def serve(  # noqa: PLR0913 - the options of nador-mcp
 ) -> RunningServer:
     """Serve NADOR's tools on the live deployment over HTTP, in the background of the notebook, until ``stop()``.
 
-    The server has no authentication: it only listens on this machine (``host`` must be a loopback address).
-    ``port=0`` lets the system choose a free port.
+    The server has no authentication: it only listens on this machine (``host`` must be a loopback address), and
+    only accepts requests addressed to that host. ``port=0`` lets the system choose a free port.
     """
     if not ipaddress.ip_address(host).is_loopback:
         raise ValueError("The NADOR MCP server has no authentication: serve it on a loopback address only")
@@ -188,19 +252,31 @@ async def serve(  # noqa: PLR0913 - the options of nador-mcp
     return RunningServer(server, task, f"http://{host}:{bound}/mcp", tools)
 
 
+def _uvicorn(config: Any) -> Any:
+    """The uvicorn server without its signal handlers: a notebook kernel keeps its own (interrupt, shutdown)."""
+    import uvicorn  # noqa: PLC0415 - comes with the mcp extra
+
+    class Server(uvicorn.Server):
+        @contextlib.contextmanager
+        def capture_signals(self) -> Iterator[None]:
+            yield
+
+    return Server(config)
+
+
 def _change_line(change: dict[str, Any]) -> str:
-    """One change as a line: ``12:04:31 deploy_metric rtt: off -> running`` or the error."""
+    """One change as a line: ``12:04:31 deploy_metric rtt: off -> running``, or the error."""
     arguments = change["arguments"]
-    subject = arguments.get("metric") or arguments.get("name") or arguments.get("client") or arguments.get("server")
+    subject = next((arguments[key] for key in ("metric", "name", "client", "server") if arguments.get(key)), None)
     line = f"{change['time'][11:19]} {change['tool']}" + (f" {subject}" if subject else "")
     if "error" in change:
         return f"{line}: FAILED {change['error']}"
     if "before" in change:
         return f"{line}: {_state(change['before'])} -> {_state(change['after'])}"
     result = change.get("result") or {}
-    if "received_mbps" in result:
+    if result.get("received_mbps") is not None:
         return f"{line}: {result['received_mbps']} Mbps received"
-    if "error" in result:
+    if result.get("error"):
         return f"{line}: {result['error']}"
     return line
 
@@ -209,6 +285,9 @@ def _state(state: dict[str, Any] | None) -> str:
     if not state or not state["deployed"]:
         return "off"
     return "running" if state["running"] else "deployed, stopped"
+
+
+# --- serving to a local client, over stdio -----------------------------------------------------------------------
 
 
 def main(argv: list[str] | None = None) -> None:

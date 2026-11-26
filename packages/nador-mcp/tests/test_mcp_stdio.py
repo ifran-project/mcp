@@ -22,8 +22,8 @@ async def test_the_command_serves_a_saved_deployment_on_stdio(tmp_path):
     arguments = ["-c", command, "--metamodel", str(metamodel), "--model", str(model), "--runs", str(tmp_path)]
     async with Client(StdioServerParameters(command=sys.executable, args=arguments)) as client:
         tools = {tool.name for tool in (await client.list_tools()).tools}
-        status = await client.call_tool("probe_status", {})
-    assert {"query_metric", "handover_report", "start_experiment"} <= tools
+        status = await client.call_tool("get_probe_status", {})
+    assert {"query_metric", "get_handover_report", "start_experiment"} <= tools
     assert [metric["metric"] for metric in json.loads(status.content[0].text)["metrics"]] == ["rtt"]
 
 
@@ -35,7 +35,7 @@ async def test_a_notebook_serves_its_live_deployment_over_http(tmp_path):
         assert running.changes() == "No change yet"
         async with Client(running.url) as client:
             tools = {tool.name for tool in (await client.list_tools()).tools}
-            status = await client.call_tool("probe_status", {})
+            status = await client.call_tool("get_probe_status", {})
         assert "start_experiment" not in tools
         assert json.loads(status.content[0].text)["metrics"][0]["metric"] == "rtt"
     finally:
