@@ -18,10 +18,11 @@ from mcp_types import CallToolResult, TextContent, ToolAnnotations
 from ifran.mcp.tools import IfranTools
 
 INSTRUCTIONS = """\
-IFRAN deploys a 5G network: a Kubernetes cluster, then the core, the RIC, the RAN and the containerized UEs; COTS UEs
-(phones, modems) are configured, then connected. Read ifran://deployment and get_status first.
-deploy, remove, manage_ues, manage_subscribers and run_command start an action and return an `action` handle at
-once: actions take minutes, so check them with get_action until they are done or failed. One action runs at a time.
+IFRAN deploys a 5G network: it provisions the machines if needed, deploys a Kubernetes cluster on them, then the
+core, the RIC, the RAN and the containerized UEs; COTS UEs (phones, modems) are configured, then connected.
+Read ifran://deployment and get_status first.
+The tools that act start an action and return an `action` handle at once: actions take minutes, so check them with
+get_action until they are done or failed. One action runs at a time.
 """
 
 READS = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
@@ -35,13 +36,15 @@ TOOLS = (
     ("get_logs", "Component logs", READS),
     ("get_action", "Action state", READS),
     ("list_actions", "Actions of this session", READS),
+    ("provision", "Reserve or provision machines", CHANGES),
+    ("unprovision", "Unprovision machines", REMOVES),
     ("deploy", "Deploy a layer", CHANGES),
     ("remove", "Remove a layer", REMOVES),
     ("manage_ues", "Configure, connect or disconnect COTS UEs", CHANGES),
     ("manage_subscribers", "Register or unregister subscribers", CHANGES),
     ("run_command", "Run a command on machines", RUNS),
 )
-ACTING_TOOLS = {"deploy", "remove", "manage_ues", "manage_subscribers", "run_command"}
+ACTING_TOOLS = {"provision", "unprovision", "deploy", "remove", "manage_ues", "manage_subscribers", "run_command"}
 MAX_CALLS_PER_MINUTE = 60
 MINUTE = 60.0
 

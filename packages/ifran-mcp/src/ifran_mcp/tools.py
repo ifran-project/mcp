@@ -91,6 +91,7 @@ class IfranTools:
                 name=name,
                 roles=[str(role) for role in node.roles],
                 provisioned=node.is_provisioned,
+                provisioner=node.provisioner,
                 kubernetes=str(node.k8s_status),
             )
             for name, node in model.nodes.items()
@@ -205,6 +206,42 @@ class IfranTools:
 
         return self._start("manage_subscribers", {"operation": operation, "ues": ues}, CoreManagement, run)
 
+    async def provision(
+        self,
+        operation: Annotated[
+            Literal["reserve", "provision"], Field(description="provision also reserves what needs a reservation")
+        ],
+        resources: Annotated[
+            list[str] | None,
+            Field(default=None, description="The nodes, RUs and COTS UEs; all of them when not given"),
+        ] = None,
+    ) -> Action:
+        """Reserve or provision machines (nodes, RUs, COTS UEs) through their provisioner: SLICES, R2Lab, POS...
+
+        Machines are provisioned before Kubernetes is deployed on them. Already provisioned ones are left alone.
+        """
+        _check_names(resources, self._provisionable(), "provisionable resource")
+
+        async def run(manager: Any) -> None:
+            await getattr(manager, operation)(resources=resources, quiet=True)
+
+        return self._start("provision", {"operation": operation, "resources": resources}, ProvisioningManagement, run)
+
+    async def unprovision(
+        self,
+        resources: Annotated[list[str], Field(min_length=1, description="The nodes, RUs and COTS UEs to release")],
+    ) -> Action:
+        """Unprovision machines: release them to their provisioner, which may erase them.
+
+        Remove what runs on them first (remove, in the reverse order of deploy).
+        """
+        _check_names(resources, self._provisionable(), "provisionable resource")
+
+        async def run(manager: Any) -> None:
+            await manager.unprovision(resources=resources, quiet=True)
+
+        return self._start("unprovision", {"resources": resources}, ProvisioningManagement, run)
+
     async def run_command(
         self,
         target: Annotated[Literal["nodes", "ues", "rus"], Field(description="Nodes, COTS UEs or RUs")],
@@ -245,6 +282,11 @@ class IfranTools:
         if layer == "ues":
             return [name for name, ue in self.metamodel.ues.items() if ue.type is UEType.CONTAINERIZED]
         return list(getattr(self.deployment_model, layer).components)
+
+    def _provisionable(self) -> list[str]:
+        """The machines IFRAN provisions: the nodes, the RUs and the COTS UEs."""
+        model = self.deployment_model
+        return [*model.nodes, *model.rus, *(name for name, ue in model.ues.items() if isinstance(ue, ProvisionableUE))]
 
     def _running(self) -> Action | None:
         return next((action for action in self.actions.values() if action.state == "running"), None)

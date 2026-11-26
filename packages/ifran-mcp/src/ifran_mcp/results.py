@@ -13,6 +13,7 @@ class Node(BaseModel):
     name: str
     roles: list[str] = Field(description="What the node may run: core, ran, ue, ric...")
     provisioned: bool
+    provisioner: str | None = Field(description="The provisioner that reserves and provisions it, if any")
     kubernetes: str = Field(description="Kubernetes state of the node, such as not_configured or in_cluster")
 
 
