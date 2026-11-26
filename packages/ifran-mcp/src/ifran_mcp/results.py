@@ -57,6 +57,9 @@ class Action(BaseModel):
     started: str = Field(description="When it started (ISO 8601, UTC)")
     seconds: float | None = Field(default=None, description="How long it took, once it ended")
     error: str | None = Field(default=None, description="Why it failed")
+    output: dict[str, str] | None = Field(
+        default=None, description="What a command printed on each machine (run_command), its last 20000 characters"
+    )
 
 
 class ActionList(BaseModel):

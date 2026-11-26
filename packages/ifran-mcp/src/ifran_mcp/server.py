@@ -20,13 +20,14 @@ from ifran.mcp.tools import IfranTools
 INSTRUCTIONS = """\
 IFRAN deploys a 5G network: a Kubernetes cluster, then the core, the RIC, the RAN and the containerized UEs; COTS UEs
 (phones, modems) are configured, then connected. Read ifran://deployment and get_status first.
-deploy, remove, manage_ues and manage_subscribers start an action and return an `action` handle at once: actions take
-minutes, so check them with get_action until they are done or failed. One action runs at a time.
+deploy, remove, manage_ues, manage_subscribers and run_command start an action and return an `action` handle at
+once: actions take minutes, so check them with get_action until they are done or failed. One action runs at a time.
 """
 
 READS = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
 CHANGES = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 REMOVES = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False)
+RUNS = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False)
 
 # (method of IfranTools, title, annotations), in the order the tools are listed.
 TOOLS = (
@@ -38,8 +39,9 @@ TOOLS = (
     ("remove", "Remove a layer", REMOVES),
     ("manage_ues", "Configure, connect or disconnect COTS UEs", CHANGES),
     ("manage_subscribers", "Register or unregister subscribers", CHANGES),
+    ("run_command", "Run a command on machines", RUNS),
 )
-ACTING_TOOLS = {"deploy", "remove", "manage_ues", "manage_subscribers"}
+ACTING_TOOLS = {"deploy", "remove", "manage_ues", "manage_subscribers", "run_command"}
 MAX_CALLS_PER_MINUTE = 60
 MINUTE = 60.0
 
@@ -67,9 +69,16 @@ class RateLimit:
 
 
 def build_server(
-    tools: IfranTools, *, read_only: bool = False, max_calls_per_minute: int = MAX_CALLS_PER_MINUTE
+    tools: IfranTools,
+    *,
+    read_only: bool = False,
+    allow_commands: bool = False,
+    max_calls_per_minute: int = MAX_CALLS_PER_MINUTE,
 ) -> MCPServer:
-    """The MCP server of ``tools``; with ``read_only``, without the tools that act on the network."""
+    """The MCP server of ``tools``.
+
+    With ``read_only``, without the tools that act on the network; ``run_command`` only with ``allow_commands``.
+    """
     server = MCPServer(
         "ifran",
         title="IFRAN",
@@ -83,7 +92,7 @@ def build_server(
         return tools.deployment()
 
     for name, title, annotations in TOOLS:
-        if read_only and name in ACTING_TOOLS:
+        if (read_only and name in ACTING_TOOLS) or (name == "run_command" and not allow_commands):
             continue
         server.add_tool(getattr(tools, name), name=name, title=title, annotations=annotations, structured_output=True)
     return server
@@ -99,9 +108,14 @@ def main() -> None:
         "--deployment-model", required=True, help="the deployment model file (YAML), updated after each action"
     )
     parser.add_argument("--read-only", action="store_true", help="leave out the tools that act on the network")
+    parser.add_argument(
+        "--allow-commands", action="store_true", help="serve run_command, which runs any command on the machines"
+    )
     args = parser.parse_args()
+    if args.read_only and args.allow_commands:
+        parser.error("--read-only and --allow-commands cannot be used together")
     tools = IfranTools(args.metamodel, args.deployment_model)
-    build_server(tools, read_only=args.read_only).run("stdio")
+    build_server(tools, read_only=args.read_only, allow_commands=args.allow_commands).run("stdio")
 
 
 if __name__ == "__main__":

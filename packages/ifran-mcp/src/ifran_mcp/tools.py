@@ -31,6 +31,7 @@ from ifran.deployment import (
     BaseManagement,
     CoreManagement,
     K8SManagement,
+    ProvisioningManagement,
     RANManagement,
     RICManagement,
     UEManagement,
@@ -54,6 +55,7 @@ SECRETS = re.compile(
     r"password|token|secret|passphrase|privatekey|join_command|extra_ansible_vars|authenticationdata", re.IGNORECASE
 )
 
+MAX_OUTPUT = 20_000  # characters of a command's output kept for each machine
 ActionHandle = Annotated[str, Field(description="An action handle, from the tool that started it")]
 UENames = Annotated[list[str] | None, Field(default=None, description="The UEs to act on; all of them when not given")]
 
@@ -203,6 +205,32 @@ class IfranTools:
 
         return self._start("manage_subscribers", {"operation": operation, "ues": ues}, CoreManagement, run)
 
+    async def run_command(
+        self,
+        target: Annotated[Literal["nodes", "ues", "rus"], Field(description="Nodes, COTS UEs or RUs")],
+        names: Annotated[list[str], Field(min_length=1, description="The machines to run it on")],
+        command: Annotated[
+            list[str], Field(min_length=1, description='The program and its arguments, such as ["ip", "addr"]')
+        ],
+        sudo: Annotated[bool, Field(description="Run it as root")] = False,
+    ) -> Action:
+        """Run a command on nodes, COTS UEs or RUs over SSH, not through a shell; get_action gives what it printed.
+
+        A command can change anything on these machines: this tool is only served with --allow-commands.
+        """
+        machines = getattr(self.deployment_model, target)
+        known = [name for name, machine in machines.items() if target != "ues" or isinstance(machine, ProvisionableUE)]
+        _check_names(names, known, {"nodes": "node", "ues": "COTS UE", "rus": "RU"}[target])
+
+        async def run(manager: Any) -> dict[str, str]:
+            output = await manager.run_command(
+                command=command, resources=names, become=sudo, quiet=True, retries=1, flatten=False
+            )
+            return {name: text[-MAX_OUTPUT:] for name, text in output.items()}
+
+        arguments = {"target": target, "names": names, "command": command, "sudo": sudo}
+        return self._start("run_command", arguments, ProvisioningManagement, run)
+
     # Helpers.
 
     def _manager(self, kind: type[BaseManagement]) -> BaseManagement:
@@ -226,7 +254,7 @@ class IfranTools:
         tool: str,
         arguments: dict[str, Any],
         kind: type[BaseManagement],
-        run: Callable[[Any], Awaitable[None]],
+        run: Callable[[Any], Awaitable[dict[str, str] | None]],
     ) -> Action:
         """Start an action in the background and return its handle."""
         running = self._running()
@@ -247,11 +275,13 @@ class IfranTools:
         task.add_done_callback(self._tasks.discard)
         return action
 
-    async def _run(self, action: Action, manager: BaseManagement, run: Callable[[Any], Awaitable[None]]) -> None:
+    async def _run(
+        self, action: Action, manager: BaseManagement, run: Callable[[Any], Awaitable[dict[str, str] | None]]
+    ) -> None:
         """Run an action, then keep and save the deployment model it updated, even when it failed."""
         start = time.monotonic()
         try:
-            await run(manager)
+            action.output = await run(manager)
             action.state = "done"
         except Exception as exc:  # the failure is the action's outcome, read with get_action
             action.state = "failed"
