@@ -1,0 +1,174 @@
+"""What any MCP server built on IFRAN needs: tool and resource declarations, the rate limit, and serving.
+
+IFRAN's server uses it (``server.py``), and so can the server of a library built on IFRAN, such as NADOR: each
+library runs its own server, with its own tools, and both follow the same conventions.
+
+```python
+server = make_server("nador", tools=[Tool(tools.query_metric, "Query a metric", READS)], instructions="...")
+server.run("stdio")                        # for a client that starts the server
+running = await serve(server)              # or over HTTP, from a notebook
+```
+"""
+
+import asyncio
+import contextlib
+import ipaddress
+import socket
+import time
+from collections import deque
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from importlib.metadata import version
+from typing import Any
+
+from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
+from mcp.server.mcpserver import MCPServer
+from mcp_types import CallToolResult, TextContent, ToolAnnotations
+
+# What a tool may do, for the client: only read, change something, or change something in a way that is hard to undo.
+READS = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
+CHANGES = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+REMOVES = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False)
+RUNS = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False)
+MAX_CALLS_PER_MINUTE = 60
+MINUTE = 60.0
+
+
+@dataclass(frozen=True)
+class Tool:
+    """A tool of a server: the function that runs it (its name is the tool's name), its title, what it may do."""
+
+    function: Callable[..., Any]
+    title: str
+    annotations: ToolAnnotations
+
+
+@dataclass(frozen=True)
+class Resource:
+    """A resource of a server: its URI and the function that gives its content (its docstring describes it)."""
+
+    uri: str
+    function: Callable[[], Any]
+    mime_type: str = "application/json"
+
+
+class RateLimit:
+    """Middleware that refuses tool calls beyond ``max_calls`` a minute, with the time to wait."""
+
+    def __init__(self, max_calls: int) -> None:
+        self.max_calls = max_calls
+        self.calls: deque[float] = deque()
+
+    async def __call__(self, ctx: ServerRequestContext[Any, Any], call_next: CallNext) -> HandlerResult:
+        """Count tool calls and refuse one over the limit; other requests pass through unchanged."""
+        if ctx.method != "tools/call":
+            return await call_next(ctx)
+        now = time.monotonic()
+        while self.calls and now - self.calls[0] > MINUTE:
+            self.calls.popleft()
+        if len(self.calls) >= self.max_calls:
+            wait = MINUTE - (now - self.calls[0])
+            text = f"Too many tool calls: at most {self.max_calls} a minute; retry in {wait:.0f} s"
+            return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
+        self.calls.append(now)
+        return await call_next(ctx)
+
+
+def make_server(  # noqa: PLR0913 - the parts of a server
+    name: str,
+    *,
+    tools: Sequence[Tool],
+    resources: Sequence[Resource] = (),
+    instructions: str = "",
+    read_only: bool = False,
+    max_calls_per_minute: int = MAX_CALLS_PER_MINUTE,
+) -> MCPServer:
+    """An MCP server with these tools, listed in this order, and these resources.
+
+    ``name`` is the installed package the server belongs to (it gives the version). With ``read_only``, the tools not
+    marked read only are left out. Two tools with one name are refused.
+    """
+    server = MCPServer(
+        name,
+        title=name.upper(),
+        version=version(name),
+        instructions=instructions,
+        middleware=[RateLimit(max_calls_per_minute)],
+    )
+    for resource in resources:
+        server.resource(resource.uri, mime_type=resource.mime_type, description=resource.function.__doc__)(
+            resource.function
+        )
+    names: set[str] = set()
+    for tool in tools:
+        if tool.function.__name__ in names:
+            raise ValueError(f"Two tools are named {tool.function.__name__!r}")
+        names.add(tool.function.__name__)
+        if read_only and not tool.annotations.read_only_hint:
+            continue
+        server.add_tool(tool.function, title=tool.title, annotations=tool.annotations, structured_output=True)
+    return server
+
+
+class RunningServer:
+    """A server running in the background of a notebook; ``url`` is where clients connect."""
+
+    def __init__(self, name: str, uvicorn_server: Any, task: asyncio.Task, url: str) -> None:
+        self.name = name
+        self._server = uvicorn_server
+        self._task = task
+        self.url = url
+
+    @property
+    def running(self) -> bool:
+        """Whether the server still answers."""
+        return not self._task.done()
+
+    def client_command(self) -> str:
+        """The command that registers this server with Claude Code."""
+        return f"claude mcp add --transport http {self.name} {self.url}"
+
+    async def stop(self) -> None:
+        """Stop answering and close the connections of the clients."""
+        self._server.should_exit = True
+        await self._task
+
+
+async def serve(server: MCPServer, *, port: int = 8765, host: str = "127.0.0.1") -> RunningServer:
+    """Serve ``server`` over HTTP, in the background of the notebook, until ``stop()``.
+
+    The server has no authentication: it only listens on this machine (``host`` must be a loopback address), and
+    only accepts requests addressed to that host. ``port=0`` lets the system choose a free port.
+    """
+    if not ipaddress.ip_address(host).is_loopback:
+        raise ValueError("The MCP server has no authentication: serve it on a loopback address only")
+    app = server.streamable_http_app(host=host)
+    import uvicorn  # noqa: PLC0415 - comes with the mcp extra
+
+    listener = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET)
+    try:
+        listener.bind((host, port))
+    except OSError as error:
+        listener.close()
+        raise OSError(f"Cannot serve on {host}:{port}: {error.strerror}") from error
+    bound = listener.getsockname()[1]
+    uvicorn_server = _uvicorn(uvicorn.Config(app, host=host, port=bound, log_level="warning"))
+    task = asyncio.create_task(uvicorn_server.serve(sockets=[listener]))
+    while not uvicorn_server.started:
+        if task.done():
+            await task
+            raise RuntimeError("The MCP server stopped while starting")
+        await asyncio.sleep(0.05)
+    return RunningServer(server.name, uvicorn_server, task, f"http://{host}:{bound}/mcp")
+
+
+def _uvicorn(config: Any) -> Any:
+    """The uvicorn server without its signal handlers: a notebook kernel keeps its own (interrupt, shutdown)."""
+    import uvicorn  # noqa: PLC0415 - comes with the mcp extra
+
+    class Server(uvicorn.Server):
+        @contextlib.contextmanager
+        def capture_signals(self) -> Iterator[None]:
+            yield
+
+    return Server(config)

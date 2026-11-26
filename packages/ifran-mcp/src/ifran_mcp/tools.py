@@ -8,17 +8,14 @@ How to read a tool:
 - raising ``ToolError`` returns an error the agent can read and correct.
 
 The server keeps one metamodel and one deployment model. An action builds an IFRAN manager from them, as a notebook
-does, runs in the background and returns at once an ``action`` handle; when it ends, its updated deployment model is
-kept for the next action and written back to the deployment model file.
+does, runs in the background (see ``actions.py``) and returns at once an ``action`` handle; when it ends, its updated
+deployment model is kept for the next action and written back to the deployment model file.
+
+IFRAN owns the deployment model: only this server writes it. Another server, such as NADOR's, reads that file.
 """
 
-import asyncio
-import json
 import re
-import secrets
-import time
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -36,9 +33,11 @@ from ifran.deployment import (
     RICManagement,
     UEManagement,
 )
+from ifran.mcp.actions import ActionRunner
 from ifran.mcp.results import Action, ActionList, Component, Logs, Node, Status
 from ifran.models.deployment import DeploymentModel
 from ifran.models.provisioning import ProvisionableUE
+from ifran.utils.utils import deep_merge
 
 Layer = Literal["kubernetes", "core", "ric", "ran", "ues"]
 HelmLayer = Literal["core", "ric", "ran", "ues"]
@@ -69,13 +68,12 @@ class IfranTools:
         """Serve ``metamodel`` and ``deployment_model``; the deployment model is saved to its file after each action.
 
         In a notebook, give the models of a manager: ``IfranTools(ran.metamodel, ran.deployment_model, "model.yaml")``.
+        The actions are recorded in ``ifran_actions.jsonl``, next to the deployment model file.
         """
         self.metamodel = metamodel.model_copy(deep=True)
         self.deployment_model = deployment_model.model_copy(deep=True)
         self.deployment_model_file = Path(deployment_model_file)
-        self.actions_file = self.deployment_model_file.with_name("ifran_actions.jsonl")
-        self.actions: dict[str, Action] = {}
-        self._tasks: set[asyncio.Task] = set()
+        self.actions = ActionRunner(self.deployment_model_file.with_name("ifran_actions.jsonl"))
 
     @classmethod
     def from_files(cls, metamodel_file: str | Path, deployment_model_file: str | Path) -> "IfranTools":
@@ -90,7 +88,7 @@ class IfranTools:
 
     def deployment(self) -> dict[str, Any]:
         """The merged metamodel and deployment model, with credentials hidden."""
-        merged = self.manager(BaseManagement).output_merged()
+        merged = self._manager(BaseManagement).output_merged()
         return _hide_secrets(merged)
 
     # Tools that only read.
@@ -125,7 +123,7 @@ class IfranTools:
             )
             for name, ru in model.rus.items()
         ]
-        running = self._running()
+        running = self.actions.running()
         return Status(
             master_node=model.params.k8s.master_node,
             nodes=nodes,
@@ -144,7 +142,7 @@ class IfranTools:
         known = self._components(layer)
         if component not in known:
             raise ToolError(f"No {layer} component {component!r}; {layer} components: {sorted(known)}")
-        manager: Any = self.manager(MANAGERS[layer])  # a HelmManagement: core, RIC, RAN or UEs
+        manager: Any = self._manager(MANAGERS[layer])  # a HelmManagement: core, RIC, RAN or UEs
         try:
             logs = await manager.get_logs(
                 components=[component], since_seconds=since_minutes * 60, flatten=False, quiet=True
@@ -162,13 +160,11 @@ class IfranTools:
 
     def get_action(self, action: ActionHandle) -> Action:
         """The state of an action: running, done or failed, how long it took and why it failed."""
-        if action not in self.actions:
-            raise ToolError(f"Unknown action {action!r}: list_actions gives the actions of this session")
-        return self.actions[action]
+        return self.actions.get(action)
 
     def list_actions(self) -> ActionList:
         """The actions started since the server started, oldest first."""
-        return ActionList(actions=list(self.actions.values()))
+        return self.actions.list()
 
     # Tools that act on the network: each starts an action and returns its handle at once. They are async so that
     # they run in the server's event loop, where the action keeps running after the tool returns.
@@ -178,18 +174,14 @@ class IfranTools:
 
         Deploy them in this order. COTS UEs are not deployed but configured and connected (manage_ues).
         """
-        return self.start_action(
-            "deploy", {"layer": layer}, MANAGERS[layer], lambda manager: manager.deploy(quiet=True)
-        )
+        return self._start("deploy", {"layer": layer}, MANAGERS[layer], lambda manager: manager.deploy(quiet=True))
 
     async def remove(self, layer: Annotated[Layer, Field(description="What to remove")]) -> Action:
         """Remove one layer: the containerized UEs, the RAN, the RIC, the core or the Kubernetes cluster.
 
         Remove them in this order, the reverse of deploy.
         """
-        return self.start_action(
-            "remove", {"layer": layer}, MANAGERS[layer], lambda manager: manager.remove(quiet=True)
-        )
+        return self._start("remove", {"layer": layer}, MANAGERS[layer], lambda manager: manager.remove(quiet=True))
 
     async def manage_ues(
         self,
@@ -207,7 +199,7 @@ class IfranTools:
         async def run(manager: Any) -> None:
             await getattr(manager, operation)(ues=ues, quiet=True)
 
-        return self.start_action("manage_ues", {"operation": operation, "ues": ues}, UEManagement, run)
+        return self._start("manage_ues", {"operation": operation, "ues": ues}, UEManagement, run)
 
     async def manage_subscribers(
         self,
@@ -223,7 +215,49 @@ class IfranTools:
         async def run(manager: Any) -> None:
             await getattr(manager, f"{operation}_ues")(ues=ues, quiet=True)
 
-        return self.start_action("manage_subscribers", {"operation": operation, "ues": ues}, CoreManagement, run)
+        return self._start("manage_subscribers", {"operation": operation, "ues": ues}, CoreManagement, run)
+
+    async def configure(
+        self,
+        layer: Annotated[HelmLayer, Field(description="The layer of the components")],
+        components: Annotated[
+            dict[str, dict[str, Any]],
+            Field(
+                min_length=1,
+                description="For each component, the deployment-model fields to set, such as "
+                '{"gnb": {"extra_env_vars": {"LOG_LEVEL": "debug"}}}; nested fields are merged',
+            ),
+        ],
+    ) -> Action:
+        """Set deployment-model fields of components that are not installed; they apply when the layer is deployed.
+
+        IFRAN checks each field against its models. A tool that needs settings in the network, such as NADOR's
+        monitoring, says which ones; this tool applies them. To change installed components, remove the layer first.
+        """
+        known = self._components(layer)
+        unknown = sorted(set(components) - set(known))
+        if unknown:
+            raise ToolError(f"Unknown {layer} components: {unknown}; {layer} components: {sorted(known)}")
+        deployed = self._deployed(layer)
+        updated = {}
+        for name, fields in components.items():
+            current = deployed[name]
+            if current.is_installed:
+                raise ToolError(f"{name} is installed: remove the {layer} first, then configure and deploy it")
+            try:
+                updated[name] = type(current).model_validate(deep_merge(current, fields))
+            except ValueError as exc:  # pydantic's ValidationError: an unknown field or a wrong value
+                raise ToolError(f"Invalid settings for {name}: {exc}") from exc
+            missing = _missing_files(updated[name])
+            if missing:
+                raise ToolError(f"{name}: these files do not exist on this machine: {missing}")
+
+        async def run(manager: Any) -> None:
+            target = self._deployed(layer, manager.deployment_model)
+            for name, component in updated.items():
+                target[name] = component
+
+        return self._start("configure", {"layer": layer, "components": components}, MANAGERS[layer], run)
 
     async def provision(
         self,
@@ -244,9 +278,7 @@ class IfranTools:
         async def run(manager: Any) -> None:
             await getattr(manager, operation)(resources=resources, quiet=True)
 
-        return self.start_action(
-            "provision", {"operation": operation, "resources": resources}, ProvisioningManagement, run
-        )
+        return self._start("provision", {"operation": operation, "resources": resources}, ProvisioningManagement, run)
 
     async def unprovision(
         self,
@@ -261,7 +293,7 @@ class IfranTools:
         async def run(manager: Any) -> None:
             await manager.unprovision(resources=resources, quiet=True)
 
-        return self.start_action("unprovision", {"resources": resources}, ProvisioningManagement, run)
+        return self._start("unprovision", {"resources": resources}, ProvisioningManagement, run)
 
     async def run_command(
         self,
@@ -287,48 +319,23 @@ class IfranTools:
             return {name: text[-MAX_OUTPUT:] for name, text in output.items()}
 
         arguments = {"target": target, "names": names, "command": command, "sudo": sudo}
-        return self.start_action("run_command", arguments, ProvisioningManagement, run)
+        return self._start("run_command", arguments, ProvisioningManagement, run)
 
-    # For these tools, and for the tools that a library built on IFRAN adds to the server (``server.Extension``).
+    # Helpers.
 
-    def manager(self, kind: type[BaseManagement]) -> BaseManagement:
-        """An IFRAN manager of this ``kind``, built from the current models as a notebook builds one."""
+    def _manager(self, kind: type[BaseManagement]) -> BaseManagement:
+        """An IFRAN manager built from the current models, as a notebook builds one."""
         try:
             return kind(metamodel=self.metamodel, deployment_model=self.deployment_model)
         except Exception as exc:  # the models do not fit together (a missing reference...)
             raise ToolError(f"IFRAN cannot use the deployment: {exc}") from exc
 
-    def start_action(
-        self,
-        tool: str,
-        arguments: dict[str, Any],
-        kind: type[BaseManagement],
-        run: Callable[[Any], Awaitable[dict[str, str] | None]],
-    ) -> Action:
-        """Start ``run(manager)`` in the background, with a manager of this ``kind``, and return its handle.
-
-        One action runs at a time; it is recorded when it starts and when it ends, and the deployment model it updated
-        is kept and saved, even when it failed. ``run`` may return what a command printed on each machine.
-        """
-        running = self._running()
-        if running:
-            raise ToolError(f"{running.action} ({running.tool}) is still running; get_action tells when it ends")
-        manager = self.manager(kind)
-        action = Action(
-            action=f"action-{secrets.token_hex(4)}",
-            tool=tool,
-            arguments=arguments,
-            state="running",
-            started=datetime.now(UTC).isoformat(timespec="seconds"),
-        )
-        self.actions[action.action] = action
-        self._record(action)
-        task = asyncio.create_task(self._run(action, manager, run))
-        self._tasks.add(task)  # keep a reference until it ends
-        task.add_done_callback(self._tasks.discard)
-        return action
-
-    # Helpers.
+    def _deployed(self, layer: HelmLayer, model: DeploymentModel | None = None) -> dict[str, Any]:
+        """The deployment-model entries of a layer's components (UEs: the containerized ones)."""
+        model = model or self.deployment_model
+        if layer == "ues":
+            return {name: ue for name, ue in model.ues.items() if not isinstance(ue, ProvisionableUE)}
+        return getattr(model, layer).components
 
     def _components(self, layer: HelmLayer) -> list[str]:
         """The components of a layer deployed with Helm."""
@@ -341,34 +348,24 @@ class IfranTools:
         model = self.deployment_model
         return [*model.nodes, *model.rus, *(name for name, ue in model.ues.items() if isinstance(ue, ProvisionableUE))]
 
-    def _running(self) -> Action | None:
-        return next((action for action in self.actions.values() if action.state == "running"), None)
+    def _start(
+        self,
+        tool: str,
+        arguments: dict[str, Any],
+        kind: type[BaseManagement],
+        run: Callable[[Any], Awaitable[dict[str, str] | None]],
+    ) -> Action:
+        """Start ``run(manager)`` as an action, with a manager of this ``kind`` built from the current models.
 
-    async def _run(
-        self, action: Action, manager: BaseManagement, run: Callable[[Any], Awaitable[dict[str, str] | None]]
-    ) -> None:
-        """Run an action, then keep and save the deployment model it updated, even when it failed."""
-        start = time.monotonic()
-        try:
-            action.output = await run(manager)
-            action.state = "done"
-        except Exception as exc:  # the failure is the action's outcome, read with get_action
-            action.state = "failed"
-            action.error = str(exc) or type(exc).__name__
-        except asyncio.CancelledError:
-            action.state = "failed"
-            action.error = "The server stopped during the action"
-            raise
-        finally:
-            action.seconds = round(time.monotonic() - start, 1)
+        When it ends, even when it failed, the deployment model it updated is kept and saved to its file.
+        """
+        manager = self._manager(kind)
+
+        def keep() -> None:
             self.deployment_model = manager.deployment_model
             manager.output(deployment_model_file=str(self.deployment_model_file))
-            self._record(action)
 
-    def _record(self, action: Action) -> None:
-        """Append the action, as it is now, to the actions file: one JSON line when it starts, one when it ends."""
-        with self.actions_file.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(action.model_dump(mode="json")) + "\n")
+        return self.actions.start(tool, arguments, lambda: run(manager), when_done=keep)
 
 
 def _installed(installed: bool) -> str:
@@ -379,6 +376,13 @@ def _check_names(names: list[str] | None, known: list[str], kind: str) -> None:
     unknown = sorted(set(names or []) - set(known))
     if unknown:
         raise ToolError(f"Unknown {kind}s: {unknown}; {kind}s: {sorted(known)}")
+
+
+def _missing_files(component: Any) -> list[str]:
+    """The custom chart and rendered files of a component that do not exist on this machine."""
+    paths = [component.custom_chart_path] if getattr(component, "custom_chart_path", None) else []
+    paths += list(getattr(component, "custom_rendered_files", None) or [])
+    return [str(path) for path in paths if not Path(path).exists()]
 
 
 def _hide_secrets(value: Any) -> Any:
