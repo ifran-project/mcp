@@ -10,6 +10,7 @@ from mcp.server.mcpserver import MCPServer
 from support import manager, matrix, options, profile
 
 from nador.artifacts import collectors
+from nador.artifacts.loki_export import log_query, ran_log_filter
 from nador.handover import HandoverReport
 from nador.handover.report import Step
 from nador.mcp import NadorTools, build_server
@@ -188,6 +189,20 @@ async def test_logs_are_searched_by_pod_and_text_and_cut(http):
     assert answer["lines"] == [
         {"time_ns": 1700000000000000000, "pod": "oai-gnb-0", "container": "gnb", "line": line[:500]}
     ]
+
+
+async def test_chatty_ran_layers_can_be_left_out_of_a_search(http):
+    http.routes["/loki/api/v1/query_range"] = lambda q: {
+        "status": "success",
+        "data": {"resultType": "streams", "result": []},
+    }
+    server = nador({"ran_logs": True}, loki_url=http.url)
+    answer = await call(server, "search_logs", namespace="ran", quiet_layers=["PHY"], keep_from="warning")
+    ((_, query),) = http.requests
+    assert answer["dropped_lines_matching"] == ran_log_filter(["PHY"], "warning")
+    assert query["query"] == answer["selector"] == log_query('{namespace="ran"}', ran_log_filter(["PHY"], "warning"))
+    assert "Unknown RAN log layer 'RADIO'" in await error(server, "search_logs", quiet_layers=["RADIO"])
+    assert "keep_from must be one of" in await error(server, "search_logs", quiet_layers=["MAC"], keep_from="loud")
 
 
 async def test_logs_need_a_log_metric_or_a_loki_url(http):
@@ -371,9 +386,23 @@ async def test_an_experiment_is_recorded_section_by_section(tmp_path, http, monk
     assert [line for line in run["timeline"] if "uplink" in line or "downlink" in line]
     assert "experiment_metadata.json" in run["files"]
     assert await call(server, "list_runs") == {
-        "runs": [{"run": run["run"], "name": "iperf load", "status": "completed"}]
+        "runs": [{"run": run["run"], "name": "iperf load", "status": "completed", "warnings": 0}]
     }
     assert await call(server, "read_run", run=run["run"]) == run
+
+
+async def test_the_warnings_of_a_run_come_first(tmp_path):
+    run = tmp_path / "run1"
+    run.mkdir()
+    warning = "prometheus: OAI gNB/DU pods with several cells: ran/metrics-ran-du1. Their L1 metrics ..."
+    (run / "experiment_metadata.json").write_text(
+        json.dumps({"name": "load", "status": "completed", "warnings": [warning]})
+    )
+    server = nador(runs=tmp_path)
+    assert (await call(server, "list_runs"))["runs"] == [
+        {"run": "run1", "name": "load", "status": "completed", "warnings": 1}
+    ]
+    assert (await call(server, "read_run", run="run1"))["warnings"] == [warning]
 
 
 async def test_only_runs_of_the_runs_folder_can_be_read(tmp_path):

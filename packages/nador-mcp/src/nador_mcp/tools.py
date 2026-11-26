@@ -23,7 +23,7 @@ from ifran.models.deployment import DeploymentModel
 from ifran.utils.utils import ReferenceNotFoundError
 
 from nador.artifacts import ExperimentRun, iperf_summary
-from nador.artifacts.loki_export import query_logs
+from nador.artifacts.loki_export import log_query, query_logs, ran_log_filter
 from nador.artifacts.metrics_check_cli import check_targets, summarize_query
 from nador.artifacts.prometheus_export import http_json, load_queries, query_range
 from nador.artifacts.ssh_tunnel import loki_connection, prometheus_connection
@@ -265,10 +265,18 @@ class NadorTools:
         pod: str | None = None,
         container: str | None = None,
         contains: str | None = None,
+        quiet_layers: list[str] | None = None,
+        keep_from: str = "warning",
         minutes: int = 10,
         limit: int = 100,
     ) -> dict[str, Any]:
-        """The last ``limit`` log lines of the pods (``pod`` is a name prefix) that contain a text, oldest first."""
+        """The last ``limit`` log lines of the pods (``pod`` is a name prefix) that contain a text, oldest first.
+
+        ``quiet_layers`` leaves out the gNB/CU/DU log lines of these layers (PHY, MAC, RLC, RRC, NGAP, F1AP...,
+        in OCUDU and OAI logs) below ``keep_from`` (info, warning, error, or none: the whole layer), as the
+        ``loki_drop`` of an experiment run does; other lines are untouched. Use it to see past chatty layers
+        (OCUDU's PHY at info writes a line per slot).
+        """
         minutes = _bounded(minutes, 1, MAX_MINUTES, "minutes")
         limit = _bounded(limit, 1, MAX_LOG_LINES, "limit")
         matchers = [f"namespace={_quote(namespace)}" if namespace else 'namespace=~".+"']
@@ -276,7 +284,11 @@ class NadorTools:
             matchers.append(f"pod=~{_quote(re.escape(pod) + '.*')}")
         if container:
             matchers.append(f"container={_quote(container)}")
-        selector = "{" + ", ".join(matchers) + "}" + (f" |= {_quote(contains)}" if contains else "")
+        try:
+            dropped = ran_log_filter(quiet_layers, keep_from) if quiet_layers else []
+        except ValueError as error:
+            raise ToolFailure(str(error)) from error
+        selector = log_query("{" + ", ".join(matchers) + "}" + (f" |= {_quote(contains)}" if contains else ""), dropped)
         end_ns = time.time_ns()
         start_ns = end_ns - minutes * 60 * 1_000_000_000
         async with self._loki() as url:
@@ -288,6 +300,7 @@ class NadorTools:
                 raise ToolFailure(f"Loki: {error}") from error
         return {
             "selector": selector,
+            "dropped_lines_matching": dropped,
             "minutes": minutes,
             "truncated": len(records) >= limit,
             "lines": [
@@ -496,11 +509,22 @@ class NadorTools:
         runs = []
         for metadata in sorted(self.runs.glob("*/experiment_metadata.json"), reverse=True):
             data = json.loads(metadata.read_text())
-            runs.append({"run": metadata.parent.name, "name": data.get("name"), "status": data.get("status")})
+            runs.append(
+                {
+                    "run": metadata.parent.name,
+                    "name": data.get("name"),
+                    "status": data.get("status"),
+                    "warnings": len(data.get("warnings", [])),
+                }
+            )
         return {"runs": runs}
 
     def read_run(self, run: str) -> dict[str, Any]:
-        """A run's outcome, timeline, collection errors, iperf results and files."""
+        """A run's outcome, warnings, timeline, collection errors, iperf results and files.
+
+        ``warnings`` are caveats about the collected data that did not fail the run, such as an OAI gNB or DU pod
+        that served several cells (its L1 metrics are then not per cell): take them into account before concluding.
+        """
         directory = (self.runs / run).resolve()
         if directory.parent != self.runs.resolve() or not (directory / "experiment_metadata.json").is_file():
             raise ToolFailure(f"Unknown run {run!r}: list_runs gives the runs")
@@ -509,6 +533,7 @@ class NadorTools:
         iperf = iperf_summary(directory)
         return {
             "run": run,
+            "warnings": metadata.get("warnings", []),
             "metadata": metadata,
             "timeline": recap.read_text().splitlines() if recap.is_file() else [],
             "iperf": [] if iperf.startswith("No iperf report") else iperf.splitlines(),

@@ -76,11 +76,11 @@ Tools that only read:
 | `list_metrics` | the catalog metrics and their PromQL, filtered by name |
 | `query_metric` | one catalog metric over the last minutes (at most 60), at most 120 points per series |
 | `check_metrics` | the scrape targets that fail, and which metrics have data |
-| `search_logs` | the last log lines (at most 500) of pods, filtered by namespace, pod, container and text |
+| `search_logs` | the last log lines (at most 500) of pods, filtered by namespace, pod, container and text; `quiet_layers` leaves out RAN log layers below `keep_from`, as an experiment run's `loki_drop` does ([Logs](logs.md)) |
 | `ue_context` | the UEs of the UE mapper (IMSI, IP, slice, tunnels) and their RNTI in the RAN |
 | `probe_status` | each metric of the profile: running, and whether it can be started or stopped |
 | `watch_handover`, `handover_report` | the step-by-step report of an F1 handover ([Handover report](handover.md)) |
-| `list_runs`, `read_run` | the experiment runs: outcome, timeline, collection errors, iperf results, files |
+| `list_runs`, `read_run` | the experiment runs: outcome, warnings (caveats about the collected data, such as an OAI pod with several cells), timeline, collection errors, iperf results, files |
 
 Tools that change something, marked as such for the client and left out by `--read-only`:
 
