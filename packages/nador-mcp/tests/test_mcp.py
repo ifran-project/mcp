@@ -1,5 +1,6 @@
 """The NADOR MCP server, called over the protocol as an agent calls it, with stand-ins of Prometheus, Loki, cluster."""
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
 
@@ -7,7 +8,7 @@ import pytest
 import yaml
 from mcp.client import Client
 from mcp.server.mcpserver import MCPServer
-from support import manager, matrix, options, profile
+from support import manager, matrix, network, options, profile
 
 from nador.artifacts import collectors
 from nador.artifacts.loki_export import log_query, ran_log_filter
@@ -66,7 +67,8 @@ async def test_tools_that_change_something_are_marked_and_can_be_left_out():
 async def test_every_tool_declares_its_title_inputs_and_outputs_in_a_fixed_order():
     async with Client(nador()) as client:
         tools = (await client.list_tools()).tools
-    assert [tool.name for tool in tools] == [name for name, _, _ in mcp_server.TOOLS]
+    expected = [tool.function.__name__ for tool in mcp_server.nador_tools(NadorTools(manager(profile())))]
+    assert [tool.name for tool in tools] == expected
     assert all(tool.title and tool.description and tool.output_schema for tool in tools)
     minutes = next(tool for tool in tools if tool.name == "query_metric").input_schema["properties"]["minutes"]
     assert (minutes["minimum"], minutes["maximum"]) == (1, 60)  # the model sees the limits before calling
@@ -90,7 +92,8 @@ async def test_tool_calls_are_rate_limited_and_a_refused_call_changes_nothing(tm
         refused = await client.call_tool("stop_metric", {"metric": "rtt"})
     assert refused.is_error
     assert "Too many tool calls: at most 2 a minute; retry in" in refused.content[0].text
-    assert [change["tool"] for change in tools.changes] == ["stop_metric"]  # the refused call is not recorded
+    recorded = [(action.tool, action.state) for action in tools.actions.list().actions]
+    assert recorded == [("stop_metric", "failed")]  # the refused call is not recorded
 
 
 async def test_the_network_resource_has_no_credentials():
@@ -307,42 +310,14 @@ async def test_every_change_is_recorded_with_the_state_before_and_after(ansible,
     tools = NadorTools(monitoring, runs=tmp_path)
     server = build_server(tools)
     await call(server, "stop_metric", metric="rtt")
-    await error(server, "remove_metric", metric="ngap")
-    changes = (await call(server, "list_changes"))["changes"]
-    stop, failed = changes
-    assert stop["tool"] == "stop_metric"
+    assert "ngap is not deployed" in await error(server, "remove_metric", metric="ngap")  # refused: not recorded
+    (stop,) = (await call(server, "list_actions"))["actions"]
+    assert (stop["tool"], stop["state"]) == ("stop_metric", "done")
     assert stop["arguments"] == {"metric": "rtt"}
-    assert (stop["before"]["running"], stop["after"]["running"]) == (True, False)
-    assert stop["after"]["options"]["on_demand"] is True
-    assert failed["error"] == "ngap is not deployed"
-    assert "after" not in failed
-    logged = [json.loads(line) for line in (tmp_path / "nador_changes.jsonl").read_text().splitlines()]
-    assert logged == changes
-    assert json.loads(await resource(server, "nador://changes"))["count"] == 2
-    lines = [line[9:] for line in mcp_server.RunningServer(None, None, "", tools).changes().splitlines()]
-    assert lines == ["stop_metric rtt: running -> deployed, stopped", "remove_metric ngap: FAILED ngap is not deployed"]
-
-
-def test_the_change_lines_of_traffic_and_experiments():
-    def line(tool, arguments, **outcome):
-        return mcp_server._change_line(
-            {"time": "2026-11-24T12:00:00+00:00", "tool": tool, "arguments": arguments} | outcome
-        )
-
-    assert (
-        line("run_traffic", {"client": "ue1"}, result={"received_mbps": 98.8})
-        == "12:00:00 run_traffic ue1: 98.8 Mbps received"
-    )
-    assert (
-        line("run_traffic", {"client": "ue1"}, result={"error": "no server"}) == "12:00:00 run_traffic ue1: no server"
-    )
-    assert line("start_experiment", {"name": "load"}, result={"run": "x"}) == "12:00:00 start_experiment load"
-    assert line("end_section", {}, result=None) == "12:00:00 end_section"
-    deployed = {"deployed": True, "running": True}
-    assert (
-        line("deploy_metric", {"metric": "rtt"}, before=None, after=deployed)
-        == "12:00:00 deploy_metric rtt: off -> running"
-    )
+    assert stop["output"] == {"before": "running", "after": "deployed, stopped"}
+    logged = [json.loads(line) for line in (tmp_path / "nador_actions.jsonl").read_text().splitlines()]
+    assert [line["state"] for line in logged] == ["running", "done"]
+    assert tools.actions.lines().endswith("stop_metric {'metric': 'rtt'}: done in 0.0 s")
 
 
 # Handover
@@ -480,17 +455,31 @@ def test_the_command_serves_the_saved_deployment_on_stdio(monkeypatch):
 # Changing what is monitored
 
 
-async def test_a_metric_is_deployed_and_removed_on_the_running_monitoring(ansible):
+async def ended(server, action):
+    """The action once it ended, checked as the agent does, with get_action."""
+    for _ in range(200):
+        state = await call(server, "get_action", action=action["action"])
+        if state["state"] != "running":
+            return state
+        await asyncio.sleep(0.01)
+    raise AssertionError("the action never ended")
+
+
+async def test_a_metric_is_deployed_and_removed_on_the_running_monitoring(ansible, tmp_path):
     monitoring = manager(profile())
     await monitoring.deploy(quiet=True)
-    server = build_server(NadorTools(monitoring))
+    tools = NadorTools(monitoring, runs=tmp_path)
+    server = build_server(tools)
     ansible.clear()
-    answer = await call(server, "deploy_metric", metric="rtt", options=options("rtt"))
-    assert answer == {"metric": "rtt", "deployed": True, "running": True}
+    started = await call(server, "deploy_metric", metric="rtt", options=options("rtt"))
+    assert started["state"] == "running"
+    deployed = await ended(server, started)
+    assert (deployed["state"], deployed["output"]) == ("done", {"before": "off", "after": "running"})
     assert "monitoring-controller" in ansible.releases("install")
-    assert monitoring.deployment_model.monitoring.metrics.available("rtt")
-    assert await call(server, "remove_metric", metric="rtt") == {"metric": "rtt", "deployed": False, "running": False}
-    assert not monitoring.deployment_model.monitoring.metrics.available("rtt")
+    assert tools.monitoring.deployment_model.monitoring.metrics.available("rtt")
+    removed = await ended(server, await call(server, "remove_metric", metric="rtt"))
+    assert removed["output"] == {"before": "running", "after": "off"}
+    assert not tools.monitoring.deployment_model.monitoring.metrics.available("rtt")
     assert "rtt is not deployed" in await error(server, "remove_metric", metric="rtt")
     assert "Unknown metric 'latency'" in await error(server, "deploy_metric", metric="latency")
     async with Client(build_server(NadorTools(monitoring), read_only=True)) as client:
@@ -571,3 +560,59 @@ async def test_traffic_runs_from_the_ues_and_is_saved_in_the_recording_run(tmp_p
     assert failed["saved"].endswith("ue1_uplink_2.json")
     run = await call(server, "finish_experiment", experiment=experiment)
     assert run["iperf"] == ["ue1_uplink_2  ERROR unable to connect to server"]
+
+
+# What the RAN needs, through IFRAN
+
+
+async def test_the_ran_settings_monitoring_needs_go_through_ifran_s_configure(tmp_path, ansible):
+    from ifran.mcp import IfranTools  # noqa: PLC0415 - IFRAN's own MCP server, next to NADOR's
+
+    net = network(ran="ocudu")
+    ifran_file = tmp_path / "deployment_model.yaml"
+    ifran = IfranTools(net.metamodel, net.deployment_model, ifran_file)
+    net.deployment_model.to_yaml_file(str(ifran_file))
+    monitoring = manager(profile(), net)
+    await monitoring.deploy(quiet=True)
+    nador_server = build_server(NadorTools(monitoring, runs=tmp_path, ifran_model_file=ifran_file))
+    kpis = options("ran_kpis")
+
+    needed = await call(nador_server, "get_ran_settings", metric="ran_kpis", options=kpis)
+    assert needed["metrics"] == ["ran_kpis"]
+    assert needed["satisfied"] is False
+    assert needed["problems"] == []
+    settings = needed["components"]["gnb"]
+    assert set(settings) == {"advanced_config"}
+    assert settings["advanced_config"]["metrics"]["enable_json"] is True
+    refused = await error(nador_server, "deploy_metric", metric="ran_kpis", options=kpis)
+    assert "get_ran_settings" in refused
+    assert "IFRAN's configure (layer ran)" in refused
+
+    # The agent gives them to IFRAN's server, which validates them, keeps them and saves its file ...
+    action = await ifran.configure(layer="ran", components=needed["components"])
+    for _ in range(100):
+        if ifran.actions.get(action.action).state != "running":
+            break
+        await asyncio.sleep(0.01)
+    assert ifran.actions.get(action.action).state == "done"
+
+    # ... which NADOR reads again: nothing more is needed.
+    again = await call(nador_server, "get_ran_settings", metric="ran_kpis", options=kpis)
+    assert again == {"metrics": ["ran_kpis"], "satisfied": True, "components": {}, "problems": []}
+
+
+async def test_settings_only_you_can_fix_are_problems_not_values(tmp_path):
+    net = network(ran="ocudu")
+    gnb = net.deployment_model.ran.components["gnb"]
+    gnb.is_installed, gnb.network_info = True, "10.244.0.9"  # deployed without the settings
+    server = build_server(NadorTools(manager(profile(), net), runs=tmp_path))
+    needed = await call(server, "get_ran_settings", metric="ran_kpis", options=options("ran_kpis"))
+    assert needed["satisfied"] is False
+    assert any("configure RAN KPIs before deploying the RAN" in problem for problem in needed["problems"])
+
+
+async def test_without_ifran_s_file_nador_runs_alone_on_its_saved_model(tmp_path):
+    server = build_server(NadorTools(manager(profile()), runs=tmp_path, ifran_model_file=tmp_path / "missing.yaml"))
+    assert "IFRAN's deployment model file" in await error(server, "get_probe_status")
+    alone = build_server(NadorTools(manager(profile()), runs=tmp_path))
+    assert (await call(alone, "get_ran_settings"))["satisfied"] is True

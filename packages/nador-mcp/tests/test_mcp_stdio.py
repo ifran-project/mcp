@@ -9,7 +9,7 @@ from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
 from support import manager, options, profile
 
-from nador.mcp import serve
+from nador.mcp import NadorTools, build_server, serve
 
 
 @pytest.mark.integration
@@ -29,10 +29,11 @@ async def test_the_command_serves_a_saved_deployment_on_stdio(tmp_path):
 
 @pytest.mark.integration
 async def test_a_notebook_serves_its_live_deployment_over_http(tmp_path):
-    running = await serve(manager(profile(metrics={"rtt": options("rtt")})), port=0, runs=tmp_path, read_only=True)
+    tools = NadorTools(manager(profile(metrics={"rtt": options("rtt")})), runs=tmp_path)
+    running = await serve(build_server(tools, read_only=True), port=0)
     try:
         assert running.client_command() == f"claude mcp add --transport http nador {running.url}"
-        assert running.changes() == "No change yet"
+        assert tools.actions.lines() == "No action yet"
         async with Client(running.url) as client:
             tools = {tool.name for tool in (await client.list_tools()).tools}
             status = await client.call_tool("get_probe_status", {})
@@ -45,15 +46,15 @@ async def test_a_notebook_serves_its_live_deployment_over_http(tmp_path):
 
 async def test_the_server_only_listens_on_this_machine():
     with pytest.raises(ValueError, match="loopback address only"):
-        await serve(manager(profile()), host="0.0.0.0")  # noqa: S104 - what is refused
+        await serve(build_server(NadorTools(manager(profile()))), host="0.0.0.0")  # noqa: S104 - what is refused
 
 
 @pytest.mark.integration
 async def test_a_busy_port_is_reported():
-    first = await serve(manager(profile()), port=0)
+    first = await serve(build_server(NadorTools(manager(profile()))), port=0)
     try:
         port = int(first.url.rsplit(":", 1)[1].split("/")[0])
         with pytest.raises(OSError, match=f"Cannot serve on 127.0.0.1:{port}"):
-            await serve(manager(profile()), port=port)
+            await serve(build_server(NadorTools(manager(profile()))), port=port)
     finally:
         await first.stop()

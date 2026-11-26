@@ -226,9 +226,16 @@ class Run(BaseModel):
     files: list[str]
 
 
-class ChangeList(BaseModel):
-    """What the tools changed (list_changes)."""
+# --- what the RAN needs ----------------------------------------------------------------------------------------
 
-    count: int
-    file: str = Field(description="nador_changes.jsonl, where every change is kept")
-    changes: list[dict[str, Any]]
+
+class RanSettings(BaseModel):
+    """The RAN settings the profile needs, for IFRAN's configure (get_ran_settings)."""
+
+    metrics: list[str] = Field(description="The metrics of the profile that need RAN settings (ran_kpis, csi)")
+    satisfied: bool = Field(description="True when IFRAN's deployment model already has every setting")
+    components: dict[str, dict[str, Any]] = Field(
+        description="For each RAN component, the deployment-model fields to set: pass them to IFRAN's configure "
+        "(layer ran), then deploy the RAN with IFRAN"
+    )
+    problems: list[str] = Field(description="What only you can fix, such as OCUDU log settings, or the RAN order")

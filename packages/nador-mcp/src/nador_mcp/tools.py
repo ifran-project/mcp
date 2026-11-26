@@ -13,6 +13,14 @@ State shared between calls (an experiment being recorded, a handover being watch
 an explicit handle that a tool returns and the next calls take, as the MCP specification recommends: the server
 keeps no hidden per-connection state. Handles last until the server stops.
 
+Every tool that changes something runs as an action of IFRAN's ``ActionRunner``, as IFRAN's own tools do: long ones
+(deploying or removing a metric) in the background, with a handle for get_action; short ones inline. Each is recorded
+in ``nador_actions.jsonl`` of the runs folder.
+
+NADOR monitors the network IFRAN deployed and never changes it. Given IFRAN's deployment model file, it reads the
+network from it, again whenever IFRAN's server saves it; when the profile needs settings in the RAN, get_ran_settings
+says which ones, and the agent applies them with IFRAN's configure.
+
 Every answer is bounded (time window, series, lines, points), so an agent cannot overload Prometheus or Loki or flood
 its own context, and says what it was computed from (query, selector, time range), so its conclusions can be checked.
 """
@@ -31,6 +39,8 @@ from typing import Annotated, Any, Literal
 
 from ifran.deployment import ProvisioningManagement, RANManagement, UEManagement
 from ifran.deployment.base import BaseManagement
+from ifran.mcp.actions import ActionRunner, Work
+from ifran.mcp.results import Action, ActionList
 from ifran.models.deployment import DeploymentModel
 from ifran.utils.utils import ReferenceNotFoundError
 from mcp.server.mcpserver.exceptions import ToolError
@@ -43,11 +53,20 @@ from nador.artifacts.prometheus_export import http_json, load_queries, query_ran
 from nador.artifacts.ssh_tunnel import loki_connection, prometheus_connection
 from nador.artifacts.timeline import safe_name
 from nador.artifacts.ue_sampler import inventory_record
-from nador.config import CONTROLLER_METRICS, METRIC_GROUPS, metric_path
+from nador.config import (
+    CONTROLLER_METRICS,
+    GROUP_OF,
+    METRIC_GROUPS,
+    Metrics,
+    metric_path,
+    profile_key,
+    validate_deployment,
+)
 from nador.deployment import MonitoringManagement
 from nador.handover import HandoverWatch
 from nador.mcp import results
 from nador.probes import HOST_PROBES
+from nador.ran_setup import check_ran_logs, configure_ran_monitoring
 from nador.traffic import Iperf
 
 KUBECONFIG = "/etc/kubernetes/admin.conf"
@@ -58,6 +77,7 @@ MAX_LINE_CHARS = 500  # per log line
 Minutes = Annotated[int, Field(ge=1, le=60, description="How many minutes back, up to now")]
 Metric = Annotated[str, Field(description="A metric name of the profile, as get_probe_status lists them (rtt...)")]
 ExperimentHandle = Annotated[str, Field(description="The experiment handle start_experiment returned")]
+RAN_METRICS = ("ran_kpis", "csi")  # the metrics that need settings in the RAN, applied before it is deployed
 
 
 @dataclass
@@ -79,37 +99,52 @@ class Traffic:
 class NadorTools:
     """The tools of the NADOR MCP server, on one deployment.
 
-    ``monitoring`` is the deployed monitoring. Prometheus and Loki are reached through SSH tunnels to the Kubernetes
-    control node, or directly at ``prometheus_url`` and ``loki_url``. Experiment runs are written and read under
-    ``runs``, with ``run_options`` (``RunOptions`` fields); every change a tool makes is kept in ``changes`` and in
-    ``nador_changes.jsonl`` of the runs folder.
+    ``monitoring`` is the deployed monitoring. With ``ifran_model_file``, IFRAN's deployment model file, the network is
+    read from that file, again each time it changes. Prometheus and Loki are reached through SSH tunnels to the
+    Kubernetes control node, or directly at ``prometheus_url`` and ``loki_url``. Experiment runs are written and read
+    under ``runs``, with ``run_options`` (``RunOptions`` fields); the actions are recorded in ``nador_actions.jsonl``
+    there.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - the options of nador-mcp
         self,
         monitoring: MonitoringManagement,
         *,
         runs: str | Path = "results",
+        ifran_model_file: str | Path | None = None,
         prometheus_url: str | None = None,
         loki_url: str | None = None,
         run_options: dict[str, Any] | None = None,
     ) -> None:
-        self.monitoring = monitoring
+        self._monitoring = monitoring
         self.runs = Path(runs)
+        self.ifran_model_file = Path(ifran_model_file) if ifran_model_file else None
+        self._ifran_mtime: float | None = None
         self.prometheus_url = prometheus_url
         self.loki_url = loki_url
         self.run_options = run_options or {}
         self.catalog = {query["name"]: query["query"] for query in load_queries(None)}
-        self.changes: list[dict[str, Any]] = []
+        self.actions = ActionRunner(self.runs / "nador_actions.jsonl")
         # The state kept between calls, by handle
         self._experiments: dict[str, Experiment] = {}
         self._watches: dict[str, HandoverWatch] = {}
         self._traffic: dict[str, Traffic] = {}
 
     @property
-    def changes_file(self) -> Path:
-        """Where every change is kept, across restarts."""
-        return self.runs / "nador_changes.jsonl"
+    def monitoring(self) -> MonitoringManagement:
+        """The monitoring, on the network as IFRAN's deployment model file has it now (when that file is given)."""
+        if self.ifran_model_file is not None:
+            if not self.ifran_model_file.is_file():
+                raise ToolError(f"IFRAN's deployment model file {self.ifran_model_file} does not exist")
+            mtime = self.ifran_model_file.stat().st_mtime
+            if mtime != self._ifran_mtime:
+                network = DeploymentModel.from_yaml_file(str(self.ifran_model_file))
+                base = BaseManagement(metamodel=self._monitoring.metamodel, deployment_model=network)
+                self._monitoring = MonitoringManagement(
+                    preceding=base, config=self._monitoring.deployment_model.monitoring
+                )
+                self._ifran_mtime = mtime
+        return self._monitoring
 
     # --- context (served as resources) -----------------------------------------------------------------------------
 
@@ -332,18 +367,14 @@ class NadorTools:
         at: Annotated[list[str] | None, Field(description="Only at these RAN or UPF components")] = None,
     ) -> results.MetricState:
         """Start a deployed probe metric, or change its scope (UEs, slices, gNB/UPF), without reinstalling it."""
-        try:
-            await self.monitoring.start(metric, imsis=imsis, slices=slices, at=at, quiet=True)
-        except ValueError as error:
-            raise ToolError(str(error)) from error
+        arguments = {"metric": metric, "imsis": imsis, "slices": slices, "at": at}
+        work = self._changing(metric, lambda m: m.start(metric, imsis=imsis, slices=slices, at=at, quiet=True))
+        await self._now("start_metric", arguments, work)
         return self._metric(metric)
 
     async def stop_metric(self, metric: Metric) -> results.MetricState:
         """Stop a deployed probe metric; start_metric resumes it."""
-        try:
-            await self.monitoring.stop(metric, quiet=True)
-        except ValueError as error:
-            raise ToolError(str(error)) from error
+        await self._now("stop_metric", {"metric": metric}, self._changing(metric, lambda m: m.stop(metric, quiet=True)))
         return self._metric(metric)
 
     async def deploy_metric(
@@ -353,33 +384,116 @@ class NadorTools:
             dict[str, Any] | bool,
             Field(description="Every option of the metric, as in monitoring.yaml; true for a metric without options"),
         ] = True,
-    ) -> results.MetricState:
-        """Deploy a metric on the running monitoring, or redeploy it with new options (reinstalls its Helm releases)."""
-        try:
-            await self.monitoring.deploy_probe(metric, options, quiet=True)
-        except ValueError as error:
-            raise ToolError(str(error)) from error
-        return self._metric(metric)
+    ) -> Action:
+        """Deploy a metric on the running monitoring, or redeploy it with new options, in the background.
 
-    async def remove_metric(self, metric: Metric) -> results.MetricState:
-        """Remove a metric: uninstall the Helm releases nothing else needs; its data stops."""
-        try:
-            await self.monitoring.remove_probe(metric, quiet=True)
-        except ValueError as error:
-            raise ToolError(str(error)) from error
-        return self._metric(metric)
+        It reinstalls Helm releases; get_action tells when it is done.
 
-    def metric_state(self, metric: str) -> dict[str, Any] | None:
-        """A metric of the profile, for the change record: deployed, running and its options; None if unknown."""
-        metrics = self.monitoring.deployment_model.monitoring.metrics
-        if metric not in type(metrics).model_fields:
-            return None
-        options = metrics.get(metric)
-        return {
-            "deployed": options is not None,
-            "running": metrics.running(metric),
-            "options": options.model_dump(mode="json") if options is not None else None,
+        ran_kpis and csi need settings in the RAN first: get_ran_settings says which, IFRAN's configure applies them.
+        """
+        if metric not in Metrics.model_fields:
+            raise ToolError(f"Unknown metric {metric!r}: get_probe_status lists the metrics of the profile")
+        if metric in RAN_METRICS:
+            needed = self._ran_settings(metric, options)
+            if not needed.satisfied:
+                raise ToolError(
+                    f"{metric} needs settings in the RAN first: get_ran_settings(metric={metric!r}) gives them; apply "
+                    "them with IFRAN's configure (layer ran) before deploying the RAN with IFRAN"
+                )
+        work = self._changing(metric, lambda m: m.deploy_probe(metric, options, quiet=True))
+        return self.actions.start("deploy_metric", {"metric": metric, "options": options}, work)
+
+    async def remove_metric(self, metric: Metric) -> Action:
+        """Remove a metric: uninstall the Helm releases nothing else needs, in the background; its data stops."""
+        if not self.monitoring.deployment_model.monitoring.metrics.available(metric):
+            raise ToolError(f"{metric} is not deployed: get_probe_status lists the deployed metrics")
+        work = self._changing(metric, lambda m: m.remove_probe(metric, quiet=True))
+        return self.actions.start("remove_metric", {"metric": metric}, work)
+
+    def get_action(
+        self, action: Annotated[str, Field(description="An action handle, from the tool that started it")]
+    ) -> Action:
+        """The state of an action: running, done or failed, how long it took, why it failed, what it reports."""
+        return self.actions.get(action)
+
+    def list_actions(self) -> ActionList:
+        """What the tools changed since the server started, oldest first: metrics, iperf3 tests and experiments."""
+        return self.actions.list()
+
+    def get_ran_settings(
+        self,
+        metric: Annotated[
+            Literal["ran_kpis", "csi"] | None,
+            Field(description="A metric to deploy with these options; the metrics of the profile when not given"),
+        ] = None,
+        options: Annotated[
+            dict[str, Any] | bool, Field(description="Every option of that metric, as in monitoring.yaml")
+        ] = True,
+    ) -> results.RanSettings:
+        """The settings the RAN needs for ran_kpis and csi, as fields of IFRAN's deployment model.
+
+        NADOR never changes the RAN: pass the components to IFRAN's configure (layer ran), before IFRAN deploys the
+        RAN. satisfied says whether IFRAN's deployment model has them already.
+        """
+        return self._ran_settings(metric, options)
+
+    def _ran_settings(self, metric: str | None, options: dict[str, Any] | bool) -> results.RanSettings:
+        monitoring = self.monitoring
+        config = monitoring.deployment_model.monitoring
+        if metric is not None:
+            data = config.model_dump(mode="python")
+            data["metrics"][GROUP_OF[metric]][profile_key(metric)] = options
+            try:
+                config = validate_deployment(data, explicit=True)
+            except ValueError as error:
+                raise ToolError(f"Invalid options for {metric}: {error}") from error
+        wanted = [name for name in RAN_METRICS if config.metrics.get(name) is not None]
+        ran = self._ifran()  # a copy of IFRAN's deployment: NADOR's settings are applied to it, never to IFRAN's
+        before = {
+            name: component.model_dump(mode="json") for name, component in ran.deployment_model.ran.components.items()
         }
+        problems = []
+        try:
+            check_ran_logs(ran, config)
+        except ValueError as error:
+            problems.append(str(error))
+        try:
+            configure_ran_monitoring(ran, config)
+        except ValueError as error:
+            problems.append(str(error))
+        components = {}
+        for name, component in ran.deployment_model.ran.components.items():
+            after = component.model_dump(mode="json")
+            changed = {field: value for field, value in after.items() if value != before[name].get(field)}
+            if changed:
+                components[name] = changed
+        return results.RanSettings(
+            metrics=wanted, satisfied=not components and not problems, components=components, problems=problems
+        )
+
+    async def _now(self, tool: str, arguments: dict[str, Any], work: Work) -> Action:
+        """Run a short change inline, recorded as an action; what the agent can fix is a tool error."""
+        try:
+            return await self.actions.run(tool, arguments, work)
+        except (ValueError, RuntimeError, ReferenceNotFoundError) as error:
+            raise ToolError(str(error)) from error
+
+    def _changing(self, metric: str, change: Any) -> Work:
+        """``change(monitoring)`` as action work: it reports the metric's state before and after.
+
+        The monitoring profile it changes is kept, even if IFRAN's file changed meanwhile and the network was re-read.
+        """
+
+        async def work() -> dict[str, str]:
+            monitoring = self.monitoring
+            before = _state(monitoring, metric)
+            try:
+                await change(monitoring)
+            finally:
+                self.monitoring.deployment_model.monitoring = monitoring.deployment_model.monitoring
+            return {"before": before, "after": _state(monitoring, metric)}
+
+        return work
 
     def _metric(self, metric: str) -> results.MetricState:
         metrics = self.monitoring.deployment_model.monitoring.metrics
@@ -398,14 +512,17 @@ class NadorTools:
     ) -> results.TrafficSetup:
         """Prepare iperf3 between UEs and a server node: install it and find each UE's tunnel address."""
         base = self._ifran()
-        try:
+        handle = _handle("traffic")
+
+        async def work() -> dict[str, str]:
             manager = ProvisioningManagement(preceding=base) if physical_ues else UEManagement(preceding=base)
             iperf = await Iperf.setup(manager, server=server, interface=interface, clients=clients)
-        except (ValueError, RuntimeError, ReferenceNotFoundError) as error:
-            raise ToolError(str(error)) from error
-        handle = _handle("traffic")
-        self._traffic[handle] = Traffic(iperf)
-        return results.TrafficSetup(traffic=handle, server=server, ue_addresses=iperf.ue_ips)
+            self._traffic[handle] = Traffic(iperf)
+            return iperf.ue_ips
+
+        arguments = {"server": server, "interface": interface, "clients": clients, "physical_ues": physical_ues}
+        await self._now("setup_traffic", arguments, work)
+        return results.TrafficSetup(traffic=handle, server=server, ue_addresses=self._traffic[handle].iperf.ue_ips)
 
     async def run_traffic(
         self,
@@ -422,11 +539,19 @@ class NadorTools:
         if client not in setup.iperf.ue_ips:
             raise ToolError(f"Unknown client {client!r}: the clients are {sorted(setup.iperf.ue_ips)}")
         run = self._experiment(experiment).run if experiment else None
-        report = await setup.iperf.run(client, direction, seconds)
-        setup.tests += 1
-        name = f"{client}_{direction}_{setup.tests}"
-        saved = str(run.save_json(f"{name}.json", report)) if run else None
-        return results.TrafficTest(test=name, seconds=seconds, saved=saved, **_throughput(report))
+        test: dict[str, Any] = {}
+
+        async def work() -> dict[str, str]:
+            report = await setup.iperf.run(client, direction, seconds)
+            setup.tests += 1
+            name = f"{client}_{direction}_{setup.tests}"
+            saved = str(run.save_json(f"{name}.json", report)) if run else None
+            test.update(test=name, seconds=seconds, saved=saved, **_throughput(report))
+            return {key: str(value) for key, value in test.items() if value is not None}
+
+        arguments = {"traffic": traffic, "client": client, "direction": direction, "seconds": seconds}
+        await self._now("run_traffic", arguments | {"experiment": experiment}, work)
+        return results.TrafficTest(**test)
 
     # --- handover --------------------------------------------------------------------------------------------------
 
@@ -496,11 +621,16 @@ class NadorTools:
             raise ToolError(f"The experiment {recording!r} is still recording: finish_experiment first")
         directory = self.runs / f"{time.strftime('%Y%m%d-%H%M%S')}-{safe_name(name)}"
         run = ExperimentRun(directory, name=name, monitoring=self.monitoring, **self.run_options)
-        await run.__aenter__()
-        self._experiments[directory.name] = Experiment(run)
+
+        async def work() -> dict[str, str]:
+            await run.__aenter__()
+            self._experiments[directory.name] = Experiment(run)
+            return {"experiment": directory.name}
+
+        await self._now("start_experiment", {"name": name}, work)
         return results.ExperimentStarted(experiment=directory.name, directory=str(directory))
 
-    def start_section(
+    async def start_section(
         self,
         experiment: ExperimentHandle,
         name: Annotated[str, Field(min_length=1, description="Name of the section (a test, a load level...)")],
@@ -510,31 +640,41 @@ class NadorTools:
         if recording.section is not None:
             raise ToolError(f"The section {recording.section[0]!r} is open: end_section first")
         section = recording.run.section(name)
-        try:
+
+        async def work() -> None:
             section.__enter__()
-        except ValueError as error:
-            raise ToolError(str(error)) from error
-        recording.section = (name, section)
+            recording.section = (name, section)
+
+        await self._now("start_section", {"experiment": experiment, "name": name}, work)
         return results.Section(experiment=experiment, section=name, time=time.time())
 
-    def end_section(self, experiment: ExperimentHandle) -> results.Section:
+    async def end_section(self, experiment: ExperimentHandle) -> results.Section:
         """Mark the end of the experiment's open section."""
         recording = self._experiment(experiment)
         if recording.section is None:
             raise ToolError("No section is open: start_section first")
         name, section = recording.section
-        section.__exit__(None, None, None)
-        recording.section = None
+
+        async def work() -> None:
+            section.__exit__(None, None, None)
+            recording.section = None
+
+        await self._now("end_section", {"experiment": experiment}, work)
         return results.Section(experiment=experiment, section=name, time=time.time())
 
     async def finish_experiment(self, experiment: ExperimentHandle) -> results.Run:
         """End the experiment (and its open section) and collect its evidence (metrics, logs...); return the run."""
         recording = self._experiment(experiment)
         if recording.section is not None:
-            self.end_section(experiment)
-        del self._experiments[experiment]
-        with suppress(RuntimeError):  # an incomplete collection is recorded in the run's metadata, returned below
-            await recording.run.__aexit__(None, None, None)
+            await self.end_section(experiment)
+
+        async def work() -> dict[str, str]:
+            del self._experiments[experiment]
+            with suppress(RuntimeError):  # an incomplete collection is recorded in the run's metadata, read below
+                await recording.run.__aexit__(None, None, None)
+            return {"status": str(self.read_run(experiment).status)}
+
+        await self._now("finish_experiment", {"experiment": experiment}, work)
         return self.read_run(experiment)
 
     def list_runs(self) -> results.RunList:
@@ -576,25 +716,6 @@ class NadorTools:
         if handle not in self._experiments:
             raise ToolError(f"No experiment {handle!r} is recording: start_experiment gives one")
         return self._experiments[handle]
-
-    # --- what the tools changed ------------------------------------------------------------------------------------
-
-    def list_changes(
-        self, limit: Annotated[int, Field(ge=1, le=1000, description="At most this many, the newest")] = 50
-    ) -> results.ChangeList:
-        """List what the tools changed since the server started, newest last, with each outcome.
-
-        Starts, stops, deployments and removals of metrics (with the metric's state before and after), iperf3 tests
-        and experiments.
-        """
-        return results.ChangeList(count=len(self.changes), file=str(self.changes_file), changes=self.changes[-limit:])
-
-    def record(self, change: dict[str, Any]) -> None:
-        """Keep a change in memory and append it to nador_changes.jsonl in the runs folder."""
-        self.changes.append(change)
-        self.changes_file.parent.mkdir(parents=True, exist_ok=True)
-        with self.changes_file.open("a") as log:
-            log.write(json.dumps(change, default=str) + "\n")
 
     # --- access to Prometheus, Loki and the cluster ----------------------------------------------------------------
 
@@ -639,6 +760,14 @@ class NadorTools:
             command=["kubectl", "--kubeconfig", KUBECONFIG, *args], nodes=[master], become=True, quiet=True
         )
         return str(output)
+
+
+def _state(monitoring: MonitoringManagement, metric: str) -> str:
+    """A metric's state, for the record: off, running, or deployed, stopped."""
+    metrics = monitoring.deployment_model.monitoring.metrics
+    if metrics.get(metric) is None:
+        return "off"
+    return "running" if metrics.running(metric) else "deployed, stopped"
 
 
 def _handle(kind: str) -> str:
