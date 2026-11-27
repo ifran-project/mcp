@@ -19,7 +19,7 @@ from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from ifran.mcp.results import Action, ActionList
+from ifran_mcp.results import Action, ActionList
 
 # What an action runs: it may return what it reports, such as what a command printed on each machine.
 Work = Callable[[], Awaitable[dict[str, str] | None]]

@@ -1,0 +1,36 @@
+[project]
+name = "nador-mcp"
+version = "0.1.0"
+description = "An MCP server so AI agents can read NADOR's monitoring of a 5G network and record experiments"
+authors = [{name = "The IFRAN MCP contributors"}]
+license = {text = "BSD-3-Clause-Clear"}
+readme = "README.md"
+requires-python = ">=3.12"
+keywords = ["5g", "mcp", "ai-agents", "monitoring", "nador", "ifran"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Telecommunications Industry",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: System :: Monitoring",
+]
+# nador-mcp uses some of NADOR's own modules (its query catalog, Loki and SSH helpers): it follows NADOR's minor
+# versions one by one.
+dependencies = [
+    "ifran-mcp>=0.1,<0.2",
+    "nador>=1.2,<1.3",
+]
+
+[project.urls]
+Repository = "https://github.com/ifran-project/mcp"
+
+[project.scripts]
+nador-mcp = "nador_mcp.server:main"
+
+[tool.poetry]
+packages = [{include = "nador_mcp", from = "src"}]
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"

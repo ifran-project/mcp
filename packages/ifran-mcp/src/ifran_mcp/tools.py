@@ -19,11 +19,6 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from mcp.server.mcpserver.exceptions import ToolError
-from metamodel_3gpp.models.metamodel import MetaModel
-from metamodel_3gpp.models.ue import UEType
-from pydantic import Field
-
 from ifran.deployment import (
     BaseManagement,
     CoreManagement,
@@ -33,11 +28,16 @@ from ifran.deployment import (
     RICManagement,
     UEManagement,
 )
-from ifran.mcp.actions import ActionRunner
-from ifran.mcp.results import Action, ActionList, Component, Logs, Node, Status
 from ifran.models.deployment import DeploymentModel
 from ifran.models.provisioning import ProvisionableUE
 from ifran.utils.utils import deep_merge
+from mcp.server.mcpserver.exceptions import ToolError
+from metamodel_3gpp.models.metamodel import MetaModel
+from metamodel_3gpp.models.ue import UEType
+from pydantic import Field
+
+from ifran_mcp.actions import ActionRunner
+from ifran_mcp.results import Action, ActionList, Component, Logs, Node, Status
 
 Layer = Literal["kubernetes", "core", "ric", "ran", "ues"]
 HelmLayer = Literal["core", "ric", "ran", "ues"]

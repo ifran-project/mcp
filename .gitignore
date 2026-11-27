@@ -1,0 +1,15 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.DS_Store
+.vscode/
+dist/
+build/
+**/results/
+**/ifran_actions.jsonl
+**/nador_actions.jsonl
+
+# Private trials stay out of the public repository.
+/.local/

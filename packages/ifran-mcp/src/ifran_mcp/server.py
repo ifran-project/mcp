@@ -18,8 +18,8 @@ import argparse
 
 from mcp.server.mcpserver import MCPServer
 
-from ifran.mcp.serving import CHANGES, MAX_CALLS_PER_MINUTE, READS, REMOVES, RUNS, Resource, Tool, make_server
-from ifran.mcp.tools import IfranTools
+from ifran_mcp.serving import CHANGES, MAX_CALLS_PER_MINUTE, READS, REMOVES, RUNS, Resource, Tool, make_server
+from ifran_mcp.tools import IfranTools
 
 INSTRUCTIONS = """\
 IFRAN deploys a 5G network: it provisions the machines if needed, deploys a Kubernetes cluster on them, then the

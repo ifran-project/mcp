@@ -1,4 +1,4 @@
-# MCP server
+# nador-mcp
 
 NADOR's MCP server lets an AI agent (Claude Code, Claude Desktop or any client of the
 [Model Context Protocol](https://modelcontextprotocol.io)) read the monitoring of a deployment and record
@@ -10,10 +10,10 @@ IFRAN's own MCP server (`ifran-mcp`). The two servers run side by side, and each
 
 ## Starting it
 
-Install the `mcp` extra and save the deployment once monitoring is deployed:
+Install it and save the deployment once monitoring is deployed:
 
 ```bash
-pip install "nador[mcp]"
+pip install nador-mcp
 ```
 
 ```python
@@ -30,7 +30,7 @@ Then register the server with your MCP client. With Claude Code:
 claude mcp add nador -- nador-mcp --metamodel metamodel.yaml --model monitoring_model.yaml --runs results
 ```
 
-The `mcp` extra installs IFRAN's MCP parts (`ifran[mcp]`): NADOR's server is built with them.
+It installs `ifran-mcp` too: NADOR's server is built with its parts.
 
 With Claude Desktop or another client, add it to the client's `mcpServers` configuration:
 
@@ -59,12 +59,12 @@ With Claude Desktop or another client, add it to the client's `mcpServers` confi
 save, and an experiment the agent records goes to the same `results` folder as yours.
 
 ```python
-from nador.mcp import NadorTools, build_server, serve
+from nador_mcp import NadorTools, build_server, serve
 
-tools = NadorTools(monitoring)     # same options as nador-mcp: runs, prometheus_url...
+tools = NadorTools(monitoring)  # same options as nador-mcp: runs, prometheus_url...
 mcp = await serve(build_server(tools))  # http://127.0.0.1:8765/mcp
-print(mcp.client_command())        # claude mcp add --transport http nador http://127.0.0.1:8765/mcp
-print(tools.actions.lines())       # what the agent changed so far
+print(mcp.client_command())  # claude mcp add --transport http nador http://127.0.0.1:8765/mcp
+print(tools.actions.lines())  # what the agent changed so far
 await mcp.stop()
 ```
 
@@ -82,11 +82,11 @@ Tools that only read:
 | `list_metrics` | the catalog metrics and their PromQL, filtered by name |
 | `query_metric` | one catalog metric over the last minutes (at most 60), at most 120 points per series |
 | `check_metrics` | the scrape targets that fail, and which metrics have data |
-| `search_logs` | the last log lines (at most 500) of pods, filtered by namespace, pod, container and text; `quiet_layers` leaves out RAN log layers below `keep_from`, as an experiment run's `loki_drop` does ([Logs](logs.md)) |
+| `search_logs` | the last log lines (at most 500) of pods, filtered by namespace, pod, container and text; `quiet_layers` leaves out RAN log layers below `keep_from`, as an experiment run's `loki_drop` does ([Logs](https://nador.readthedocs.io/en/latest/guide/logs.html)) |
 | `get_ue_context` | the UEs of the UE mapper (IMSI, IP, slice, tunnels) and their RNTI in the RAN |
 | `get_probe_status` | each metric of the profile: running, and whether it can be started or stopped |
 | `get_ran_settings` | the settings `ran_kpis` and `csi` need in the RAN, for IFRAN's `configure` (see below) |
-| `watch_handover`, `get_handover_report` | the step-by-step report of an F1 handover ([Handover report](handover.md)): `watch_handover` returns a `watch` handle for the report |
+| `watch_handover`, `get_handover_report` | the step-by-step report of an F1 handover ([Handover report](https://nador.readthedocs.io/en/latest/guide/handover.html)): `watch_handover` returns a `watch` handle for the report |
 | `list_runs`, `read_run` | the experiment runs: outcome, warnings (caveats about the collected data, such as an OAI pod with several cells), timeline, collection errors, iperf results, files |
 | `get_action`, `list_actions` | an action started by a tool below, and what the tools changed (see below) |
 
@@ -97,7 +97,7 @@ Tools that change something, marked as such for the client and left out by `--re
 | `start_metric`, `stop_metric` | start, stop or rescope a probe metric (rtt, throughput, host probes...) without reinstalling |
 | `deploy_metric`, `remove_metric` | deploy a metric with its options, or undeploy it, on the running monitoring (Helm releases are installed, upgraded or uninstalled), in the background: they return an `action` handle for `get_action` |
 | `setup_traffic`, `run_traffic` | install iperf3 on a server node and the UEs (`setup_traffic` returns a `traffic` handle), then run a test from a UE (at most 120 s), saved in an experiment if one is given |
-| `start_experiment`, `start_section`, `end_section`, `finish_experiment` | record an experiment run and collect its evidence ([Experiments](experiments.md)); `start_experiment` returns an `experiment` handle that the others take, one experiment at a time |
+| `start_experiment`, `start_section`, `end_section`, `finish_experiment` | record an experiment run and collect its evidence ([Experiments](https://nador.readthedocs.io/en/latest/guide/experiments.html)); `start_experiment` returns an `experiment` handle that the others take, one experiment at a time |
 
 `query_metric` only reads catalog metrics, not arbitrary PromQL, and every answer says what it was computed from
 (query, selector, time range), so an agent's conclusion can be checked.
@@ -120,11 +120,11 @@ Tools that change something, marked as such for the client and left out by `--re
 - **Each tool says what it may do.** Every tool has a title and annotations: read only, or changes something, and
   whether that is destructive (`remove_metric`) or can be repeated safely. Clients treat them as hints.
 - **Calls are rate-limited**: at most 60 tool calls a minute; a call over the limit is refused with the time to wait.
-- **The tools are listed in a fixed order** (`nador_tools` in `nador/mcp/server.py`).
+- **The tools are listed in a fixed order** (`nador_tools` in `nador_mcp/server.py`).
 
 The code is in three files: `tools.py` (what each tool does), `results.py` (what each tool returns) and `server.py`
 (the list of tools and the `nador-mcp` command). The rest (tool declarations, rate limit, actions, serving on stdio
-and HTTP) is IFRAN's (`ifran.mcp`), shared by both servers, so they follow the same conventions.
+and HTTP) is IFRAN's (`ifran_mcp`), shared by both servers, so they follow the same conventions.
 
 ## Seeing what the agent changed
 

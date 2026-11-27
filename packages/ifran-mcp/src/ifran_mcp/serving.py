@@ -143,7 +143,7 @@ async def serve(server: MCPServer, *, port: int = 8765, host: str = "127.0.0.1")
     if not ipaddress.ip_address(host).is_loopback:
         raise ValueError("The MCP server has no authentication: serve it on a loopback address only")
     app = server.streamable_http_app(host=host)
-    import uvicorn  # noqa: PLC0415 - comes with the mcp extra
+    import uvicorn  # noqa: PLC0415 - a dependency of the MCP SDK
 
     listener = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET)
     try:
@@ -164,7 +164,7 @@ async def serve(server: MCPServer, *, port: int = 8765, host: str = "127.0.0.1")
 
 def _uvicorn(config: Any) -> Any:
     """The uvicorn server without its signal handlers: a notebook kernel keeps its own (interrupt, shutdown)."""
-    import uvicorn  # noqa: PLC0415 - comes with the mcp extra
+    import uvicorn  # noqa: PLC0415 - a dependency of the MCP SDK
 
     class Server(uvicorn.Server):
         @contextlib.contextmanager

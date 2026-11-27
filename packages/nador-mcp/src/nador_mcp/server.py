@@ -1,7 +1,7 @@
 """The NADOR MCP server: NADOR's tools, in the order they are listed, and the ``nador-mcp`` command.
 
-It is a server of its own, next to IFRAN's, built with IFRAN's parts (``ifran.mcp.serving``: tool declarations, rate
-limit, stdio and HTTP; ``ifran.mcp.actions``: actions with handles), so an agent uses both the same way. NADOR only
+It is a server of its own, next to IFRAN's, built with IFRAN's parts (``ifran_mcp.serving``: tool declarations, rate
+limit, stdio and HTTP; ``ifran_mcp.actions``: actions with handles), so an agent uses both the same way. NADOR only
 monitors: IFRAN's server deploys and changes the network, and NADOR reads IFRAN's deployment model file.
 
 ```sh
@@ -23,12 +23,12 @@ import argparse
 from typing import Any
 
 import yaml
-from ifran.mcp.serving import CHANGES, MAX_CALLS_PER_MINUTE, READS, REMOVES, Resource, Tool, make_server
 from mcp.server.mcpserver import MCPServer
 from mcp_types import ToolAnnotations
-
 from nador.deployment import MonitoringManagement
-from nador.mcp.tools import NadorTools
+
+from ifran_mcp.serving import CHANGES, MAX_CALLS_PER_MINUTE, READS, REMOVES, Resource, Tool, make_server
+from nador_mcp.tools import NadorTools
 
 INSTRUCTIONS = """\
 NADOR monitors a 5G network deployed by IFRAN (core, RAN, UEs). It never changes the network: IFRAN's MCP server

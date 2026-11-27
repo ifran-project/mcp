@@ -39,13 +39,9 @@ from typing import Annotated, Any, Literal
 
 from ifran.deployment import ProvisioningManagement, RANManagement, UEManagement
 from ifran.deployment.base import BaseManagement
-from ifran.mcp.actions import ActionRunner, Work
-from ifran.mcp.results import Action, ActionList
 from ifran.models.deployment import DeploymentModel
 from ifran.utils.utils import ReferenceNotFoundError
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import Field
-
 from nador.artifacts import ExperimentRun, iperf_summary
 from nador.artifacts.loki_export import log_query, query_logs, ran_log_filter
 from nador.artifacts.metrics_check_cli import check_targets, summarize_query
@@ -64,10 +60,14 @@ from nador.config import (
 )
 from nador.deployment import MonitoringManagement
 from nador.handover import HandoverWatch
-from nador.mcp import results
 from nador.probes import HOST_PROBES
 from nador.ran_setup import check_ran_logs, configure_ran_monitoring
 from nador.traffic import Iperf
+from pydantic import Field
+
+from ifran_mcp.actions import ActionRunner, Work
+from ifran_mcp.results import Action, ActionList
+from nador_mcp import results
 
 KUBECONFIG = "/etc/kubernetes/admin.conf"
 MAX_POINTS = 120  # per series

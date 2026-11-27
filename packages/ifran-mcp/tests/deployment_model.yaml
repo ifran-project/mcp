@@ -1,0 +1,399 @@
+core:
+  components:
+    amf:
+      exposed_ports:
+        n2:
+          port: 38412
+          protocol: SCTP
+        sbi:
+          port: 80
+          protocol: TCP
+      image:
+        image_tag: 2.8.0
+        repository: docker.io/gradiant/open5gs
+      implementation: open5gs
+      is_installed: true
+      namespace: open5gs-core
+      network_info: 10.244.3.66
+      node_selector:
+        node-type.5g.blueprint/core: 'true'
+      security_context:
+        capabilities:
+          add:
+          - NET_ADMIN
+          drop:
+          - ALL
+      type: amf
+    ausf:
+      exposed_ports:
+        sbi:
+          port: 80
+          protocol: TCP
+      image:
+        image_tag: 2.8.0
+        repository: docker.io/gradiant/open5gs
+      implementation: open5gs
+      is_installed: true
+      namespace: open5gs-core
+      network_info: 10.244.135.3
+      node_selector:
+        node-type.5g.blueprint/core: 'true'
+      security_context:
+        capabilities:
+          add:
+          - NET_ADMIN
+          drop:
+          - ALL
+      type: ausf
+    bsf:
+      exposed_ports:
+        sbi:
+          port: 80
+          protocol: TCP
+      image:
+        image_tag: 2.8.0
+        repository: docker.io/gradiant/open5gs
+      implementation: open5gs
+      is_installed: true
+      namespace: open5gs-core
+      network_info: 10.244.104.5
+      node_selector:
+        node-type.5g.blueprint/core: 'true'
+      security_context:
+        capabilities:
+          add:
+          - NET_ADMIN
+          drop:
+          - ALL
+      type: bsf
+    nrf:
+      exposed_ports:
+        sbi:
+          port: 80
+          protocol: TCP
+      image:
+        image_tag: 2.8.0
+        repository: docker.io/gradiant/open5gs
+      implementation: open5gs
+      is_installed: true
+      namespace: open5gs-core
+      network_info: 10.244.104.2
+      node_selector:
+        node-type.5g.blueprint/core: 'true'
+      security_context:
+        capabilities:
+          add:
+          - NET_ADMIN
+          drop:
+          - ALL
+      type: nrf
+    nssf:
+      exposed_ports:
+        sbi:
+          port: 80
+          protocol: TCP
+      image:
+        image_tag: 2.8.0
+        repository: docker.io/gradiant/open5gs
+      implementation: open5gs
+      is_installed: true
+      namespace: open5gs-core
+      network_info: 10.244.104.4
+      node_selector:
+        node-type.5g.blueprint/core: 'true'
+      security_context:
+        capabilities:
+          add:
+          - NET_ADMIN
+          drop:
+          - ALL
+      type: nssf
+    pcf:
+      exposed_ports:
+        sbi:
+          port: 80
+          protocol: TCP
+      image:
+        image_tag: 2.8.0
+        repository: docker.io/gradiant/open5gs
+      implementation: open5gs
+      is_installed: true
+      namespace: open5gs-core
+      network_info: 10.244.135.4
+      node_selector:
+        node-type.5g.blueprint/core: 'true'
+      security_context:
+        capabilities:
+          add:
+          - NET_ADMIN
+          drop:
+          - ALL
+      type: pcf
+    smf:
+      exposed_ports:
+        n4:
+          port: 8805
+          protocol: UDP
+        sbi:
+          port: 80
+          protocol: TCP
+      image:
+        image_tag: 2.8.0
+        repository: docker.io/gradiant/open5gs
+      implementation: open5gs
+      is_installed: true
+      namespace: open5gs-core
+      network_info: 10.244.3.67
+      node_selector:
+        node-type.5g.blueprint/core: 'true'
+      security_context:
+        capabilities:
+          add:
+          - NET_ADMIN
+          drop:
+          - ALL
+      type: smf
+    udm:
+      exposed_ports:
+        sbi:
+          port: 80
+          protocol: TCP
+      image:
+        image_tag: 2.8.0
+        repository: docker.io/gradiant/open5gs
+      implementation: open5gs
+      is_installed: true
+      namespace: open5gs-core
+      network_info: 10.244.135.5
+      node_selector:
+        node-type.5g.blueprint/core: 'true'
+      security_context:
+        capabilities:
+          add:
+          - NET_ADMIN
+          drop:
+          - ALL
+      type: udm
+    udr:
+      exposed_ports:
+        sbi:
+          port: 80
+          protocol: TCP
+      image:
+        image_tag: 2.8.0
+        repository: docker.io/gradiant/open5gs
+      implementation: open5gs
+      is_installed: true
+      namespace: open5gs-core
+      network_info: 10.244.104.3
+      node_selector:
+        node-type.5g.blueprint/core: 'true'
+      security_context:
+        capabilities:
+          add:
+          - NET_ADMIN
+          drop:
+          - ALL
+      type: udr
+    upf:
+      exposed_ports:
+        n3:
+          port: 2152
+          protocol: UDP
+        n4:
+          port: 8805
+          protocol: UDP
+        n9:
+          port: 2153
+          protocol: UDP
+        sbi:
+          port: 80
+          protocol: TCP
+      image:
+        image_tag: 2.8.0
+        repository: docker.io/gradiant/open5gs
+      implementation: open5gs
+      is_installed: true
+      namespace: open5gs-core
+      network_info: 10.244.145.207
+      node_selector:
+        node-type.5g.blueprint/core: 'true'
+      security_context:
+        capabilities:
+          add:
+          - NET_ADMIN
+          - SYS_ADMIN
+          drop:
+          - ALL
+      static_pod_ip: 10.244.145.207
+      type: upf
+  database_params:
+    image:
+      image_tag: '8.3'
+      repository: docker.io/mongo
+    ip: 10.244.135.2
+    is_installed: true
+nodes:
+  node1:
+    is_provisioned: true
+    k8s_status: in_cluster
+    name: node1
+    ssh_info:
+      hostname: 10.123.203.185
+      jumphost:
+        hostname: bastion1.theblueprintfactory.org
+        user: proxy
+      user: ziyad
+  node2:
+    is_provisioned: true
+    k8s_status: in_cluster
+    name: node2
+    ssh_info:
+      hostname: 10.123.164.37
+      jumphost:
+        hostname: bastion1.theblueprintfactory.org
+        user: proxy
+      user: ziyad
+  node3:
+    is_provisioned: true
+    k8s_status: in_cluster
+    name: node3
+    ssh_info:
+      hostname: 10.123.32.109
+      jumphost:
+        hostname: bastion1.theblueprintfactory.org
+        user: proxy
+      user: ziyad
+  node4:
+    is_provisioned: true
+    k8s_status: in_cluster
+    name: node4
+    ssh_info:
+      hostname: 10.123.157.63
+      jumphost:
+        hostname: bastion1.theblueprintfactory.org
+        user: proxy
+      user: ziyad
+params:
+  k8s:
+    join_command: 'kubeadm join 10.123.203.185:6443 --token 9kwvb2.joklhfcm7j21ts6a
+      --discovery-token-ca-cert-hash sha256:2dd1a7b8773da84b2179521562209e5159e13f87e4849a7afccb03a6072ae082 '
+    master_node: node1
+    used_ips:
+    - 10.244.49.113
+    - 10.244.145.207
+  provisioning:
+    create_experiment: true
+    experiment: ifran
+    extra_path: /Users/zimabrou/Projects/5g_blueprint/venv/bin
+    project: post5g-beta
+provisioners:
+  bi:
+    type: bi
+  pos:
+    params:
+      end_time: '2026-11-12T20:39:03.704332+01:00'
+      start_time: '2026-11-12T20:39:03.704332+01:00'
+    type: pos
+ran:
+  components:
+    gnb:
+      derived_radio_config:
+        additional_flags: -E --rfsim
+        bandwidth_rb: 106
+        bwp_location_and_bandwidth: 28875
+        numerology: 1
+        oai_ssb_periodicity: 2
+        oai_tdd_periodicity: 6
+        radio: simulated
+        sdr_addrs: null
+        ssb_numerology: 1
+        ul_point_a_arfcn: null
+      exposed_ports:
+        n2:
+          port: 38412
+          protocol: SCTP
+        n3:
+          port: 2152
+          protocol: UDP
+      image:
+        image_tag: 2026.w42
+        repository: docker.io/oaisoftwarealliance/oai-gnb
+      implementation: oai
+      is_installed: true
+      namespace: oai-ran
+      network_info: 10.244.49.113
+      node_selector:
+        node-type.5g.blueprint/ran: 'true'
+      security_context:
+        capabilities:
+          add:
+          - SYS_NICE
+          - IPC_LOCK
+          drop:
+          - ALL
+      static_pod_ip: 10.244.49.113
+      type: gnb
+ric:
+  components:
+    ric:
+      implementation: oai
+      network_info: null
+      type: ric
+ues:
+  sim_ue:
+    derived_radio_config:
+      additional_flags: -E --rfsim
+      bandwidth_rb: 106
+      dl_carrier_freq_hz: 3319680000
+      numerology: 1
+      offset_hz: 0
+      radio: simulated
+      sdr_addrs: null
+      ssb_start: 516
+    image:
+      image_tag: 2026.w42
+      repository: docker.io/oaisoftwarealliance/oai-nr-ue
+    is_installed: true
+    namespace: oai-ue
+    network_info: 10.244.135.6
+    node_selector:
+      node-type.5g.blueprint/ue: 'true'
+    security_context:
+      capabilities:
+        add:
+        - NET_ADMIN
+        - NET_RAW
+        - SYS_NICE
+        - IPC_LOCK
+        drop:
+        - ALL
+    type: containerized
+  sim_ue2:
+    derived_radio_config:
+      additional_flags: -E --rfsim
+      bandwidth_rb: 106
+      dl_carrier_freq_hz: 3319680000
+      numerology: 1
+      offset_hz: 0
+      radio: simulated
+      sdr_addrs: null
+      ssb_start: 516
+    image:
+      image_tag: 2026.w42
+      repository: docker.io/oaisoftwarealliance/oai-nr-ue
+    is_installed: true
+    namespace: oai-ue
+    network_info: 10.244.104.6
+    node_selector:
+      node-type.5g.blueprint/ue: 'true'
+    security_context:
+      capabilities:
+        add:
+        - NET_ADMIN
+        - NET_RAW
+        - SYS_NICE
+        - IPC_LOCK
+        drop:
+        - ALL
+    type: containerized

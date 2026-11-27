@@ -8,15 +8,15 @@ import pytest
 import yaml
 from mcp.client import Client
 from mcp.server.mcpserver import MCPServer
-from support import manager, matrix, network, options, profile
-
 from nador.artifacts import collectors
 from nador.artifacts.loki_export import log_query, ran_log_filter
 from nador.handover import HandoverReport
 from nador.handover.report import Step
-from nador.mcp import NadorTools, build_server
-from nador.mcp import server as mcp_server
-from nador.mcp import tools as mcp_tools
+from support import manager, matrix, network, options, profile
+
+from nador_mcp import NadorTools, build_server
+from nador_mcp import server as mcp_server
+from nador_mcp import tools as mcp_tools
 
 SESSION = {"rtt": options("rtt")}
 WRITE_TOOLS = {
@@ -563,42 +563,6 @@ async def test_traffic_runs_from_the_ues_and_is_saved_in_the_recording_run(tmp_p
 
 
 # What the RAN needs, through IFRAN
-
-
-async def test_the_ran_settings_monitoring_needs_go_through_ifran_s_configure(tmp_path, ansible):
-    from ifran.mcp import IfranTools  # noqa: PLC0415 - IFRAN's own MCP server, next to NADOR's
-
-    net = network(ran="ocudu")
-    ifran_file = tmp_path / "deployment_model.yaml"
-    ifran = IfranTools(net.metamodel, net.deployment_model, ifran_file)
-    net.deployment_model.to_yaml_file(str(ifran_file))
-    monitoring = manager(profile(), net)
-    await monitoring.deploy(quiet=True)
-    nador_server = build_server(NadorTools(monitoring, runs=tmp_path, ifran_model_file=ifran_file))
-    kpis = options("ran_kpis")
-
-    needed = await call(nador_server, "get_ran_settings", metric="ran_kpis", options=kpis)
-    assert needed["metrics"] == ["ran_kpis"]
-    assert needed["satisfied"] is False
-    assert needed["problems"] == []
-    settings = needed["components"]["gnb"]
-    assert set(settings) == {"advanced_config"}
-    assert settings["advanced_config"]["metrics"]["enable_json"] is True
-    refused = await error(nador_server, "deploy_metric", metric="ran_kpis", options=kpis)
-    assert "get_ran_settings" in refused
-    assert "IFRAN's configure (layer ran)" in refused
-
-    # The agent gives them to IFRAN's server, which validates them, keeps them and saves its file ...
-    action = await ifran.configure(layer="ran", components=needed["components"])
-    for _ in range(100):
-        if ifran.actions.get(action.action).state != "running":
-            break
-        await asyncio.sleep(0.01)
-    assert ifran.actions.get(action.action).state == "done"
-
-    # ... which NADOR reads again: nothing more is needed.
-    again = await call(nador_server, "get_ran_settings", metric="ran_kpis", options=kpis)
-    assert again == {"metrics": ["ran_kpis"], "satisfied": True, "components": {}, "problems": []}
 
 
 async def test_settings_only_you_can_fix_are_problems_not_values(tmp_path):

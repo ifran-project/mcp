@@ -9,7 +9,7 @@ from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
 from support import manager, options, profile
 
-from nador.mcp import NadorTools, build_server, serve
+from nador_mcp import NadorTools, build_server, serve
 
 
 @pytest.mark.integration
@@ -18,7 +18,7 @@ async def test_the_command_serves_a_saved_deployment_on_stdio(tmp_path):
     metamodel, model = tmp_path / "metamodel.yaml", tmp_path / "model.yaml"
     metamodel.write_text(yaml.safe_dump(monitoring.metamodel.model_dump(mode="json")))
     model.write_text(yaml.safe_dump(monitoring.deployment_model.model_dump(mode="json")))
-    command = "from nador.mcp.server import main; main()"
+    command = "from nador_mcp.server import main; main()"
     arguments = ["-c", command, "--metamodel", str(metamodel), "--model", str(model), "--runs", str(tmp_path)]
     async with Client(StdioServerParameters(command=sys.executable, args=arguments)) as client:
         tools = {tool.name for tool in (await client.list_tools()).tools}
