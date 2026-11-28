@@ -8,8 +8,6 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from ifran_mcp.results import Action
-
 # --- metrics -------------------------------------------------------------------------------------------------------
 
 
@@ -50,15 +48,20 @@ class ProbeState(BaseModel):
     switchable: bool = Field(description="Whether nador_set_metric can stop and start it without reinstalling it")
 
 
+class Monitoring(BaseModel):
+    """What is monitored and what can be read (get_monitoring)."""
+
+    profile: list[ProbeState] = Field(description="Each metric of the profile")
+    catalog: list[str] = Field(description="Catalog metrics, for nador_query_metric, whose name has the text asked")
+    catalog_total: int = Field(description="Catalog metrics in all")
+
+
 class MonitoringCheck(BaseModel):
-    """The state of the monitoring (check_monitoring)."""
+    """Whether the monitoring works (check_monitoring)."""
 
     minutes: int
-    profile: list[ProbeState] = Field(description="Each metric of the profile")
     scrape_targets: ScrapeTargets
-    catalog: dict[str, list[str]] = Field(
-        description="Catalog metrics (for nador_query_metric) by status: available, empty..."
-    )
+    catalog: dict[str, list[str]] = Field(description="Catalog metrics checked, by status: available, empty...")
     errors: dict[str, str] = Field(description="Catalog metrics whose query failed, with the error")
 
 
@@ -94,18 +97,18 @@ class UeContext(BaseModel):
     rntis: list[dict[str, str]] = Field(description="ran_ue_info series: the RNTI, cell and name of each UE")
 
 
-class MetricChange(BaseModel):
-    """What set_metric did to a metric, or would do (check_only)."""
+# --- what the RAN needs ------------------------------------------------------------------------------------------
+
+
+class RanSettings(BaseModel):
+    """The RAN settings a metric needs, for IFRAN's configure (get_ran_settings)."""
 
     metric: str
-    plan: str = Field(description="What it does: stop it or start it at once, or deploy it in the background")
-    action: Action | None = Field(
-        default=None, description="The action: its state before and after, or a handle for nador_get_actions"
-    )
+    satisfied: bool = Field(description="True when IFRAN's deployment model already has every setting")
     ifran_configure: dict[str, Any] | None = Field(
-        default=None, description="check_only: the ifran_configure arguments the RAN needs first; None if none"
+        description="The arguments to pass to ifran_configure before IFRAN deploys the RAN; None when none are needed"
     )
-    problems: list[str] = Field(default=[], description="check_only: what only you can fix in the RAN")
+    problems: list[str] = Field(description="What only you can fix, such as OCUDU log settings, or the RAN order")
 
 
 # --- traffic -------------------------------------------------------------------------------------------------------

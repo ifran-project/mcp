@@ -143,7 +143,11 @@ class IfranTools:
         since_minutes: Annotated[int, Field(ge=1, le=1440, description="Only lines from the last minutes")] = 60,
         cursor: Cursor = None,
     ) -> Logs:
-        """The last log lines of one installed component, for each of its containers; next_cursor gives older ones."""
+        """The last log lines of one installed component, for each of its containers; next_cursor gives older ones.
+
+        It reads the current pods from Kubernetes. To search across pods or back in time, NADOR's nador_search_logs
+        reads Loki, when NADOR monitors the network.
+        """
         known = self._components(layer)
         if component not in known:
             raise ToolError(f"No {layer} component {component!r}; {layer} components: {sorted(known)}")

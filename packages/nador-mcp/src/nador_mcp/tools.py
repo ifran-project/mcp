@@ -81,7 +81,7 @@ MAX_LINE_CHARS = 500  # per log line
 
 # The parameters several tools share, with their limits
 Minutes = Annotated[int, Field(ge=1, le=60, description="How many minutes back, up to now")]
-Metric = Annotated[str, Field(description="A metric of the profile, as nador_check_monitoring lists them (rtt...)")]
+Metric = Annotated[str, Field(description="A metric of the profile, as nador_get_monitoring lists them (rtt...)")]
 ExperimentHandle = Annotated[str, Field(description="The experiment handle nador_start_experiment returned")]
 RAN_METRICS = ("ran_kpis", "csi")  # the metrics that need settings in the RAN, applied before it is deployed
 
@@ -192,14 +192,14 @@ class NadorTools:
 
     async def query_metric(
         self,
-        name: Annotated[str, Field(description="A catalog metric, as nador_check_monitoring lists them")],
+        name: Annotated[str, Field(description="A catalog metric, as nador_get_monitoring lists them")],
         minutes: Minutes = 5,
         labels: Annotated[dict[str, str] | None, Field(description="Keep the series with these labels")] = None,
         max_series: Annotated[int, Field(ge=1, le=50, description="At most this many series")] = 20,
     ) -> results.MetricValues:
         """Read the last minutes of a catalog metric, at most 120 points per series."""
         if name not in self.catalog:
-            raise ToolError(f"Unknown metric {name!r}: nador_check_monitoring lists the catalog metrics")
+            raise ToolError(f"Unknown metric {name!r}: nador_get_monitoring(contains=...) lists the catalog metrics")
         end = time.time()
         start = end - minutes * 60
         step = max(1, minutes * 60 // MAX_POINTS)
@@ -231,21 +231,14 @@ class NadorTools:
             series=series,
         )
 
-    async def check_monitoring(
-        self,
-        names: Annotated[
-            list[str] | None, Field(description="Only these catalog metrics; every one when not given")
-        ] = None,
-        minutes: Minutes = 5,
-    ) -> results.MonitoringCheck:
-        """Check the monitoring: the profile's metrics, the failing scrape targets, the catalog metrics with data.
+    def get_monitoring(
+        self, contains: Annotated[str, Field(description="Keep the catalog metrics whose name contains this")] = ""
+    ) -> results.Monitoring:
+        """What is monitored and what can be read, at once and without querying anything.
 
-        The profile's metrics say whether each runs and can be switched; the catalog metrics are the ones
-        nador_query_metric reads.
+        The profile's metrics (what nador_set_metric switches): whether each runs and can be stopped and started
+        without reinstalling. The catalog metrics: the names nador_query_metric reads.
         """
-        unknown = sorted(set(names or []) - self.catalog.keys())
-        if unknown:
-            raise ToolError(f"Unknown catalog metrics: {unknown}; check without names to list them all")
         metrics = self.monitoring.deployment_model.monitoring.metrics
         profile = [
             results.ProbeState(
@@ -258,6 +251,21 @@ class NadorTools:
             for name in group
             if metrics.available(name)
         ]
+        catalog = [name for name in self.catalog if contains.lower() in name.lower()]
+        return results.Monitoring(profile=profile, catalog=catalog, catalog_total=len(self.catalog))
+
+    async def check_monitoring(
+        self,
+        names: Annotated[
+            list[str] | None,
+            Field(description="Only these catalog metrics; all of them when not given, one Prometheus query each"),
+        ] = None,
+        minutes: Minutes = 5,
+    ) -> results.MonitoringCheck:
+        """Check that the monitoring works: the failing scrape targets, and which catalog metrics have data."""
+        unknown = sorted(set(names or []) - self.catalog.keys())
+        if unknown:
+            raise ToolError(f"Unknown catalog metrics: {unknown}; nador_get_monitoring lists them")
         end = time.time()
         start = end - minutes * 60
         status: dict[str, list[str]] = {}
@@ -278,7 +286,6 @@ class NadorTools:
         unhealthy = [target for target in targets["targets"] if target["health"] != "up"]
         return results.MonitoringCheck(
             minutes=minutes,
-            profile=profile,
             scrape_targets=results.ScrapeTargets(count=targets["count"], unhealthy=unhealthy),
             catalog=status,
             errors=errors,
@@ -306,6 +313,9 @@ class NadorTools:
         cursor: Cursor = None,
     ) -> results.LogLines:
         """Read the last log lines of the pods, oldest first; next_cursor gives the page of older lines.
+
+        It searches Loki: across pods and containers, and back in time, even for pods that restarted since. For the
+        current log of one component, without monitoring, IFRAN's ifran_get_logs reads it from Kubernetes.
 
         quiet_layers leaves out the gNB/CU/DU lines of these layers below keep_from, in OCUDU and OAI logs, as an
         experiment run's loki_drop does; use it to see past chatty layers (OCUDU's PHY at info writes a line per slot).
@@ -383,19 +393,16 @@ class NadorTools:
         imsis: Annotated[list[str] | None, Field(description="Only these UEs (IMSIs)")] = None,
         slices: Annotated[list[str] | None, Field(description="Only these slices (SST-SD)")] = None,
         at: Annotated[list[str] | None, Field(description="Only at these RAN or UPF components")] = None,
-        check_only: Annotated[
-            bool, Field(description="Only say what it would do and which RAN settings are missing; change nothing")
-        ] = False,
-    ) -> results.MetricChange:
+    ) -> Action:
         """Make a metric run, with this scope (UEs, slices, gNB/UPF), or stop it.
 
         A deployed metric is started, rescoped or stopped at once, without reinstalling it. A metric not deployed yet,
         or given options, is deployed in the background (Helm releases): nador_get_actions tells when it is done.
         ran_kpis and csi need settings in the RAN first: set_metric refuses them with the settings to apply with
-        ifran_configure (layer ran) before IFRAN deploys the RAN; check_only gives them without trying.
+        ifran_configure (layer ran) before IFRAN deploys the RAN; nador_get_ran_settings gives them without trying.
         """
         if metric not in Metrics.model_fields:
-            raise ToolError(f"Unknown metric {metric!r}: nador_check_monitoring lists the metrics of the profile")
+            raise ToolError(f"Unknown metric {metric!r}: nador_get_monitoring lists the metrics of the profile")
         deployed = self.monitoring.deployment_model.monitoring.metrics.get(metric) is not None
         scope = {"imsis": imsis, "slices": slices, "at": at}
         arguments = {"metric": metric, "running": running, "options": options, **scope}
@@ -403,36 +410,33 @@ class NadorTools:
             if not deployed:
                 raise ToolError(f"{metric} is not deployed: there is nothing to stop")
             change = self._changing(metric, lambda m: m.stop(metric, quiet=True))
-            return await self._metric_change(metric, "stop it at once", arguments, check_only, change)
+            return await self._now("set_metric", arguments, change)
         if deployed and options is None:
             change = self._changing(metric, lambda m: m.start(metric, imsis=imsis, slices=slices, at=at, quiet=True))
-            return await self._metric_change(metric, "start or rescope it at once", arguments, check_only, change)
+            return await self._now("set_metric", arguments, change)
         options = True if options is None else options
-        configure, problems = self._ran_settings(metric, options) if metric in RAN_METRICS else (None, [])
-        plan = "deploy it in the background"
-        if check_only:
-            return results.MetricChange(metric=metric, plan=plan, ifran_configure=configure, problems=problems)
-        if problems:
-            raise ToolError(f"{metric} needs what only you can fix in the RAN: " + "; ".join(problems))
-        if configure:
-            raise ToolError(
-                f"{metric} needs settings in the RAN first. Call ifran_configure with {json.dumps(configure)} (the RAN "
-                "must not be installed: ifran_remove(layer='ran') first if it is), deploy it with "
-                "ifran_deploy(layer='ran'), then call nador_set_metric again"
-            )
+        if metric in RAN_METRICS:
+            needed = self._ran_settings(metric, options)
+            if needed.problems:
+                raise ToolError(f"{metric} needs what only you can fix in the RAN: " + "; ".join(needed.problems))
+            if needed.ifran_configure:
+                raise ToolError(
+                    f"{metric} needs settings in the RAN first. Call ifran_configure with "
+                    f"{json.dumps(needed.ifran_configure)} (the RAN must not be installed: ifran_remove(layer='ran') "
+                    "first if it is), deploy it with ifran_deploy(layer='ran'), then call nador_set_metric again"
+                )
 
         async def deploy(monitoring: MonitoringManagement) -> None:
             await monitoring.deploy_probe(metric, options, quiet=True)
             if any(scope.values()):
                 await monitoring.start(metric, imsis=imsis, slices=slices, at=at, quiet=True)
 
-        action = self.actions.start("set_metric", arguments, self._changing(metric, deploy))
-        return results.MetricChange(metric=metric, plan=plan, action=action)
+        return self.actions.start("set_metric", arguments, self._changing(metric, deploy))
 
     async def remove_metric(self, metric: Metric) -> Action:
         """Remove a metric: uninstall the Helm releases nothing else needs, in the background; its data stops."""
         if not self.monitoring.deployment_model.monitoring.metrics.available(metric):
-            raise ToolError(f"{metric} is not deployed: nador_check_monitoring lists the deployed metrics")
+            raise ToolError(f"{metric} is not deployed: nador_get_monitoring lists the deployed metrics")
         work = self._changing(metric, lambda m: m.remove_probe(metric, quiet=True))
         return self.actions.start("remove_metric", {"metric": metric}, work)
 
@@ -447,15 +451,21 @@ class NadorTools:
         """
         return self.actions.page(action, cursor)
 
-    async def _metric_change(
-        self, metric: str, plan: str, arguments: dict[str, Any], check_only: bool, work: Work
-    ) -> results.MetricChange:
-        """Run a short change of a metric inline, unless only checking."""
-        action = None if check_only else await self._now("set_metric", arguments, work)
-        return results.MetricChange(metric=metric, plan=plan, action=action)
+    def get_ran_settings(
+        self,
+        metric: Annotated[Literal["ran_kpis", "csi"], Field(description="The metric that needs settings in the RAN")],
+        options: Annotated[
+            dict[str, Any] | bool, Field(description="Every option of the metric, as in monitoring.yaml")
+        ] = True,
+    ) -> results.RanSettings:
+        """The settings the RAN needs for ran_kpis or csi, as ifran_configure arguments, and what only you can fix.
 
-    def _ran_settings(self, metric: str, options: dict[str, Any] | bool) -> tuple[dict[str, Any] | None, list[str]]:
-        """The ifran_configure arguments this metric needs (None if none), and what only you can fix in the RAN."""
+        NADOR never changes the RAN: apply them with ifran_configure before IFRAN deploys the RAN, then
+        nador_set_metric deploys the metric. satisfied says whether IFRAN's deployment model has them already.
+        """
+        return self._ran_settings(metric, options)
+
+    def _ran_settings(self, metric: str, options: dict[str, Any] | bool) -> results.RanSettings:
         data = self.monitoring.deployment_model.monitoring.model_dump(mode="python")
         data["metrics"][GROUP_OF[metric]][profile_key(metric)] = options
         try:
@@ -481,7 +491,12 @@ class NadorTools:
             changed = {field: value for field, value in after.items() if value != before[name].get(field)}
             if changed:
                 components[name] = changed
-        return ({"layer": "ran", "components": components} if components else None), problems
+        return results.RanSettings(
+            metric=metric,
+            satisfied=not components and not problems,
+            ifran_configure={"layer": "ran", "components": components} if components else None,
+            problems=problems,
+        )
 
     async def _now(self, tool: str, arguments: dict[str, Any], work: Work) -> Action:
         """Run a short change inline, recorded as an action; what the agent can fix is a tool error."""

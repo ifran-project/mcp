@@ -38,7 +38,9 @@ async def test_the_ran_settings_a_metric_needs_go_through_ifran_s_configure(tmp_
     ifran = ifran_server(IfranTools(net.metamodel, net.deployment_model, ifran_file), max_calls_per_minute=1000)
     monitoring = manager(profile(), net)
     await monitoring.deploy(quiet=True)
-    nador = nador_server(NadorTools(monitoring, runs=tmp_path, ifran_model_file=ifran_file), max_calls_per_minute=1000)
+    tools = NadorTools(monitoring, runs=tmp_path, ifran_model_file=ifran_file)
+    nador = nador_server(tools, max_calls_per_minute=1000)
+    nador_read_only = nador_server(tools, read_only=True)
     kpis = options("ran_kpis")
 
     # NADOR refuses the metric, with the exact call to make on IFRAN's server ...
@@ -50,17 +52,16 @@ async def test_the_ran_settings_a_metric_needs_go_through_ifran_s_configure(tmp_
     assert set(settings["components"]["gnb"]) == {"advanced_config"}
     assert settings["components"]["gnb"]["advanced_config"]["metrics"]["enable_json"] is True
 
-    # ... the same arguments, asked for without trying ...
-    check = await call(nador, "nador_set_metric", metric="ran_kpis", options=kpis, check_only=True)
-    assert (check["ifran_configure"], check["problems"], check["action"]) == (settings, [], None)
+    # ... the same arguments, read without trying, also in read-only mode ...
+    needed = await call(nador_read_only, "nador_get_ran_settings", metric="ran_kpis", options=kpis)
+    assert needed == {"metric": "ran_kpis", "satisfied": False, "ifran_configure": settings, "problems": []}
 
     # ... which IFRAN validates, keeps and saves to its file ...
     configured = await ended(ifran, "ifran_get_actions", await call(ifran, "ifran_configure", **settings))
     assert configured["state"] == "done"
 
     # ... which NADOR reads again: the metric is deployed.
-    check = await call(nador, "nador_set_metric", metric="ran_kpis", options=kpis, check_only=True)
-    assert check["ifran_configure"] is None
-    changed = await call(nador, "nador_set_metric", metric="ran_kpis", options=kpis)
-    deployed = await ended(nador, "nador_get_actions", changed["action"])
+    assert (await call(nador, "nador_get_ran_settings", metric="ran_kpis", options=kpis))["satisfied"] is True
+    started = await call(nador, "nador_set_metric", metric="ran_kpis", options=kpis)
+    deployed = await ended(nador, "nador_get_actions", started)
     assert (deployed["state"], deployed["output"]) == ("done", {"before": "off", "after": "running"})

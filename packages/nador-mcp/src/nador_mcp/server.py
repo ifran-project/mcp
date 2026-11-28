@@ -33,13 +33,13 @@ from nador_mcp.tools import NadorTools
 INSTRUCTIONS = """\
 NADOR monitors a 5G network deployed by IFRAN (core, RAN, UEs). It never changes the network: IFRAN's MCP server
 deploys and changes it. Read the nador://network and nador://profile resources first.
-Start with nador_check_monitoring: the metrics of the profile, the failing scrape targets, and which catalog metrics
-have data. nador_query_metric reads one; nador_search_logs reads the pods' logs; nador_get_ue_context maps the UEs
-(IMSI, IP, slice, RNTI).
+nador_get_monitoring says at once what is monitored (the profile's metrics) and what can be read (the catalog
+metrics, for nador_query_metric); nador_check_monitoring checks with Prometheus that data comes in.
+nador_search_logs searches the pods' logs; nador_get_ue_context maps the UEs (IMSI, IP, slice, RNTI).
 nador_set_metric makes a metric run (deploying it if needed) or stops it; deploying runs in the background and
-returns an action handle: check it with nador_get_actions(action=...). ran_kpis and csi need settings in the RAN:
-nador_set_metric refuses them with the exact ifran_configure call to make before IFRAN deploys the RAN;
-nador_set_metric(check_only=true) says what it would do and which settings are missing, changing nothing.
+returns an action handle: check it with nador_get_actions(action=...).
+ran_kpis and csi need settings in the RAN, applied before IFRAN deploys the RAN: nador_get_ran_settings gives them as
+the arguments of ifran_configure (nador_set_metric refuses those metrics until they are applied).
 Handover: nador_watch_handover before triggering it, then nador_get_handover_report with the watch it returned.
 Experiments: nador_start_experiment returns a handle; pass it to nador_run_traffic (iperf3 from the UEs, recorded as
 a section) and nador_mark_section (where a part of the experiment, such as a handover, starts), then
@@ -55,10 +55,12 @@ RECORDS = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempote
 def nador_tools(tools: NadorTools) -> list[Tool]:
     """NADOR's tools, in the order they are listed (served as ``nador_<name>``)."""
     return [
+        Tool(tools.get_monitoring, "What is monitored", READS),
         Tool(tools.check_monitoring, "Check the monitoring", READS),
         Tool(tools.query_metric, "Read a metric", READS),
         Tool(tools.search_logs, "Search the logs", READS),
         Tool(tools.get_ue_context, "Get the UEs", READS),
+        Tool(tools.get_ran_settings, "Get the RAN settings a metric needs", READS),
         Tool(tools.watch_handover, "Watch a handover", READS),
         Tool(tools.get_handover_report, "Get a handover report", READS),
         Tool(tools.list_runs, "List the experiment runs", READS),

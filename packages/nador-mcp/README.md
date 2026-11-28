@@ -75,16 +75,19 @@ Resources give the context: `nador://network` (core and RAN components, nodes, U
 `nador://profile` (the deployed monitoring profile) and `nador://metrics` (the metric catalog).
 
 Each tool's name starts with `nador_`, so an agent connected to IFRAN's server too tells them apart. Each tool does
-one thing an agent wants, not one step of NADOR's Python API: 15 tools.
+one thing an agent wants, not one step of NADOR's Python API, and reads are kept apart from changes, so `--read-only`
+keeps every read: 17 tools, 11 of them reads.
 
 Tools that only read:
 
 | Tool | What it returns |
 | --- | --- |
-| `nador_check_monitoring` | each metric of the profile (running, and whether it can be stopped and started), the scrape targets that fail, and which catalog metrics have data: where to start |
+| `nador_get_monitoring` | at once, without querying anything: each metric of the profile (running, and whether it can be stopped and started without reinstalling), and the catalog metrics `nador_query_metric` reads, filtered by name: where to start |
+| `nador_check_monitoring` | whether data comes in: the scrape targets that fail, and which catalog metrics have data (one Prometheus query per metric checked) |
 | `nador_query_metric` | one catalog metric over the last minutes (at most 60), at most 120 points per series |
 | `nador_search_logs` | the last log lines of pods, in pages of at most 500, filtered by namespace, pod, container and text; `quiet_layers` leaves out RAN log layers below `keep_from`, as an experiment run's `loki_drop` does ([Logs](https://nador.readthedocs.io/en/latest/guide/logs.html)) |
 | `nador_get_ue_context` | the UEs of the UE mapper (IMSI, IP, slice, tunnels) and their RNTI in the RAN |
+| `nador_get_ran_settings` | the settings `ran_kpis` or `csi` need in the RAN, as the arguments of `ifran_configure` (see below) |
 | `nador_watch_handover`, `nador_get_handover_report` | the step-by-step report of an F1 handover ([Handover report](https://nador.readthedocs.io/en/latest/guide/handover.html)): `nador_watch_handover` returns a `watch` handle for the report |
 | `nador_list_runs`, `nador_read_run` | the experiment runs, in pages: outcome, warnings (caveats about the collected data, such as an OAI pod with several cells), timeline, collection errors, iperf results, files |
 | `nador_get_actions` | an action started by a tool below, or what the tools changed, newest first, in pages (see below) |
@@ -93,7 +96,7 @@ Tools that change something, marked as such for the client and left out by `--re
 
 | Tool | What it does |
 | --- | --- |
-| `nador_set_metric` | make a metric run, with its scope (UEs, slices, gNB/UPF), or stop it: a deployed probe metric is switched without reinstalling; a metric not deployed yet, or given `options`, is deployed on the running monitoring (Helm releases), in the background, with an `action` handle for `nador_get_actions`. With `check_only`, it only says what it would do and which RAN settings are missing |
+| `nador_set_metric` | make a metric run, with its scope (UEs, slices, gNB/UPF), or stop it: a deployed probe metric is switched without reinstalling; a metric not deployed yet, or given `options`, is deployed on the running monitoring (Helm releases), in the background, with an `action` handle for `nador_get_actions` |
 | `nador_remove_metric` | undeploy a metric (Helm releases nothing else needs are uninstalled), in the background |
 | `nador_start_experiment`, `nador_finish_experiment` | record an experiment run and collect its evidence ([Experiments](https://nador.readthedocs.io/en/latest/guide/experiments.html)); `nador_start_experiment` returns an `experiment` handle, one experiment at a time |
 | `nador_run_traffic` | run an iperf3 test from a UE to a server node (at most 120 s); iperf3 is installed and the UE's address found the first time, then reused; with an `experiment`, the test is a section of the run and its report is saved there |
@@ -165,14 +168,13 @@ network as IFRAN left it. NADOR never writes it.
 deployed: fields of IFRAN's deployment model (`advanced_config`, `image`, `extra_env_vars`, `custom_chart_path`,
 `custom_rendered_files`). NADOR says which; IFRAN applies them:
 
-1. `nador_set_metric`, with the metric and its options, refuses it while IFRAN's file lacks them, and its message is
-   the exact `ifran_configure` call to make: for each RAN component, the fields to set. What only you can fix (OCUDU
-   log settings, a RAN already deployed without them) is said instead. With `check_only`, it gives the same as
-   `ifran_configure` and `problems`, without trying, for planning before the RAN is deployed.
+1. `nador_get_ran_settings`, with the metric and its options, gives the arguments of `ifran_configure`: for each RAN
+   component, the fields to set. What only you can fix (OCUDU log settings, a RAN already deployed without them) is
+   in `problems`. It is a read, so it is there in `--read-only` too, for planning before the RAN is deployed.
 2. `ifran_configure`, with these arguments, checks the fields against IFRAN's models and keeps them. The RAN must not
    be installed: `ifran_remove(layer="ran")` first.
 3. `ifran_deploy(layer="ran")` deploys the RAN with them.
-4. `nador_set_metric` again then deploys the metric.
+4. `nador_set_metric` then deploys the metric. Before step 2, it refuses with the same `ifran_configure` call.
 
 In a notebook, `configure_ran_monitoring` does steps 1 and 2 at once, before `ran.deploy()`.
 

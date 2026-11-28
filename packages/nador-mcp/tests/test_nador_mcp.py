@@ -71,7 +71,7 @@ async def test_every_tool_declares_its_title_inputs_and_outputs_in_a_fixed_order
         tools = (await client.list_tools()).tools
     expected = [f"nador_{t.function.__name__}" for t in mcp_server.nador_tools(NadorTools(manager(profile())))]
     assert [tool.name for tool in tools] == expected
-    assert len(tools) == 15
+    assert len(tools) == 17
     assert all(tool.title and tool.description and tool.output_schema for tool in tools)
     minutes = next(tool for tool in tools if tool.name == "nador_query_metric").input_schema["properties"]["minutes"]
     assert (minutes["minimum"], minutes["maximum"]) == (1, 60)  # the model sees the limits before calling
@@ -150,7 +150,7 @@ async def test_a_metric_is_read_over_a_bounded_window(http):
 @pytest.mark.parametrize(
     ("arguments", "message"),
     [
-        ({"name": "latency"}, "Unknown metric 'latency': nador_check_monitoring lists the catalog metrics"),
+        ({"name": "latency"}, "Unknown metric 'latency': nador_get_monitoring(contains=...) lists the catalog metrics"),
         ({"name": "n3_throughput_bps", "minutes": 600}, "less than or equal to 60"),  # the input schema's limit
         ({"name": "n3_throughput_bps", "max_series": 0}, "greater than or equal to 1"),
     ],
@@ -192,7 +192,9 @@ async def test_the_monitoring_check_names_the_failing_targets_and_the_silent_met
     assert answer["scrape_targets"]["count"] == 2
     assert [t["labels"]["job"] for t in answer["scrape_targets"]["unhealthy"]] == ["gnb"]
     assert answer["catalog"] == {"available": ["n3_throughput_bps"], "empty": ["oai_mac_dl_goodput_mbps"]}
-    assert "Unknown catalog metrics: ['latency']" in await error(nador(), "check_monitoring", names=["latency"])
+    assert "Unknown catalog metrics: ['latency']; nador_get_monitoring lists them" in await error(
+        nador(), "check_monitoring", names=["latency"]
+    )
 
 
 async def test_every_metric_is_checked_by_default(http):
@@ -295,31 +297,28 @@ async def test_the_inventory_is_read_on_the_control_node(monkeypatch):
     assert commands == [(["node1"], ["kubectl", "--kubeconfig", "/etc/kubernetes/admin.conf", "version"])]
 
 
-async def test_the_metrics_of_the_profile_are_checked_and_switched_without_reinstalling(ansible, http):
-    http.routes["/api/v1/targets"] = lambda q: TARGETS
-    http.routes["/api/v1/query_range"] = lambda q: matrix()
+async def test_what_is_monitored_and_what_can_be_read_is_given_without_querying_anything():
+    server = nador(SESSION, prometheus_url="http://127.0.0.1:9")  # nothing listens there
+    answer = await call(server, "get_monitoring", contains="NGAP_PDU_session_setup_p95")
+    assert answer["profile"] == [
+        {"metric": "rtt", "profile_path": "metrics.e2e.rtt", "running": True, "switchable": True}
+    ]
+    assert answer["catalog"] == ["ngap_pdu_session_setup_p95_ms_30s"]
+    assert answer["catalog_total"] == len(NadorTools(manager(profile())).catalog)
+
+
+async def test_the_metrics_of_the_profile_are_switched_without_reinstalling(ansible):
     monitoring = manager(profile(metrics=SESSION | {"ngap": options("ngap")}))
     await monitoring.deploy(quiet=True)
-    server = build_server(NadorTools(monitoring, prometheus_url=http.url))
-    check = await call(server, "check_monitoring", names=["n3_throughput_bps"])
-    status = {m["metric"]: m for m in check["profile"]}
+    server = build_server(NadorTools(monitoring))
+    status = {m["metric"]: m for m in (await call(server, "get_monitoring"))["profile"]}
     assert status["rtt"] == {"metric": "rtt", "profile_path": "metrics.e2e.rtt", "running": True, "switchable": True}
     assert status["ngap"]["switchable"] is False
     ansible.clear()
-    check = await call(server, "set_metric", metric="rtt", running=False, check_only=True)
-    assert check == {
-        "metric": "rtt",
-        "plan": "stop it at once",
-        "action": None,
-        "ifran_configure": None,
-        "problems": [],
-    }
-    assert ansible.controller_settings() == []  # only checked
-    stopped = (await call(server, "set_metric", metric="rtt", running=False))["action"]
+    stopped = await call(server, "set_metric", metric="rtt", running=False)
     assert (stopped["state"], stopped["output"]) == ("done", {"before": "running", "after": "deployed, stopped"})
     started = await call(server, "set_metric", metric="rtt", imsis=["001010000000001"])
-    assert started["plan"] == "start or rescope it at once"
-    assert started["action"]["output"] == {"before": "deployed, stopped", "after": "running"}
+    assert started["output"] == {"before": "deployed, stopped", "after": "running"}
     assert ansible.controller_settings() == [
         {"rtt": {"enabled": False}},
         {"rtt": {"enabled": True, "imsis": ["001010000000001"]}},
@@ -524,9 +523,7 @@ async def test_a_metric_is_deployed_and_removed_on_the_running_monitoring(ansibl
     tools = NadorTools(monitoring, runs=tmp_path)
     server = build_server(tools)
     ansible.clear()
-    changed = await call(server, "set_metric", metric="rtt", options=options("rtt"))
-    assert changed["plan"] == "deploy it in the background"
-    started = changed["action"]
+    started = await call(server, "set_metric", metric="rtt", options=options("rtt"))
     assert started["state"] == "running"
     deployed = await ended(server, started)
     assert (deployed["state"], deployed["output"]) == ("done", {"before": "off", "after": "running"})
@@ -632,9 +629,9 @@ async def test_settings_only_you_can_fix_are_problems_not_values(tmp_path):
     refused = await error(server, "set_metric", metric="ran_kpis", options=options("ran_kpis"))
     assert "ran_kpis needs what only you can fix in the RAN" in refused
     assert "configure RAN KPIs before deploying the RAN" in refused
-    check = await call(server, "set_metric", metric="ran_kpis", options=options("ran_kpis"), check_only=True)
-    assert check["action"] is None
-    assert any("configure RAN KPIs before deploying the RAN" in problem for problem in check["problems"])
+    needed = await call(server, "get_ran_settings", metric="ran_kpis", options=options("ran_kpis"))
+    assert (needed["satisfied"], needed["ifran_configure"]) == (False, None)
+    assert any("configure RAN KPIs before deploying the RAN" in problem for problem in needed["problems"])
 
 
 async def test_without_ifran_s_file_nador_runs_alone_on_its_saved_model(tmp_path):

@@ -34,9 +34,9 @@ The servers never call each other: the agent connected to both does. They share 
   action. NADOR's server only reads that file (`--ifran-model`), again each time it changes, and writes only its own
   monitoring state.
 - **Asking the other server.** When NADOR needs settings in the network, it says which, and IFRAN applies them.
-  `nador_set_metric` refuses `ran_kpis` and `csi` until IFRAN's file has their settings, and its refusal is the exact
-  `ifran_configure` call to make (for each RAN component, the deployment-model fields to set); `ifran_configure`
-  checks and keeps them before `ifran_deploy` deploys the RAN.
+  `nador_get_ran_settings` gives the settings `ran_kpis` and `csi` need as the arguments of `ifran_configure` (for each
+  RAN component, the deployment-model fields to set); `ifran_configure` checks and keeps them before `ifran_deploy`
+  deploys the RAN; `nador_set_metric` refuses those metrics, with the same call, until IFRAN's file has them.
 
 ## Developing
 

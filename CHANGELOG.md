@@ -18,6 +18,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   gives the exact `ifran_configure` call to make.
 - Both servers name their tools after themselves (`ifran_deploy`, `nador_query_metric`), give long answers (log
   lines, actions, runs) in pages with a `next_cursor`, and offer one tool per intent: `ifran_deploy(layer="network")`
-  deploys every layer in order, `nador_set_metric` deploys, starts, rescopes or stops a metric (or, with `check_only`,
-  says what it would do and which RAN settings are missing), `nador_run_traffic` sets iperf3 up itself and records the
+  deploys every layer in order, `nador_set_metric` deploys, starts, rescopes or stops a metric, `nador_run_traffic` sets iperf3 up itself and records the
   test as a section of the experiment, and `nador_mark_section` marks the other parts of an experiment.
