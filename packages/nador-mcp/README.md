@@ -90,6 +90,11 @@ Tools that only read:
 | `nador_get_ran_settings` | the settings `ran_kpis` or `csi` need in the RAN, as the arguments of `ifran_configure` (see below) |
 | `nador_watch_handover`, `nador_get_handover_report` | the step-by-step report of an F1 handover ([Handover report](https://nador.readthedocs.io/en/latest/guide/handover.html)): `nador_watch_handover` returns a `watch` handle for the report |
 | `nador_list_runs`, `nador_read_run` | the experiment runs, in pages: outcome, warnings (caveats about the collected data, such as an OAI pod with several cells), timeline, collection errors, iperf results, files |
+| `nador_get_timeline` | a recorded run's sections, UEs seen, lost or moved, error bursts in its logs and its largest shifts, in time order |
+| `nador_find_shifts` | where each series of a recorded run changes level, starts or stops, found in the series itself, largest first, with its evidence (query, medians before and after, samples, when) |
+| `nador_get_around` | everything within a few seconds of a moment of a run, nearest first: what changed together |
+| `nador_summarize` | series of a run over any window (a section or start:end seconds): range, percentiles, spread, trend, gaps |
+| `nador_compare_windows` | series of a run in two windows the agent chooses, most different first |
 | `nador_get_actions` | an action started by a tool below (with `wait_seconds`, it answers when the action ends), or what the tools changed, newest first, in pages (see below) |
 
 Tools that change something, marked as such for the client and left out by `--read-only`:
@@ -187,3 +192,8 @@ In a notebook, `configure_ran_monitoring` does steps 1 and 2 at once, before `ra
   the same machine, which `ifran_configure` checks.
 - The server has no authentication: `serve` only listens on a loopback address, and `nador-mcp` talks only to the
   client that started it (stdio).
+
+These analyses assume nothing about what a run's sections mean: no section is a baseline. They are NADOR's
+(`nador.analysis`), so they need a NADOR with it. The `analyze_run` prompt asks the agent to work out what the
+experiment did, to analyse it with these tools, and to answer in four parts: what it observed (each fact with its
+evidence), the likely explanation (as a hypothesis), how to check it, and what would rule it out.

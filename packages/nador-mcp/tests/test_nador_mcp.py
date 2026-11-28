@@ -71,7 +71,7 @@ async def test_every_tool_declares_its_title_inputs_and_outputs_in_a_fixed_order
         tools = (await client.list_tools()).tools
     expected = [f"nador_{t.function.__name__}" for t in mcp_server.nador_tools(NadorTools(manager(profile())))]
     assert [tool.name for tool in tools] == expected
-    assert len(tools) == 17
+    assert len(tools) == 22
     assert all(tool.title and tool.description and tool.output_schema for tool in tools)
     minutes = next(tool for tool in tools if tool.name == "nador_query_metric").input_schema["properties"]["minutes"]
     assert (minutes["minimum"], minutes["maximum"]) == (1, 60)  # the model sees the limits before calling
@@ -639,3 +639,78 @@ async def test_without_ifran_s_file_nador_runs_alone_on_its_saved_model(tmp_path
     assert "IFRAN's deployment model file" in await error(server, "set_metric", metric="rtt", running=False)
     alone = build_server(NadorTools(manager(profile()), runs=tmp_path))
     assert "rtt is not deployed" in await error(alone, "set_metric", metric="rtt", running=False)
+
+
+def recorded_run(runs, name="run1"):
+    """A run folder as ExperimentRun saves it: a baseline, a traffic section, and an RTT that rises with traffic."""
+    directory = runs / name
+    directory.mkdir(parents=True)
+    t0 = 1_700_000_000.0
+    (directory / "experiment_metadata.json").write_text(json.dumps({"name": "iperf", "status": "completed"}))
+    events = [("baseline", 0, 10), ("traffic", 10, 30)]
+    (directory / "timeline_events.jsonl").write_text(
+        "".join(
+            json.dumps({"level": "section", "phase": phase, "name": section, "epoch": t0 + at, "status": "completed"})
+            + "\n"
+            for section, start, end in events
+            for phase, at in (("start", start), ("end", end))
+        )
+    )
+    query = "rate(gtp_teid_latency_observed_ns_sum[5s]) / rate(gtp_teid_latency_observed_ns_count[5s]) / 1000000"
+    rows = ["query_name,query,timestamp,value,metric_json"]
+    for t in range(30):
+        value = 10 + (0.5 if t % 2 else -0.5) + (30 if t >= 15 else 0)
+        labels = json.dumps({"imsi": "001010000000101", "probe_role": "upf"}).replace('"', '""')
+        rows.append(f'direct_mean_ms_5s,"{query}",{t0 + t},{value},"{labels}"')
+    (directory / "prometheus_timeseries.csv").write_text("\n".join(rows) + "\n")
+    return name
+
+
+async def test_where_a_run_changed_comes_with_its_evidence(tmp_path):
+    run = recorded_run(tmp_path)
+    server = nador(runs=tmp_path)
+    found = await call(server, "find_shifts", run=run)
+    assert found["counts"] == {"shift": 1, "starts": 0, "stops": 0}
+    (shift,) = found["shifts"]
+    assert shift["about"]["series"] == '{imsi="001010000000101",probe_role="upf"}'
+    assert (shift["offset"], shift["before"], shift["after"]) == (15.0, 9.5, 40.5)
+    assert (shift["about"]["unit"], shift["about"]["better"]) == ("ms", "lower")
+    assert shift["about"]["query"].startswith("rate(gtp_teid_latency_observed_ns_sum")
+
+
+async def test_windows_are_summarized_and_compared_as_the_agent_chooses(tmp_path):
+    run = recorded_run(tmp_path)
+    server = nador(runs=tmp_path)
+    (summary,) = (await call(server, "summarize", run=run, contains="001010000000101", window="15:30"))["summaries"]
+    (difference,) = (await call(server, "compare_windows", run=run, a="baseline", b="15:30"))["differences"]
+    assert (summary["summary"]["window"], summary["summary"]["samples"]) == ("15:30", 15)
+    assert (summary["summary"]["minimum"], summary["summary"]["maximum"]) == (39.5, 40.5)
+    assert (difference["a"]["median"], difference["b"]["median"], difference["change"]) == (10.0, 40.5, 30.5)
+
+
+async def test_the_timeline_and_what_happened_around_a_moment(tmp_path):
+    run = recorded_run(tmp_path)
+    server = nador(runs=tmp_path)
+    timeline = await call(server, "get_timeline", run=run)
+    near = await call(server, "get_around", run=run, offset=15, within=1)
+    assert [event["what"] for event in timeline["events"]][:2] == [
+        "section baseline started",
+        "section baseline ended (completed)",
+    ]
+    assert near["events"][0]["kind"] == "shift"
+    assert near["events"][0]["offset"] == 15.0
+
+
+async def test_an_unknown_run_or_window_is_a_tool_error_that_says_what_exists(tmp_path):
+    run = recorded_run(tmp_path)
+    async with Client(nador(runs=tmp_path)) as client:
+        unknown = await client.call_tool("nador_find_shifts", {"run": "../etc"})
+        window = await client.call_tool("nador_summarize", {"run": run, "contains": "x", "window": "idle"})
+        prompts = (await client.list_prompts()).prompts
+        prompt = await client.get_prompt("analyze_run", {"run": run})
+    assert unknown.is_error
+    assert "Unknown run" in unknown.content[0].text
+    assert window.is_error
+    assert "['baseline', 'traffic']" in window.content[0].text
+    assert [p.name for p in prompts] == ["analyze_run"]
+    assert "do not assume a baseline" in prompt.messages[0].content.text

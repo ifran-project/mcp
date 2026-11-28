@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- `nador-mcp`: `nador_get_timeline`, `nador_find_shifts`, `nador_get_around`, `nador_summarize` and
+  `nador_compare_windows` analyse a recorded run with NADOR's `nador.analysis`, assuming nothing about what its
+  sections mean: where each series changes, what happened around a moment, and any window, alone or against another.
+  The `analyze_run` prompt asks for an answer that separates observations from hypotheses. Needs a NADOR with
+  `nador.analysis` and its metric registry.
 - `ifran-mcp`: an agent can write a new network itself. `ifran_check_network` checks a metamodel and a deployment
   model as IFRAN would, before anything is created: IFRAN's own parsing, every reference between components, the
   provisioners and node roles, the identities that must differ, and one UE per DU with OCUDU over ZMQ. It answers

@@ -27,7 +27,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp_types import ToolAnnotations
 from nador.deployment import MonitoringManagement
 
-from ifran_mcp.serving import CHANGES, MAX_CALLS_PER_MINUTE, READS, REMOVES, Resource, Tool, make_server
+from ifran_mcp.serving import CHANGES, MAX_CALLS_PER_MINUTE, READS, REMOVES, Prompt, Resource, Tool, make_server
 from nador_mcp.tools import NadorTools
 
 INSTRUCTIONS = """\
@@ -44,7 +44,10 @@ Handover: nador_watch_handover before triggering it, then nador_get_handover_rep
 Experiments: nador_start_experiment returns a handle; pass it to nador_run_traffic (iperf3 from the UEs, recorded as
 a section) and nador_mark_section (where a part of the experiment, such as a handover, starts), then
 nador_finish_experiment collects the evidence. nador_read_run reads a run.
-Long answers (log lines, actions, runs) come in pages: pass next_cursor back as cursor for the next one.
+Analysing a recorded run, whatever the experiment: nador_get_timeline (sections, UEs, error bursts, largest shifts),
+nador_find_shifts (where each series changes level, starts or stops), nador_get_around (what happened near a moment),
+nador_summarize and nador_compare_windows (any window: a section or start:end seconds). They are observations: say
+what you observed with its evidence, and mark any explanation as a hypothesis to check with another run.
 """
 
 # A tool that records something (an iperf3 test, an experiment): it changes nothing that exists, and repeating it
@@ -65,6 +68,11 @@ def nador_tools(tools: NadorTools) -> list[Tool]:
         Tool(tools.get_handover_report, "Get a handover report", READS),
         Tool(tools.list_runs, "List the experiment runs", READS),
         Tool(tools.read_run, "Read an experiment run", READS),
+        Tool(tools.get_timeline, "What happened when in a run", READS),
+        Tool(tools.find_shifts, "Where the series of a run change", READS),
+        Tool(tools.get_around, "What happened around a moment of a run", READS),
+        Tool(tools.summarize, "Series of a run over a window", READS),
+        Tool(tools.compare_windows, "Series of a run in two windows", READS),
         Tool(tools.get_actions, "What the tools changed", READS),
         Tool(tools.set_metric, "Run or stop a metric", CHANGES),
         Tool(tools.remove_metric, "Remove a metric", REMOVES),
@@ -73,6 +81,25 @@ def nador_tools(tools: NadorTools) -> list[Tool]:
         Tool(tools.mark_section, "Mark a section of an experiment", RECORDS),
         Tool(tools.finish_experiment, "Finish an experiment", RECORDS),
     ]
+
+
+def analyze_run(run: str, question: str = "What happened in this run, and what stands out?") -> str:
+    """Analyse a recorded experiment run, with evidence for every statement."""
+    return f"""\
+Analyse the experiment run {run!r}. My question: {question}
+
+1. nador_read_run for its status, warnings and sections; take its warnings into account. Work out from its sections
+   and iperf results what the experiment did: do not assume a baseline or any other structure.
+2. nador_get_timeline, then nador_find_shifts (shift, then starts) for where things changed.
+3. For each moment that matters, nador_get_around: what changed with it. Use nador_summarize and nador_compare_windows
+   on the windows that make sense for this experiment, and nador_search_logs around the times that matter.
+4. Answer in four parts:
+   - Observed: facts only, each with its evidence (series, window or time, values, samples).
+   - Likely explanation: marked as a hypothesis, saying which facts support it.
+   - How to check it: a query, a log search or a small experiment that would confirm it.
+   - What would rule it out.
+Do not state a cause the evidence does not show. Say when the data is missing or the run has warnings.
+"""
 
 
 def build_server(
@@ -100,6 +127,7 @@ def build_server(
             Resource("nador://profile", profile, mime_type="application/yaml"),
             Resource("nador://metrics", metrics),
         ],
+        prompts=[Prompt(analyze_run, "Analyse an experiment run")],
         instructions=INSTRUCTIONS,
         read_only=read_only,
         max_calls_per_minute=max_calls_per_minute,

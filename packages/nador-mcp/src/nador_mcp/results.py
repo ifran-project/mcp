@@ -4,7 +4,7 @@ Each tool returns one of these models. The MCP SDK turns the model into the tool
 can expect) and the returned value into the result's ``structuredContent``, plus the same JSON as text.
 """
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -213,3 +213,107 @@ class Run(BaseModel):
     timeline: list[str]
     iperf: list[str] = Field(description="One line per iperf3 report of the run")
     files: list[str]
+
+
+class SeriesAbout(BaseModel):
+    """What a series of a run is: its query, unit and meaning (from NADOR's metric registry)."""
+
+    series: str = Field(description='The series, as PromQL writes it: ue_dl_brate{pci="1",rnti="4601"}')
+    query_name: str
+    query: str = Field(description="The PromQL the run recorded it with")
+    unit: str | None
+    meaning: str | None
+    better: Literal["higher", "lower"] | None = Field(description="Which way is better, from the registry: information")
+    compared: str = Field(description="values, or increase per second for a running total")
+
+
+class RunShift(BaseModel):
+    """A series changing level, starting or stopping during a run: the evidence of one finding."""
+
+    about: SeriesAbout
+    kind: Literal["shift", "starts", "stops"]
+    offset: float = Field(description="Seconds from the run's first section")
+    before: float | None = Field(description="Median of the samples before; None when it starts")
+    after: float | None = Field(description="Median of the samples after; None when it stops")
+    samples_before: int
+    samples_after: int
+    noise: float | None = Field(description="The change in sample-to-sample noise of the series")
+    share: float = Field(description="The change as a share of the query's scale: how shifts rank")
+
+
+class RunShifts(BaseModel):
+    """Where the series of a run change (find_shifts)."""
+
+    run: str
+    counts: dict[str, int] = Field(description="Findings of each kind: shift, starts, stops")
+    shifts: list[RunShift] = Field(description="A page of the findings of the kind asked, largest first")
+    next_cursor: str | None = Field(description="Pass it as cursor for the next page; None at the end")
+
+
+class WindowSummary(BaseModel):
+    """A series' values in one window of a run."""
+
+    window: str
+    samples: int
+    minimum: float | None
+    maximum: float | None
+    mean: float | None
+    median: float | None
+    p5: float | None
+    p95: float | None
+    stdev: float | None
+    first: float | None
+    last: float | None
+    slope: float | None = Field(description="Trend, per second (least squares)")
+    gaps: int = Field(description="Intervals more than 3 times the series' usual interval")
+
+
+class SeriesSummary(BaseModel):
+    """One series of a run, over a window."""
+
+    about: SeriesAbout
+    summary: WindowSummary
+
+
+class RunSummaries(BaseModel):
+    """Series of a run over one window (summarize)."""
+
+    run: str
+    summaries: list[SeriesSummary]
+    next_cursor: str | None = Field(description="Pass it as cursor for the next page; None at the end")
+
+
+class WindowDifference(BaseModel):
+    """One series in two windows, and how much their medians differ."""
+
+    about: SeriesAbout
+    a: WindowSummary
+    b: WindowSummary
+    change: float | None = Field(description="Median of b minus median of a; None if one has no samples")
+    noise: float | None = Field(description="The change in sample-to-sample noise of the series")
+    share: float = Field(description="The change as a share of the query's scale: how differences rank")
+
+
+class RunDifferences(BaseModel):
+    """Series of a run in two windows, most different first (compare_windows)."""
+
+    run: str
+    differences: list[WindowDifference]
+    next_cursor: str | None = Field(description="Pass it as cursor for the next page; None at the end")
+
+
+class RunEvent(BaseModel):
+    """Something that happened during a run."""
+
+    offset: float = Field(description="Seconds from the run's first section")
+    kind: Literal["section", "ue", "logs", "shift"]
+    what: str
+    evidence: str
+
+
+class RunTimeline(BaseModel):
+    """A run's events in time order (get_timeline, get_around)."""
+
+    run: str
+    events: list[RunEvent]
+    next_cursor: str | None = Field(description="Pass it as cursor for the next page; None at the end")
