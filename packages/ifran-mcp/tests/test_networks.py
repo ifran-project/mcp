@@ -162,7 +162,7 @@ async def test_identities_roles_and_provisioners_are_checked(empty):
         result = await check(client, metamodel, deployment_model)
     assert not result["ok"]
     assert "DUs of cucp must differ in gnbDuId: du1, du2 share 1" in result["problems"]
-    assert "ue1 (ues containerized): no node has the roles ['ue']" in result["problems"]
+    assert "ue1 (ues containerized): no node has the roles ['ue']; give them to a node" in result["problems"]
     assert any(
         p.startswith("vm-ues: NODE 'vm-ues' references undefined provisioner 'slices'") for p in result["problems"]
     )
@@ -294,9 +294,17 @@ async def test_components_pinned_to_a_node_need_its_roles_and_an_unused_ric_is_p
     )
     async with Client(build_server(empty)) as client:
         result = await check(client, metamodel, deployment_model)
-    assert "cucp (ran cu_cp): no node has the roles ['cu_cp', 'ran']" in result["problems"]
+    assert "cucp (ran cu_cp): no node has the roles ['cu_cp', 'ran']; give them to a node" in result["problems"]
     assert "du1: its node 'vm-core' needs the roles ['ran']" in result["problems"]
     assert any(p.startswith("du2: node_name 'vm-gpu' is not a node") for p in result["problems"])
     assert any(
         w.startswith("The RIC (ric) is deployed, but no RAN component connects to it") for w in result["warnings"]
     )
+
+
+async def test_ifran_s_default_ric_with_no_ric_node_is_a_problem_that_says_how_to_leave_it_out(empty):
+    metamodel = METAMODEL.replace("ric: {components: {}}\n", "")  # IFRAN's default metamodel keeps its RIC
+    async with Client(build_server(empty)) as client:
+        result = await check(client, metamodel, DEPLOYMENT_MODEL)
+    (problem,) = [p for p in result["problems"] if p.startswith("ric (ric")]
+    assert problem.endswith("or leave the RIC out with ric: {components: {}} in the metamodel")

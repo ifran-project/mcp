@@ -480,6 +480,18 @@ async def test_only_runs_of_the_runs_folder_can_be_read(tmp_path):
     assert await call(server, "list_runs") == {"runs": [], "next_cursor": None}
 
 
+async def test_a_run_linked_into_the_runs_folder_is_listed_and_read(tmp_path):
+    kept = tmp_path / "archive" / "run1"
+    kept.mkdir(parents=True)
+    (kept / "experiment_metadata.json").write_text(json.dumps({"name": "load", "status": "completed"}))
+    (tmp_path / "results").mkdir()
+    (tmp_path / "results" / "linked").symlink_to(kept)
+    server = nador(runs=tmp_path / "results")
+    assert [run["run"] for run in (await call(server, "list_runs"))["runs"]] == ["linked"]
+    assert (await call(server, "read_run", run="linked"))["status"] == "completed"
+    assert "Unknown run 'linked/..'" in await error(server, "read_run", run="linked/..")
+
+
 async def test_a_run_with_iperf_reports_lists_them(tmp_path):
     run = tmp_path / "run1"
     run.mkdir()

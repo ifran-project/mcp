@@ -133,7 +133,10 @@ def _placement(metamodel: MetaModel, model: DeploymentModel) -> tuple[list[Plann
             continue
         hosts = [node for node, held in roles.items() if needed <= held]
         if not hosts:
-            problems.append(f"{name} ({layer} {kind}): no node has the roles {sorted(needed)}")
+            fix = "give them to a node"
+            if layer == "ric":  # IFRAN's default metamodel has a RIC, which ifran_deploy(layer="network") deploys
+                fix += ", or leave the RIC out with ric: {components: {}} in the metamodel"
+            problems.append(f"{name} ({layer} {kind}): no node has the roles {sorted(needed)}; {fix}")
         for node in hosts:
             can_run[node].append(name)
     nodes = [

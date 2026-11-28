@@ -855,9 +855,9 @@ class NadorTools:
         return _timeline(run, events, cursor)
 
     def _run_directory(self, run: str) -> Path:
-        """A run's folder, only inside the runs folder."""
-        directory = (self.runs / run).resolve()
-        if directory.parent != self.runs.resolve() or not (directory / "experiment_metadata.json").is_file():
+        """A run's folder: an entry of the runs folder, by its name only (it may link to a run kept elsewhere)."""
+        directory = self.runs / run
+        if run in ("", ".", "..") or Path(run).name != run or not (directory / "experiment_metadata.json").is_file():
             raise ToolError(f"Unknown run {run!r}: nador_list_runs gives the runs")
         return directory
 
