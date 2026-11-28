@@ -2,5 +2,6 @@
 pyright>=1.1.390
 pytest>=8
 pytest-asyncio>=0.24
+pytest-cov>=5
 ruff>=0.9.4
 build>=1.2

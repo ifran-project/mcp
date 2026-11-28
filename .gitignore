@@ -6,6 +6,8 @@ __pycache__/
 .DS_Store
 .vscode/
 dist/
+.coverage
+coverage.xml
 build/
 **/results/
 **/ifran_actions.jsonl

@@ -8,6 +8,15 @@ markers = ["integration: runs real processes (a subprocess, a local HTTP server)
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
+[tool.coverage.run]
+source = ["ifran_mcp", "nador_mcp"]
+branch = true
+relative_files = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+
 [tool.ruff]
 line-length = 120
 
