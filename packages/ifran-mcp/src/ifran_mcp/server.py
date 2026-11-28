@@ -24,26 +24,28 @@ from ifran_mcp.tools import IfranTools
 INSTRUCTIONS = """\
 IFRAN deploys a 5G network: it provisions the machines if needed, deploys a Kubernetes cluster on them, then the
 core, the RIC, the RAN and the containerized UEs; COTS UEs (phones, modems) are configured, then connected.
-Read ifran://deployment and get_status first.
+Read ifran://deployment and ifran_get_status first.
+To bring the whole network up, ifran_deploy(layer="network") deploys every layer not deployed yet, in order;
+ifran_remove(layer="network") takes it down.
 The tools that act start an action and return an `action` handle at once: actions take minutes, so check them with
-get_action until they are done or failed. One action runs at a time.
+ifran_get_actions(action=...) until they are done or failed. One action runs at a time.
+Long answers (logs, actions) come in pages: pass next_cursor back as cursor for the next one.
 IFRAN only deploys and acts on the network. When another server (such as NADOR's monitoring) needs settings in the
-network, it says which ones: apply them with configure before deploying the layer.
+network, it says which ones: apply them with ifran_configure before deploying the layer.
 """
 
 
 def ifran_tools(tools: IfranTools, *, allow_commands: bool = False) -> list[Tool]:
-    """IFRAN's tools, in the order they are listed; ``run_command`` only with ``allow_commands``."""
+    """IFRAN's tools, in the order they are listed, served as ``ifran_<name>``; run_command only with allow_commands."""
     listed = [
         Tool(tools.get_status, "Deployment status", READS),
         Tool(tools.get_logs, "Component logs", READS),
-        Tool(tools.get_action, "Action state", READS),
-        Tool(tools.list_actions, "Actions of this session", READS),
+        Tool(tools.get_actions, "Actions and their state", READS),
         Tool(tools.provision, "Reserve or provision machines", CHANGES),
         Tool(tools.unprovision, "Unprovision machines", REMOVES),
         Tool(tools.configure, "Configure components", CHANGES),
-        Tool(tools.deploy, "Deploy a layer", CHANGES),
-        Tool(tools.remove, "Remove a layer", REMOVES),
+        Tool(tools.deploy, "Deploy the network or a layer", CHANGES),
+        Tool(tools.remove, "Remove the network or a layer", REMOVES),
         Tool(tools.manage_ues, "Configure, connect or disconnect COTS UEs", CHANGES),
         Tool(tools.manage_subscribers, "Register or unregister subscribers", CHANGES),
     ]
@@ -61,7 +63,7 @@ def build_server(
 ) -> MCPServer:
     """IFRAN's MCP server on ``tools``.
 
-    With ``read_only``, without the tools that act on the network; ``run_command`` only with ``allow_commands``.
+    With ``read_only``, without the tools that act on the network; ``ifran_run_command`` only with ``allow_commands``.
     """
     return make_server(
         "ifran",
@@ -84,7 +86,7 @@ def main() -> None:
     )
     parser.add_argument("--read-only", action="store_true", help="leave out the tools that act on the network")
     parser.add_argument(
-        "--allow-commands", action="store_true", help="serve run_command, which runs any command on the machines"
+        "--allow-commands", action="store_true", help="serve ifran_run_command, which runs any command on the machines"
     )
     args = parser.parse_args()
     if args.read_only and args.allow_commands:

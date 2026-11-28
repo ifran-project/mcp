@@ -11,20 +11,6 @@ from pydantic import BaseModel, Field
 # --- metrics -------------------------------------------------------------------------------------------------------
 
 
-class CatalogMetric(BaseModel):
-    """A metric of the catalog."""
-
-    name: str
-    query: str = Field(description="The PromQL query behind the metric")
-
-
-class MetricList(BaseModel):
-    """The catalog metrics (list_metrics)."""
-
-    count: int
-    metrics: list[CatalogMetric]
-
-
 class Series(BaseModel):
     """One time series of a metric."""
 
@@ -53,13 +39,25 @@ class ScrapeTargets(BaseModel):
     unhealthy: list[dict[str, Any]] = Field(description="Targets that are not up, with their last error")
 
 
-class MetricsCheck(BaseModel):
-    """Which scrape targets fail and which metrics have data (check_metrics)."""
+class ProbeState(BaseModel):
+    """A metric of the profile and whether it runs."""
+
+    metric: str
+    profile_path: str = Field(description="Where the metric is set in monitoring.yaml")
+    running: bool
+    switchable: bool = Field(description="Whether nador_set_metric can stop and start it without reinstalling it")
+
+
+class MonitoringCheck(BaseModel):
+    """The state of the monitoring (check_monitoring)."""
 
     minutes: int
+    profile: list[ProbeState] = Field(description="Each metric of the profile")
     scrape_targets: ScrapeTargets
-    metrics: dict[str, list[str]] = Field(description="Metric names by status: available, empty...")
-    errors: dict[str, str] = Field(description="Metrics whose query failed, with the error")
+    catalog: dict[str, list[str]] = Field(
+        description="Catalog metrics (for nador_query_metric) by status: available, empty..."
+    )
+    errors: dict[str, str] = Field(description="Catalog metrics whose query failed, with the error")
 
 
 # --- logs ----------------------------------------------------------------------------------------------------------
@@ -80,11 +78,11 @@ class LogLines(BaseModel):
     selector: str = Field(description="The LogQL query that was run")
     dropped_lines_matching: list[str] = Field(description="Patterns of the lines left out (quiet_layers)")
     minutes: int
-    truncated: bool = Field(description="More lines matched than were returned")
     lines: list[LogLine]
+    next_cursor: str | None = Field(description="Pass it as cursor for the older lines; None when there are no more")
 
 
-# --- UEs and probes ------------------------------------------------------------------------------------------------
+# --- UEs -----------------------------------------------------------------------------------------------------------
 
 
 class UeContext(BaseModel):
@@ -94,38 +92,7 @@ class UeContext(BaseModel):
     rntis: list[dict[str, str]] = Field(description="ran_ue_info series: the RNTI, cell and name of each UE")
 
 
-class ProbeState(BaseModel):
-    """A metric of the profile and whether it runs."""
-
-    metric: str
-    profile_path: str = Field(description="Where the metric is set in monitoring.yaml")
-    running: bool
-    switchable: bool = Field(description="Whether start_metric and stop_metric can switch it")
-
-
-class ProbeStatus(BaseModel):
-    """Each metric of the profile (get_probe_status)."""
-
-    metrics: list[ProbeState]
-
-
-class MetricState(BaseModel):
-    """A metric after start_metric, stop_metric, deploy_metric or remove_metric."""
-
-    metric: str
-    deployed: bool
-    running: bool
-
-
 # --- traffic -------------------------------------------------------------------------------------------------------
-
-
-class TrafficSetup(BaseModel):
-    """An iperf3 setup, ready for run_traffic (setup_traffic)."""
-
-    traffic: str = Field(description="Pass it to run_traffic")
-    server: str
-    ue_addresses: dict[str, str] = Field(description="Each client UE and its tunnel address")
 
 
 class TrafficTest(BaseModel):
@@ -133,6 +100,7 @@ class TrafficTest(BaseModel):
 
     test: str
     seconds: int
+    address: str = Field(description="The UE's tunnel address the test ran from")
     saved: str | None = Field(description="The report file in the experiment run, if one was given")
     sent_mbps: float | None = None
     received_mbps: float | None = None
@@ -146,7 +114,7 @@ class TrafficTest(BaseModel):
 class HandoverWatchStarted(BaseModel):
     """A handover being watched, ready for get_handover_report (watch_handover)."""
 
-    watch: str = Field(description="Pass it to get_handover_report")
+    watch: str = Field(description="Pass it to nador_get_handover_report")
     cucp: str
     source: str
     target: str
@@ -184,16 +152,8 @@ class HandoverResult(BaseModel):
 class ExperimentStarted(BaseModel):
     """An experiment being recorded (start_experiment)."""
 
-    experiment: str = Field(description="Pass it to start_section, end_section, run_traffic and finish_experiment")
+    experiment: str = Field(description="Pass it to nador_run_traffic and nador_finish_experiment")
     directory: str
-
-
-class Section(BaseModel):
-    """The start or end of a section of an experiment (start_section, end_section)."""
-
-    experiment: str
-    section: str
-    time: float = Field(description="Unix time (s) of the start or end")
 
 
 class RunEntry(BaseModel):
@@ -202,13 +162,14 @@ class RunEntry(BaseModel):
     run: str
     name: str | None
     status: str | None
-    warnings: int = Field(description="Number of warnings: read_run gives them")
+    warnings: int = Field(description="Number of warnings: nador_read_run gives them")
 
 
 class RunList(BaseModel):
     """The experiment runs (list_runs)."""
 
     runs: list[RunEntry]
+    next_cursor: str | None = Field(description="Pass it as cursor for older runs; None at the end")
 
 
 class Run(BaseModel):
@@ -224,18 +185,3 @@ class Run(BaseModel):
     timeline: list[str]
     iperf: list[str] = Field(description="One line per iperf3 report of the run")
     files: list[str]
-
-
-# --- what the RAN needs ----------------------------------------------------------------------------------------
-
-
-class RanSettings(BaseModel):
-    """The RAN settings the profile needs, for IFRAN's configure (get_ran_settings)."""
-
-    metrics: list[str] = Field(description="The metrics of the profile that need RAN settings (ran_kpis, csi)")
-    satisfied: bool = Field(description="True when IFRAN's deployment model already has every setting")
-    components: dict[str, dict[str, Any]] = Field(
-        description="For each RAN component, the deployment-model fields to set: pass them to IFRAN's configure "
-        "(layer ran), then deploy the RAN with IFRAN"
-    )
-    problems: list[str] = Field(description="What only you can fix, such as OCUDU log settings, or the RAN order")

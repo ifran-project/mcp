@@ -39,19 +39,19 @@ class Status(BaseModel):
 
 
 class Logs(BaseModel):
-    """The last log lines of one component."""
+    """A page of the last log lines of one component, newest page first."""
 
     layer: str
     component: str
     since_minutes: int
-    truncated: bool = Field(description="True when older lines were left out")
-    containers: dict[str, str] = Field(description="The log of each container of the component")
+    containers: dict[str, str] = Field(description="The log of each container of the component, oldest line first")
+    next_cursor: str | None = Field(description="Pass it as cursor for the older lines; None when there are no more")
 
 
 class Action(BaseModel):
     """An action started by a tool: deploying, removing, configuring UEs..."""
 
-    action: str = Field(description="The action's handle, for get_action")
+    action: str = Field(description="The action's handle, for get_actions")
     tool: str
     arguments: dict[str, object]
     state: ActionState
@@ -66,6 +66,7 @@ class Action(BaseModel):
 
 
 class ActionList(BaseModel):
-    """The actions started since the server started, oldest first."""
+    """A page of the actions started since the server started, newest first."""
 
     actions: list[Action]
+    next_cursor: str | None = Field(default=None, description="Pass it as cursor for older actions; None at the end")

@@ -14,15 +14,16 @@ from nador.handover import HandoverReport
 from nador.handover.report import Step
 from support import manager, matrix, network, options, profile
 
+from ifran_mcp.serving import PAGE
 from nador_mcp import NadorTools, build_server
 from nador_mcp import server as mcp_server
 from nador_mcp import tools as mcp_tools
 
 SESSION = {"rtt": options("rtt")}
 WRITE_TOOLS = {
-    *("start_metric", "stop_metric", "deploy_metric", "remove_metric", "setup_traffic", "run_traffic"),
-    *("start_experiment", "start_section", "end_section", "finish_experiment"),
+    f"nador_{name}" for name in ("set_metric", "remove_metric", "start_experiment", "run_traffic", "finish_experiment")
 }
+TARGETS = {"status": "success", "data": {"activeTargets": []}}
 
 
 def nador(metrics=None, *, read_only=False, **kwargs):
@@ -30,9 +31,9 @@ def nador(metrics=None, *, read_only=False, **kwargs):
 
 
 async def call(server: MCPServer, tool: str, /, **arguments):
-    """The tool's answer as JSON, or the error the agent reads."""
+    """The answer of the tool (named without nador_) as JSON, or the error the agent reads."""
     async with Client(server) as client:
-        result = await client.call_tool(tool, arguments)
+        result = await client.call_tool(f"nador_{tool}", arguments)
     text = result.content[0].text
     if result.is_error:
         raise AssertionError(text)
@@ -41,7 +42,7 @@ async def call(server: MCPServer, tool: str, /, **arguments):
 
 async def error(server: MCPServer, tool: str, /, **arguments) -> str:
     async with Client(server) as client:
-        result = await client.call_tool(tool, arguments)
+        result = await client.call_tool(f"nador_{tool}", arguments)
     assert result.is_error
     return result.content[0].text
 
@@ -67,33 +68,34 @@ async def test_tools_that_change_something_are_marked_and_can_be_left_out():
 async def test_every_tool_declares_its_title_inputs_and_outputs_in_a_fixed_order():
     async with Client(nador()) as client:
         tools = (await client.list_tools()).tools
-    expected = [tool.function.__name__ for tool in mcp_server.nador_tools(NadorTools(manager(profile())))]
+    expected = [f"nador_{t.function.__name__}" for t in mcp_server.nador_tools(NadorTools(manager(profile())))]
     assert [tool.name for tool in tools] == expected
+    assert len(tools) == 14
     assert all(tool.title and tool.description and tool.output_schema for tool in tools)
-    minutes = next(tool for tool in tools if tool.name == "query_metric").input_schema["properties"]["minutes"]
+    minutes = next(tool for tool in tools if tool.name == "nador_query_metric").input_schema["properties"]["minutes"]
     assert (minutes["minimum"], minutes["maximum"]) == (1, 60)  # the model sees the limits before calling
 
 
-async def test_an_answer_is_structured_as_its_output_schema_and_also_given_as_text():
-    async with Client(nador()) as client:
-        (tool,) = [t for t in (await client.list_tools()).tools if t.name == "list_metrics"]
-        result = await client.call_tool("list_metrics", {"contains": "rtt"})
+async def test_an_answer_is_structured_as_its_output_schema_and_also_given_as_text(tmp_path):
+    async with Client(nador(runs=tmp_path)) as client:
+        (tool,) = [t for t in (await client.list_tools()).tools if t.name == "nador_list_runs"]
+        result = await client.call_tool("nador_list_runs", {})
     assert not result.is_error
     assert json.loads(result.content[0].text) == result.structured_content
-    assert set(result.structured_content) == set(tool.output_schema["properties"]) == {"count", "metrics"}
+    assert set(result.structured_content) == set(tool.output_schema["properties"]) == {"runs", "next_cursor"}
 
 
 async def test_tool_calls_are_rate_limited_and_a_refused_call_changes_nothing(tmp_path):
     tools = NadorTools(manager(profile()), runs=tmp_path)
     server = build_server(tools, max_calls_per_minute=2)
+    stop = {"metric": "rtt", "running": False}
     async with Client(server) as client:
-        assert not (await client.call_tool("list_metrics", {})).is_error
-        assert (await client.call_tool("stop_metric", {"metric": "rtt"})).is_error  # rtt is not deployed
-        refused = await client.call_tool("stop_metric", {"metric": "rtt"})
+        assert not (await client.call_tool("nador_list_runs", {})).is_error
+        assert "rtt is not deployed" in (await client.call_tool("nador_set_metric", stop)).content[0].text
+        refused = await client.call_tool("nador_set_metric", stop)
     assert refused.is_error
     assert "Too many tool calls: at most 2 a minute; retry in" in refused.content[0].text
-    recorded = [(action.tool, action.state) for action in tools.actions.list().actions]
-    assert recorded == [("stop_metric", "failed")]  # the refused call is not recorded
+    assert tools.actions.page().actions == []  # neither call changed anything
 
 
 async def test_the_network_resource_has_no_credentials():
@@ -120,14 +122,10 @@ async def test_the_profile_resource_is_the_deployed_profile():
 # Metrics
 
 
-async def test_metrics_are_listed_by_name():
-    answer = await call(nador(), "list_metrics", contains="NGAP_PDU_session_setup_p95")
-    assert answer["metrics"] == [
-        {
-            "name": "ngap_pdu_session_setup_p95_ms_30s",
-            "query": NadorTools(manager(profile())).catalog["ngap_pdu_session_setup_p95_ms_30s"],
-        }
-    ]
+async def test_the_catalog_metrics_are_a_resource_with_their_promql():
+    catalog = json.loads(await resource(nador(), "nador://metrics"))
+    assert catalog == NadorTools(manager(profile())).catalog
+    assert "ngap_pdu_session_setup_p95_ms_30s" in catalog
 
 
 async def test_a_metric_is_read_over_a_bounded_window(http):
@@ -151,7 +149,7 @@ async def test_a_metric_is_read_over_a_bounded_window(http):
 @pytest.mark.parametrize(
     ("arguments", "message"),
     [
-        ({"name": "latency"}, "Unknown metric 'latency': list_metrics gives the metric names"),
+        ({"name": "latency"}, "Unknown metric 'latency': nador_check_monitoring lists the catalog metrics"),
         ({"name": "n3_throughput_bps", "minutes": 600}, "less than or equal to 60"),  # the input schema's limit
         ({"name": "n3_throughput_bps", "max_series": 0}, "greater than or equal to 1"),
     ],
@@ -180,7 +178,7 @@ async def test_a_prometheus_that_cannot_be_tunnelled_to_is_explained():
     assert "Prometheus is not reachable: Prometheus SSH tunnel failed: Permission denied" in answer
 
 
-async def test_check_metrics_names_the_failing_targets_and_the_silent_metrics(http):
+async def test_the_monitoring_check_names_the_failing_targets_and_the_silent_metrics(http):
     targets = [
         {"labels": {"job": "upf"}, "health": "up"},
         {"labels": {"job": "gnb"}, "health": "down", "lastError": "connection refused"},
@@ -188,18 +186,18 @@ async def test_check_metrics_names_the_failing_targets_and_the_silent_metrics(ht
     http.routes["/api/v1/targets"] = lambda q: {"status": "success", "data": {"activeTargets": targets}}
     http.routes["/api/v1/query_range"] = lambda q: matrix(({}, [(1.0, "3")])) if "gtp" in q["query"] else matrix()
     answer = await call(
-        nador(prometheus_url=http.url), "check_metrics", names=["n3_throughput_bps", "oai_mac_dl_goodput_mbps"]
+        nador(prometheus_url=http.url), "check_monitoring", names=["n3_throughput_bps", "oai_mac_dl_goodput_mbps"]
     )
     assert answer["scrape_targets"]["count"] == 2
     assert [t["labels"]["job"] for t in answer["scrape_targets"]["unhealthy"]] == ["gnb"]
-    assert answer["metrics"] == {"available": ["n3_throughput_bps"], "empty": ["oai_mac_dl_goodput_mbps"]}
-    assert "Unknown metrics: ['latency']" in await error(nador(), "check_metrics", names=["latency"])
+    assert answer["catalog"] == {"available": ["n3_throughput_bps"], "empty": ["oai_mac_dl_goodput_mbps"]}
+    assert "Unknown catalog metrics: ['latency']" in await error(nador(), "check_monitoring", names=["latency"])
 
 
 async def test_every_metric_is_checked_by_default(http):
-    http.routes["/api/v1/targets"] = lambda q: {"status": "success", "data": {"activeTargets": []}}
+    http.routes["/api/v1/targets"] = lambda q: TARGETS
     http.routes["/api/v1/query_range"] = lambda q: {"status": "error", "error": "bad query"}
-    answer = await call(nador(prometheus_url=http.url), "check_metrics")
+    answer = await call(nador(prometheus_url=http.url), "check_monitoring")
     assert len(answer["errors"]) == len(NadorTools(manager(profile())).catalog)
     assert set(answer["errors"].values()) == {"bad query"}
 
@@ -222,6 +220,20 @@ async def test_logs_are_searched_by_pod_and_text_and_cut(http):
     assert answer["lines"] == [
         {"time_ns": 1700000000000000000, "pod": "oai-gnb-0", "container": "gnb", "line": line[:500]}
     ]
+    assert answer["next_cursor"] is None  # fewer lines than the limit: no older page
+
+
+async def test_older_log_lines_come_in_pages_before_the_oldest_line_read(http):
+    stream = {"stream": {"pod": "amf-0"}, "values": [["1700000000000000002", "b"], ["1700000000000000001", "a"]]}
+    http.routes["/loki/api/v1/query_range"] = lambda q: {
+        "status": "success",
+        "data": {"resultType": "streams", "result": [stream]},
+    }
+    server = nador({"core_logs": True}, loki_url=http.url)
+    page = await call(server, "search_logs", namespace="core", limit=2)
+    await call(server, "search_logs", namespace="core", limit=2, cursor=page["next_cursor"])
+    assert page["next_cursor"] == "1700000000000000001"
+    assert http.requests[1][1]["end"] == "1700000000000000001"
 
 
 async def test_chatty_ran_layers_can_be_left_out_of_a_search(http):
@@ -240,13 +252,13 @@ async def test_chatty_ran_layers_can_be_left_out_of_a_search(http):
 
 
 async def test_logs_need_a_log_metric_or_a_loki_url(http):
-    assert "No logs are collected" in await error(nador(), "search_logs")
+    assert "No logs are collected: nador_set_metric" in await error(nador(), "search_logs")
     http.routes["/loki/api/v1/query_range"] = lambda q: (500, {"error": "too many outstanding requests"})
     answer = await error(nador(loki_url=http.url), "search_logs", container="amf", limit=1)
     assert "Loki: Loki query returned HTTP 500" in answer
 
 
-# UEs and probes
+# UEs and the metrics of the profile
 
 
 async def test_the_ue_context_joins_the_mapper_and_the_rnti_mapper(http, monkeypatch):
@@ -282,26 +294,29 @@ async def test_the_inventory_is_read_on_the_control_node(monkeypatch):
     assert commands == [(["node1"], ["kubectl", "--kubeconfig", "/etc/kubernetes/admin.conf", "version"])]
 
 
-async def test_probes_are_listed_and_switched(ansible):
+async def test_the_metrics_of_the_profile_are_checked_and_switched_without_reinstalling(ansible, http):
+    http.routes["/api/v1/targets"] = lambda q: TARGETS
+    http.routes["/api/v1/query_range"] = lambda q: matrix()
     monitoring = manager(profile(metrics=SESSION | {"ngap": options("ngap")}))
     await monitoring.deploy(quiet=True)
-    server = build_server(NadorTools(monitoring))
-    status = {m["metric"]: m for m in (await call(server, "get_probe_status"))["metrics"]}
+    server = build_server(NadorTools(monitoring, prometheus_url=http.url))
+    check = await call(server, "check_monitoring", names=["n3_throughput_bps"])
+    status = {m["metric"]: m for m in check["profile"]}
     assert status["rtt"] == {"metric": "rtt", "profile_path": "metrics.e2e.rtt", "running": True, "switchable": True}
     assert status["ngap"]["switchable"] is False
     ansible.clear()
-    assert await call(server, "stop_metric", metric="rtt") == {"metric": "rtt", "deployed": True, "running": False}
-    assert await call(server, "start_metric", metric="rtt", imsis=["001010000000001"]) == {
-        "metric": "rtt",
-        "deployed": True,
-        "running": True,
-    }
+    stopped = await call(server, "set_metric", metric="rtt", running=False)
+    assert (stopped["state"], stopped["output"]) == ("done", {"before": "running", "after": "deployed, stopped"})
+    started = await call(server, "set_metric", metric="rtt", imsis=["001010000000001"])
+    assert started["output"] == {"before": "deployed, stopped", "after": "running"}
     assert ansible.controller_settings() == [
         {"rtt": {"enabled": False}},
         {"rtt": {"enabled": True, "imsis": ["001010000000001"]}},
     ]
-    assert "ngap is not started or stopped by the controller" in await error(server, "start_metric", metric="ngap")
-    assert "ngap is not started or stopped by the controller" in await error(server, "stop_metric", metric="ngap")
+    assert ansible.releases("install") == []  # switched, not reinstalled
+    not_switchable = "ngap is not started or stopped by the controller"
+    assert not_switchable in await error(server, "set_metric", metric="ngap")
+    assert not_switchable in await error(server, "set_metric", metric="ngap", running=False)
 
 
 async def test_every_change_is_recorded_with_the_state_before_and_after(ansible, tmp_path):
@@ -309,15 +324,23 @@ async def test_every_change_is_recorded_with_the_state_before_and_after(ansible,
     await monitoring.deploy(quiet=True)
     tools = NadorTools(monitoring, runs=tmp_path)
     server = build_server(tools)
-    await call(server, "stop_metric", metric="rtt")
+    await call(server, "set_metric", metric="rtt", running=False)
     assert "ngap is not deployed" in await error(server, "remove_metric", metric="ngap")  # refused: not recorded
-    (stop,) = (await call(server, "list_actions"))["actions"]
-    assert (stop["tool"], stop["state"]) == ("stop_metric", "done")
-    assert stop["arguments"] == {"metric": "rtt"}
+    (stop,) = (await call(server, "get_actions"))["actions"]
+    assert (stop["tool"], stop["state"]) == ("nador_set_metric", "done")
+    assert stop["arguments"] == {
+        "metric": "rtt",
+        "running": False,
+        "options": None,
+        "imsis": None,
+        "slices": None,
+        "at": None,
+    }
     assert stop["output"] == {"before": "running", "after": "deployed, stopped"}
     logged = [json.loads(line) for line in (tmp_path / "nador_actions.jsonl").read_text().splitlines()]
     assert [line["state"] for line in logged] == ["running", "done"]
-    assert tools.actions.lines().endswith("stop_metric {'metric': 'rtt'}: done in 0.0 s")
+    assert tools.actions.lines().startswith(stop["started"][11:19] + " nador_set_metric {'metric': 'rtt'")
+    assert tools.actions.lines().endswith(": done in 0.0 s")
 
 
 # Handover
@@ -346,7 +369,7 @@ async def test_a_handover_is_watched_then_reported(monkeypatch):
     monkeypatch.setattr(mcp_tools, "HandoverWatch", Watch)
     monkeypatch.setattr(mcp_tools, "RANManagement", lambda preceding: preceding)
     server = nador()
-    assert "call watch_handover before" in await error(server, "get_handover_report", watch="watch-0", ue="1")
+    assert "call nador_watch_handover before" in await error(server, "get_handover_report", watch="watch-0", ue="1")
     watching = await call(server, "watch_handover", source="du1", target="du2")
     assert watching["watch"].startswith("watch-")
     assert (watching["cucp"], watching["source"], watching["target"]) == ("cucp", "du1", "du2")
@@ -374,36 +397,39 @@ def through(url):
     return connection
 
 
-async def test_an_experiment_is_recorded_section_by_section(tmp_path, http, monkeypatch):
+async def test_an_experiment_is_recorded_then_read_as_a_run(tmp_path, http, monkeypatch):
     http.routes["/api/v1/query_range"] = lambda q: matrix(({}, [(float(q["start"]), "1")]))
     monkeypatch.setattr(collectors, "prometheus_connection", through(http.url))
     options = {"collect_setup": False, "collect_ue_context": False}
     server = nador(runs=tmp_path, run_options=options)
-    assert "No experiment 'x' is recording" in await error(server, "start_section", experiment="x", name="s")
+    assert "No experiment 'x' is recording" in await error(server, "finish_experiment", experiment="x")
     started = await call(server, "start_experiment", name="iperf load")
     experiment = started["experiment"]
     assert experiment.endswith("-iperf_load")
-    assert "No section is open" in await error(server, "end_section", experiment=experiment)
-    assert "is still recording" in await error(server, "start_experiment", name="again")
-    await call(server, "start_section", experiment=experiment, name="downlink")
-    assert "The section 'downlink' is open" in await error(
-        server, "start_section", experiment=experiment, name="uplink"
-    )
-    assert (await call(server, "end_section", experiment=experiment))["section"] == "downlink"
-    assert "Duplicate section 'downlink'" in await error(
-        server, "start_section", experiment=experiment, name="downlink"
-    )
-    await call(server, "start_section", experiment=experiment, name="uplink")
-    run = await call(server, "finish_experiment", experiment=experiment)  # also ends the open section
+    assert "is still recording: nador_finish_experiment first" in await error(server, "start_experiment", name="again")
+    run = await call(server, "finish_experiment", experiment=experiment)
     assert run["run"] == experiment
     assert "No experiment" in await error(server, "finish_experiment", experiment=experiment)  # finished
     assert run["metadata"]["status"] == "completed"
-    assert [line for line in run["timeline"] if "uplink" in line or "downlink" in line]
     assert "experiment_metadata.json" in run["files"]
     assert await call(server, "list_runs") == {
-        "runs": [{"run": run["run"], "name": "iperf load", "status": "completed", "warnings": 0}]
+        "runs": [{"run": run["run"], "name": "iperf load", "status": "completed", "warnings": 0}],
+        "next_cursor": None,
     }
     assert await call(server, "read_run", run=run["run"]) == run
+
+
+async def test_runs_are_listed_newest_first_in_pages(tmp_path):
+    for number in range(PAGE + 2):
+        (tmp_path / f"run{number:02}").mkdir()
+        (tmp_path / f"run{number:02}" / "experiment_metadata.json").write_text("{}")
+    server = nador(runs=tmp_path)
+    first = await call(server, "list_runs")
+    second = await call(server, "list_runs", cursor=first["next_cursor"])
+    assert [run["run"] for run in first["runs"]][:2] == [f"run{PAGE + 1}", f"run{PAGE}"]
+    assert len(first["runs"]) == PAGE
+    assert [run["run"] for run in second["runs"]] == ["run01", "run00"]
+    assert second["next_cursor"] is None
 
 
 async def test_the_warnings_of_a_run_come_first(tmp_path):
@@ -425,7 +451,7 @@ async def test_only_runs_of_the_runs_folder_can_be_read(tmp_path):
     (tmp_path / "secret" / "experiment_metadata.json").write_text("{}")
     server = nador(runs=tmp_path / "results")
     assert "Unknown run '../secret'" in await error(server, "read_run", run="../secret")
-    assert await call(server, "list_runs") == {"runs": []}
+    assert await call(server, "list_runs") == {"runs": [], "next_cursor": None}
 
 
 async def test_a_run_with_iperf_reports_lists_them(tmp_path):
@@ -456,9 +482,9 @@ def test_the_command_serves_the_saved_deployment_on_stdio(monkeypatch):
 
 
 async def ended(server, action):
-    """The action once it ended, checked as the agent does, with get_action."""
+    """The action once it ended, checked as the agent does, with get_actions."""
     for _ in range(200):
-        state = await call(server, "get_action", action=action["action"])
+        (state,) = (await call(server, "get_actions", action=action["action"]))["actions"]
         if state["state"] != "running":
             return state
         await asyncio.sleep(0.01)
@@ -471,7 +497,7 @@ async def test_a_metric_is_deployed_and_removed_on_the_running_monitoring(ansibl
     tools = NadorTools(monitoring, runs=tmp_path)
     server = build_server(tools)
     ansible.clear()
-    started = await call(server, "deploy_metric", metric="rtt", options=options("rtt"))
+    started = await call(server, "set_metric", metric="rtt", options=options("rtt"))
     assert started["state"] == "running"
     deployed = await ended(server, started)
     assert (deployed["state"], deployed["output"]) == ("done", {"before": "off", "after": "running"})
@@ -481,10 +507,10 @@ async def test_a_metric_is_deployed_and_removed_on_the_running_monitoring(ansibl
     assert removed["output"] == {"before": "running", "after": "off"}
     assert not tools.monitoring.deployment_model.monitoring.metrics.available("rtt")
     assert "rtt is not deployed" in await error(server, "remove_metric", metric="rtt")
-    assert "Unknown metric 'latency'" in await error(server, "deploy_metric", metric="latency")
+    assert "Unknown metric 'latency'" in await error(server, "set_metric", metric="latency")
     async with Client(build_server(NadorTools(monitoring), read_only=True)) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-    assert "deploy_metric" not in tools
+    assert "nador_set_metric" not in tools
 
 
 # Traffic
@@ -517,49 +543,53 @@ class UEManagement:
         self.deployment_model = preceding.deployment_model
 
 
+TEST = {"server": "node1", "interface": "oaitun_ue1"}
+
+
 async def test_a_ran_without_addresses_cannot_run_traffic():
-    answer = await error(nador(), "setup_traffic", server="node1", interface="oaitun_ue1", clients=["sim_ue"])
+    answer = await error(nador(), "run_traffic", client="sim_ue", direction="downlink", **TEST)
     assert "reference gNB/DU 'gnb' with unknown address" in answer
 
 
-async def test_traffic_runs_from_the_ues_and_is_saved_in_the_recording_run(tmp_path, http, monkeypatch):
+async def test_traffic_runs_from_the_ues_and_is_recorded_in_the_experiment(tmp_path, http, monkeypatch):
     monkeypatch.setattr(mcp_tools, "Iperf", FakeIperf)
     monkeypatch.setattr(mcp_tools, "UEManagement", UEManagement)
+    FakeIperf.managers.clear()
     http.routes["/api/v1/query_range"] = lambda q: matrix()
     monkeypatch.setattr(collectors, "prometheus_connection", through(http.url))
     server = nador(runs=tmp_path, run_options={"collect_setup": False, "collect_ue_context": False})
-    answer = await error(server, "run_traffic", traffic="traffic-0", client="ue1", direction="downlink")
-    assert "Unknown traffic 'traffic-0': setup_traffic gives one" in answer
     assert "Unknown server node 'node9'" in await error(
-        server, "setup_traffic", server="node9", interface="oaitun_ue1", clients=["ue1"]
-    )
-    setup = await call(server, "setup_traffic", server="node1", interface="oaitun_ue1", clients=["ue1"])
-    traffic = setup.pop("traffic")
-    assert setup == {"server": "node1", "ue_addresses": {"ue1": "10.45.0.2"}}
-    await call(server, "setup_traffic", server="node1", interface="ppp0", clients=["ue1"], physical_ues=True)
-    assert FakeIperf.managers[-2:] == ["UEManagement", "ProvisioningManagement"]
-    assert "Unknown client 'ue2'" in await error(
-        server, "run_traffic", traffic=traffic, client="ue2", direction="downlink"
+        server, "run_traffic", client="ue1", direction="downlink", server="node9", interface="oaitun_ue1"
     )
     assert "less than or equal to 120" in await error(
-        server, "run_traffic", traffic=traffic, client="ue1", direction="downlink", seconds=600
+        server, "run_traffic", client="ue1", direction="downlink", seconds=600, **TEST
     )
-    test = await call(server, "run_traffic", traffic=traffic, client="ue1", direction="downlink", seconds=5)
+    test = await call(server, "run_traffic", client="ue1", direction="downlink", seconds=5, **TEST)
     assert test == {
         "test": "ue1_downlink_1",
         "seconds": 5,
+        "address": "10.45.0.2",
         "saved": None,
         "sent_mbps": 100.0,
         "received_mbps": 98.77,
         "retransmits": 3,
         "error": None,
     }
+    await call(server, "run_traffic", client="ue1", direction="downlink", **TEST)  # set up once, then reused
+    assert FakeIperf.managers == ["UEManagement"]
+    other = await call(server, "run_traffic", client="ue2", direction="downlink", **TEST)  # set up again, for ue2
+    assert (other["test"], other["address"]) == ("ue2_downlink_3", "10.45.0.3")
+    await call(
+        server, "run_traffic", client="ue1", direction="downlink", server="node1", interface="ppp0", physical_ues=True
+    )
+    assert FakeIperf.managers == ["UEManagement", "UEManagement", "ProvisioningManagement"]
     experiment = (await call(server, "start_experiment", name="load"))["experiment"]
-    failed = await call(server, "run_traffic", traffic=traffic, client="ue1", direction="uplink", experiment=experiment)
+    failed = await call(server, "run_traffic", client="ue1", direction="uplink", experiment=experiment, **TEST)
     assert failed["error"] == "unable to connect to server"
-    assert failed["saved"].endswith("ue1_uplink_2.json")
+    assert failed["saved"].endswith("ue1_uplink_4.json")
     run = await call(server, "finish_experiment", experiment=experiment)
-    assert run["iperf"] == ["ue1_uplink_2  ERROR unable to connect to server"]
+    assert run["iperf"] == ["ue1_uplink_4  ERROR unable to connect to server"]
+    assert [line for line in run["timeline"] if "ue1_uplink_4" in line]  # the test is a section of the run
 
 
 # What the RAN needs, through IFRAN
@@ -570,13 +600,13 @@ async def test_settings_only_you_can_fix_are_problems_not_values(tmp_path):
     gnb = net.deployment_model.ran.components["gnb"]
     gnb.is_installed, gnb.network_info = True, "10.244.0.9"  # deployed without the settings
     server = build_server(NadorTools(manager(profile(), net), runs=tmp_path))
-    needed = await call(server, "get_ran_settings", metric="ran_kpis", options=options("ran_kpis"))
-    assert needed["satisfied"] is False
-    assert any("configure RAN KPIs before deploying the RAN" in problem for problem in needed["problems"])
+    refused = await error(server, "set_metric", metric="ran_kpis", options=options("ran_kpis"))
+    assert "ran_kpis needs what only you can fix in the RAN" in refused
+    assert "configure RAN KPIs before deploying the RAN" in refused
 
 
 async def test_without_ifran_s_file_nador_runs_alone_on_its_saved_model(tmp_path):
     server = build_server(NadorTools(manager(profile()), runs=tmp_path, ifran_model_file=tmp_path / "missing.yaml"))
-    assert "IFRAN's deployment model file" in await error(server, "get_probe_status")
+    assert "IFRAN's deployment model file" in await error(server, "set_metric", metric="rtt", running=False)
     alone = build_server(NadorTools(manager(profile()), runs=tmp_path))
-    assert (await call(alone, "get_ran_settings"))["satisfied"] is True
+    assert "rtt is not deployed" in await error(alone, "set_metric", metric="rtt", running=False)

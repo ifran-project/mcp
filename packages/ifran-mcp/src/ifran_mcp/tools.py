@@ -11,6 +11,9 @@ The server keeps one metamodel and one deployment model. An action builds an IFR
 does, runs in the background (see ``actions.py``) and returns at once an ``action`` handle; when it ends, its updated
 deployment model is kept for the next action and written back to the deployment model file.
 
+The tools are served with the server's name first (``get_status`` as ``ifran_get_status``), and their messages name
+them so.
+
 IFRAN owns the deployment model: only this server writes it. Another server, such as NADOR's, reads that file.
 """
 
@@ -38,8 +41,10 @@ from pydantic import Field
 
 from ifran_mcp.actions import ActionRunner
 from ifran_mcp.results import Action, ActionList, Component, Logs, Node, Status
+from ifran_mcp.serving import Cursor, next_cursor, page_start
 
-Layer = Literal["kubernetes", "core", "ric", "ran", "ues"]
+LAYERS = ("kubernetes", "core", "ric", "ran", "ues")  # in the order they are deployed
+Layer = Literal["network", "kubernetes", "core", "ric", "ran", "ues"]
 HelmLayer = Literal["core", "ric", "ran", "ues"]
 MANAGERS: dict[str, type[BaseManagement]] = {
     "kubernetes": K8SManagement,
@@ -55,7 +60,6 @@ SECRETS = re.compile(
 )
 
 MAX_OUTPUT = 20_000  # characters of a command's output kept for each machine
-ActionHandle = Annotated[str, Field(description="An action handle, from the tool that started it")]
 UENames = Annotated[list[str] | None, Field(default=None, description="The UEs to act on; all of them when not given")]
 
 
@@ -73,7 +77,7 @@ class IfranTools:
         self.metamodel = metamodel.model_copy(deep=True)
         self.deployment_model = deployment_model.model_copy(deep=True)
         self.deployment_model_file = Path(deployment_model_file)
-        self.actions = ActionRunner(self.deployment_model_file.with_name("ifran_actions.jsonl"))
+        self.actions = ActionRunner("ifran", self.deployment_model_file.with_name("ifran_actions.jsonl"))
 
     @classmethod
     def from_files(cls, metamodel_file: str | Path, deployment_model_file: str | Path) -> "IfranTools":
@@ -134,11 +138,12 @@ class IfranTools:
     async def get_logs(
         self,
         layer: Annotated[HelmLayer, Field(description="The layer of the component")],
-        component: Annotated[str, Field(description="The component's name, as get_status gives it")],
-        lines: Annotated[int, Field(ge=1, le=1000, description="At most this many last lines per container")] = 100,
+        component: Annotated[str, Field(description="The component's name, as ifran_get_status gives it")],
+        lines: Annotated[int, Field(ge=1, le=1000, description="Lines per container in a page")] = 100,
         since_minutes: Annotated[int, Field(ge=1, le=1440, description="Only lines from the last minutes")] = 60,
+        cursor: Cursor = None,
     ) -> Logs:
-        """The last log lines of one installed component, for each of its containers."""
+        """The last log lines of one installed component, for each of its containers; next_cursor gives older ones."""
         known = self._components(layer)
         if component not in known:
             raise ToolError(f"No {layer} component {component!r}; {layer} components: {sorted(known)}")
@@ -150,38 +155,52 @@ class IfranTools:
         except Exception as exc:  # IFRAN's error says why (not installed, unreachable node...)
             raise ToolError(f"Could not read the logs of {component}: {exc}") from exc
         containers = logs.get(component, {}) if isinstance(logs, dict) else {}
-        truncated = False
-        last = {}
+        skipped = page_start(cursor)  # lines already read, from the end
+        page, longest = {}, 0
         for container, log in containers.items():
-            kept = log.splitlines()[-lines:]
-            truncated = truncated or len(kept) < len(log.splitlines())
-            last[container] = "\n".join(kept)
-        return Logs(layer=layer, component=component, since_minutes=since_minutes, truncated=truncated, containers=last)
+            every = log.splitlines()
+            longest = max(longest, len(every))
+            page[container] = "\n".join(every[max(0, len(every) - skipped - lines) : max(0, len(every) - skipped)])
+        return Logs(
+            layer=layer,
+            component=component,
+            since_minutes=since_minutes,
+            containers=page,
+            next_cursor=next_cursor(skipped, lines, longest),
+        )
 
-    def get_action(self, action: ActionHandle) -> Action:
-        """The state of an action: running, done or failed, how long it took and why it failed."""
-        return self.actions.get(action)
+    def get_actions(
+        self,
+        action: Annotated[str | None, Field(description="An action handle, from the tool that started it")] = None,
+        cursor: Cursor = None,
+    ) -> ActionList:
+        """An action's state (running, done or failed, how long it took, why it failed), or all actions, newest first.
 
-    def list_actions(self) -> ActionList:
-        """The actions started since the server started, oldest first."""
-        return self.actions.list()
+        Actions take minutes: call it with the action's handle until it is done or failed.
+        """
+        return self.actions.page(action, cursor)
 
     # Tools that act on the network: each starts an action and returns its handle at once. They are async so that
     # they run in the server's event loop, where the action keeps running after the tool returns.
 
-    async def deploy(self, layer: Annotated[Layer, Field(description="What to deploy")]) -> Action:
-        """Deploy one layer: the Kubernetes cluster, the core, the RIC, the RAN or the containerized UEs.
+    async def deploy(
+        self, layer: Annotated[Layer, Field(description="network for every layer not deployed yet, in order")]
+    ) -> Action:
+        """Deploy the network, or a layer: the Kubernetes cluster, the core, the RIC, the RAN or the containerized UEs.
 
-        Deploy them in this order. COTS UEs are not deployed but configured and connected (manage_ues).
+        Layers are deployed in this order; network deploys, in this order, every layer with something not deployed.
+        COTS UEs are not deployed but configured and connected (ifran_manage_ues).
         """
-        return self._start("deploy", {"layer": layer}, MANAGERS[layer], lambda manager: manager.deploy(quiet=True))
+        return self._layers("deploy", layer, LAYERS)
 
-    async def remove(self, layer: Annotated[Layer, Field(description="What to remove")]) -> Action:
-        """Remove one layer: the containerized UEs, the RAN, the RIC, the core or the Kubernetes cluster.
+    async def remove(
+        self, layer: Annotated[Layer, Field(description="network for every deployed layer, in reverse order")]
+    ) -> Action:
+        """Remove the network, or a layer: the containerized UEs, the RAN, the RIC, the core or the Kubernetes cluster.
 
-        Remove them in this order, the reverse of deploy.
+        Layers are removed in this order, the reverse of deploy; network removes every deployed layer.
         """
-        return self._start("remove", {"layer": layer}, MANAGERS[layer], lambda manager: manager.remove(quiet=True))
+        return self._layers("remove", layer, tuple(reversed(LAYERS)))
 
     async def manage_ues(
         self,
@@ -193,7 +212,7 @@ class IfranTools:
         """Configure, connect or disconnect COTS UEs (phones, modems), through their provisioner."""
         cots = [name for name, ue in self.metamodel.ues.items() if ue.type is UEType.COTS]
         if not cots:
-            raise ToolError("The deployment has no COTS UEs; containerized UEs are deployed with deploy(layer='ues')")
+            raise ToolError("No COTS UEs here: containerized UEs are deployed with ifran_deploy(layer='ues')")
         _check_names(ues, cots, "COTS UE")
 
         async def run(manager: Any) -> None:
@@ -243,7 +262,9 @@ class IfranTools:
         for name, fields in components.items():
             current = deployed[name]
             if current.is_installed:
-                raise ToolError(f"{name} is installed: remove the {layer} first, then configure and deploy it")
+                raise ToolError(
+                    f"{name} is installed: ifran_remove(layer={layer!r}) first, then configure and deploy it again"
+                )
             try:
                 updated[name] = type(current).model_validate(deep_merge(current, fields))
             except ValueError as exc:  # pydantic's ValidationError: an unknown field or a wrong value
@@ -287,7 +308,7 @@ class IfranTools:
     ) -> Action:
         """Unprovision machines: release them to their provisioner, which may erase them.
 
-        Remove what runs on them first (remove, in the reverse order of deploy).
+        Remove what runs on them first: ifran_remove(layer='network').
         """
         _check_names(resources, self._provisionable(), "provisionable resource")
 
@@ -305,7 +326,7 @@ class IfranTools:
         ],
         sudo: Annotated[bool, Field(description="Run it as root")] = False,
     ) -> Action:
-        """Run a command on nodes, COTS UEs or RUs over SSH, not through a shell; get_action gives what it printed.
+        """Run a command on nodes, COTS UEs or RUs over SSH, not through a shell; ifran_get_actions gives its output.
 
         A command can change anything on these machines: this tool is only served with --allow-commands.
         """
@@ -323,6 +344,32 @@ class IfranTools:
         return self._start("run_command", arguments, ProvisioningManagement, run)
 
     # Helpers.
+
+    def _layers(self, operation: str, layer: str, order: tuple[str, ...]) -> Action:
+        """Deploy or remove one layer, or, for the network, every layer it applies to, in ``order``, as one action."""
+        layers = [name for name in order if self._applies(operation, name)] if layer == "network" else [layer]
+        if not layers:
+            done = "deployed" if operation == "deploy" else "removed"
+            raise ToolError(f"Every layer is {done} already: ifran_get_status gives the state of each")
+
+        async def run(carrier: Any) -> dict[str, str]:
+            for name in layers:  # each layer's manager starts from the model the previous one left
+                manager = MANAGERS[name](preceding=carrier)
+                try:
+                    await getattr(manager, operation)(quiet=True)
+                finally:
+                    carrier.deployment_model = manager.deployment_model
+            return {operation: ", ".join(layers)}
+
+        return self._start(operation, {"layer": layer}, BaseManagement, run)
+
+    def _applies(self, operation: str, layer: str) -> bool:
+        """Whether deploying (or removing) ``layer`` would deploy (or remove) something."""
+        if layer == "kubernetes":
+            in_cluster = [str(node.k8s_status) == "in_cluster" for node in self.deployment_model.nodes.values()]
+            return not all(in_cluster) if operation == "deploy" else any(in_cluster)
+        installed = [component.is_installed for component in self._deployed(layer).values()]  # type: ignore[arg-type]
+        return bool(installed) and (not all(installed) if operation == "deploy" else any(installed))
 
     def _manager(self, kind: type[BaseManagement]) -> BaseManagement:
         """An IFRAN manager built from the current models, as a notebook builds one."""

@@ -43,6 +43,11 @@ class FakeCore(BaseManagement):
 
 
 class FakeRAN(BaseManagement):
+    async def deploy(self, **kwargs):
+        CALLS.append(("deploy ran", kwargs))
+        for component in self.deployment_model.ran.components.values():
+            component.is_installed = True
+
     async def get_logs(self, components, since_seconds, flatten, **kwargs):
         CALLS.append(("get_logs", components, since_seconds, flatten))
         return {components[0]: {"gnb": "\n".join(f"line {i}" for i in range(500)), "tcpdump": "one"}}
@@ -65,7 +70,7 @@ def tools(tmp_path, monkeypatch):
 
 async def until_ended(client, handle):
     for _ in range(100):
-        state = (await client.call_tool("get_action", {"action": handle})).structured_content
+        (state,) = (await client.call_tool("ifran_get_actions", {"action": handle})).structured_content["actions"]
         if state["state"] != "running":
             return state
         await asyncio.sleep(0.01)
@@ -75,35 +80,37 @@ async def until_ended(client, handle):
 async def test_tools_are_listed_in_order_with_titles_schemas_and_annotations(tools):
     async with Client(build_server(tools, allow_commands=True)) as client:
         listed = (await client.list_tools()).tools
-    expected = [tool.function.__name__ for tool in mcp_server.ifran_tools(tools, allow_commands=True)]
+    expected = [f"ifran_{tool.function.__name__}" for tool in mcp_server.ifran_tools(tools, allow_commands=True)]
     assert [tool.name for tool in listed] == expected
+    assert len(listed) == 11
     assert all(tool.title and tool.description and tool.output_schema for tool in listed)
-    remove = next(tool for tool in listed if tool.name == "remove")
+    remove = next(tool for tool in listed if tool.name == "ifran_remove")
     assert remove.annotations.destructive_hint is True
-    assert remove.input_schema["properties"]["layer"]["enum"] == ["kubernetes", "core", "ric", "ran", "ues"]
+    assert remove.input_schema["properties"]["layer"]["enum"] == ["network", "kubernetes", "core", "ric", "ran", "ues"]
 
 
 async def test_read_only_leaves_out_the_tools_that_act(tools):
     async with Client(build_server(tools, read_only=True)) as client:
         names = [tool.name for tool in (await client.list_tools()).tools]
-    assert names == ["get_status", "get_logs", "get_action", "list_actions"]
+    assert names == ["ifran_get_status", "ifran_get_logs", "ifran_get_actions"]
 
 
 async def test_an_action_runs_in_the_background_and_updates_the_saved_model(tools):
     async with Client(build_server(tools)) as client:
-        started = await client.call_tool("deploy", {"layer": "core"})
+        started = await client.call_tool("ifran_deploy", {"layer": "core"})
         handle = started.structured_content["action"]
         assert started.structured_content["state"] == "running"
         assert json.loads(started.content[0].text) == started.structured_content
-        status = (await client.call_tool("get_status", {})).structured_content
+        status = (await client.call_tool("ifran_get_status", {})).structured_content
         assert status["running_action"] == handle
-        busy = await client.call_tool("remove", {"layer": "core"})
+        busy = await client.call_tool("ifran_remove", {"layer": "core"})
         assert busy.is_error
         assert "is still running" in busy.content[0].text
         GATE.set()
         ended = await until_ended(client, handle)
-        status = (await client.call_tool("get_status", {})).structured_content
+        status = (await client.call_tool("ifran_get_status", {})).structured_content
     assert ended["state"] == "done"
+    assert ended["tool"] == "ifran_deploy"
     assert ended["seconds"] is not None
     assert CALLS == [("deploy", {"quiet": True})]
     core = {c["name"]: c["state"] for c in status["components"] if c["layer"] == "core"}
@@ -117,9 +124,9 @@ async def test_an_action_runs_in_the_background_and_updates_the_saved_model(tool
 async def test_a_failed_action_says_why_and_keeps_what_it_changed(tools):
     GATE.set()
     async with Client(build_server(tools)) as client:
-        handle = (await client.call_tool("remove", {"layer": "core"})).structured_content["action"]
+        handle = (await client.call_tool("ifran_remove", {"layer": "core"})).structured_content["action"]
         ended = await until_ended(client, handle)
-        listed = (await client.call_tool("list_actions", {})).structured_content
+        listed = (await client.call_tool("ifran_get_actions", {})).structured_content
     assert ended["state"] == "failed"
     assert ended["error"] == "helm uninstall failed on node1"
     assert [action["action"] for action in listed["actions"]] == [handle]
@@ -127,37 +134,45 @@ async def test_a_failed_action_says_why_and_keeps_what_it_changed(tools):
 
 async def test_inputs_outside_the_schema_are_refused(tools):
     async with Client(build_server(tools)) as client:
-        layer = await client.call_tool("deploy", {"layer": "everything"})
-        lines = await client.call_tool("get_logs", {"layer": "ran", "component": "gnb", "lines": 5000})
+        layer = await client.call_tool("ifran_deploy", {"layer": "everything"})
+        lines = await client.call_tool("ifran_get_logs", {"layer": "ran", "component": "gnb", "lines": 5000})
     assert layer.is_error
     assert lines.is_error
     assert "less than or equal to 1000" in lines.content[0].text
 
 
-async def test_logs_keep_the_last_lines_of_each_container(tools):
+async def test_logs_come_in_pages_from_the_last_lines_of_each_container(tools):
+    gnb = {"layer": "ran", "component": "gnb", "lines": 3}
     async with Client(build_server(tools)) as client:
-        logs = (await client.call_tool("get_logs", {"layer": "ran", "component": "gnb", "lines": 3})).structured_content
-        unknown = await client.call_tool("get_logs", {"layer": "ran", "component": "cu"})
-    assert logs["containers"] == {"gnb": "line 497\nline 498\nline 499", "tcpdump": "one"}
-    assert logs["truncated"] is True
+        last = (await client.call_tool("ifran_get_logs", gnb)).structured_content
+        older = (await client.call_tool("ifran_get_logs", gnb | {"cursor": last["next_cursor"]})).structured_content
+        first = (await client.call_tool("ifran_get_logs", gnb | {"cursor": "498"})).structured_content
+        unknown = await client.call_tool("ifran_get_logs", {"layer": "ran", "component": "cu"})
+        invalid = await client.call_tool("ifran_get_logs", gnb | {"cursor": "yesterday"})
+    assert last["containers"] == {"gnb": "line 497\nline 498\nline 499", "tcpdump": "one"}
+    assert last["next_cursor"] == "3"
+    assert older["containers"] == {"gnb": "line 494\nline 495\nline 496", "tcpdump": ""}
+    assert first["containers"]["gnb"] == "line 0\nline 1"
+    assert first["next_cursor"] is None
     assert CALLS[0] == ("get_logs", ["gnb"], 3600, False)
+    assert "Invalid cursor" in invalid.content[0].text
     assert "ran components: ['gnb']" in unknown.content[0].text
 
 
 async def test_subscribers_and_ues_are_checked_by_name(tools):
     GATE.set()
     async with Client(build_server(tools)) as client:
-        unknown = await client.call_tool("manage_subscribers", {"operation": "register", "ues": ["ghost"]})
+        unknown = await client.call_tool("ifran_manage_subscribers", {"operation": "register", "ues": ["ghost"]})
         handle = (
-            await client.call_tool("manage_subscribers", {"operation": "register", "ues": ["sim_ue"]})
+            await client.call_tool("ifran_manage_subscribers", {"operation": "register", "ues": ["sim_ue"]})
         ).structured_content["action"]
         await until_ended(client, handle)
-        cots = await client.call_tool("manage_ues", {"operation": "connect"})
+        cots = await client.call_tool("ifran_manage_ues", {"operation": "connect"})
     assert unknown.is_error
     assert "Unknown UEs: ['ghost']" in unknown.content[0].text
     assert ("register_ues", {"ues": ["sim_ue"], "quiet": True}) in CALLS
     assert cots.is_error
-    assert "no COTS UEs" in cots.content[0].text
+    assert "No COTS UEs" in cots.content[0].text
 
 
 async def test_the_deployment_resource_hides_credentials(tools):
@@ -170,9 +185,9 @@ async def test_the_deployment_resource_hides_credentials(tools):
 
 async def test_tool_calls_are_rate_limited(tools):
     async with Client(build_server(tools, max_calls_per_minute=2)) as client:
-        await client.call_tool("get_status", {})
-        await client.call_tool("list_actions", {})
-        refused = await client.call_tool("get_status", {})
+        await client.call_tool("ifran_get_status", {})
+        await client.call_tool("ifran_get_actions", {})
+        refused = await client.call_tool("ifran_get_status", {})
     assert refused.is_error
     assert "Too many tool calls: at most 2 a minute" in refused.content[0].text
 
@@ -192,19 +207,24 @@ async def test_run_command_is_only_served_when_allowed(tools):
         allowed = {tool.name: tool for tool in (await client.list_tools()).tools}
     async with Client(build_server(tools, read_only=True, allow_commands=True)) as client:
         read_only = [tool.name for tool in (await client.list_tools()).tools]
-    assert "run_command" not in default
-    assert "run_command" not in read_only
-    assert allowed["run_command"].annotations.destructive_hint is True
+    assert "ifran_run_command" not in default
+    assert "ifran_run_command" not in read_only
+    assert allowed["ifran_run_command"].annotations.destructive_hint is True
 
 
 async def test_run_command_runs_as_an_action_and_keeps_the_end_of_the_output(tools, monkeypatch):
     monkeypatch.setattr(mcp_tools, "ProvisioningManagement", FakeMachines)
     async with Client(build_server(tools, allow_commands=True)) as client:
-        unknown = await client.call_tool("run_command", {"target": "nodes", "names": ["node9"], "command": ["ls"]})
-        empty = await client.call_tool("run_command", {"target": "nodes", "names": ["node1"], "command": []})
-        containerized = await client.call_tool("run_command", {"target": "ues", "names": ["sim_ue"], "command": ["ls"]})
+        unknown = await client.call_tool(
+            "ifran_run_command", {"target": "nodes", "names": ["node9"], "command": ["ls"]}
+        )
+        empty = await client.call_tool("ifran_run_command", {"target": "nodes", "names": ["node1"], "command": []})
+        containerized = await client.call_tool(
+            "ifran_run_command", {"target": "ues", "names": ["sim_ue"], "command": ["ls"]}
+        )
         started = await client.call_tool(
-            "run_command", {"target": "nodes", "names": ["node1", "node2"], "command": ["ip", "addr"], "sudo": True}
+            "ifran_run_command",
+            {"target": "nodes", "names": ["node1", "node2"], "command": ["ip", "addr"], "sudo": True},
         )
         ended = await until_ended(client, started.structured_content["action"])
     assert unknown.is_error
@@ -250,15 +270,15 @@ async def test_provision_and_unprovision_run_as_actions_on_known_machines(tools,
     monkeypatch.setattr(mcp_tools, "ProvisioningManagement", FakeProvisioner)
     async with Client(build_server(tools)) as client:
         listed = {tool.name: tool for tool in (await client.list_tools()).tools}
-        unknown = await client.call_tool("provision", {"operation": "provision", "resources": ["node9"]})
-        everything = await client.call_tool("unprovision", {"resources": []})
-        handle = (await client.call_tool("provision", {"operation": "reserve"})).structured_content["action"]
+        unknown = await client.call_tool("ifran_provision", {"operation": "provision", "resources": ["node9"]})
+        everything = await client.call_tool("ifran_unprovision", {"resources": []})
+        handle = (await client.call_tool("ifran_provision", {"operation": "reserve"})).structured_content["action"]
         await until_ended(client, handle)
-        handle = (await client.call_tool("unprovision", {"resources": ["node2"]})).structured_content["action"]
+        handle = (await client.call_tool("ifran_unprovision", {"resources": ["node2"]})).structured_content["action"]
         await until_ended(client, handle)
-        status = (await client.call_tool("get_status", {})).structured_content
-    assert listed["unprovision"].annotations.destructive_hint is True
-    assert listed["provision"].annotations.destructive_hint is False
+        status = (await client.call_tool("ifran_get_status", {})).structured_content
+    assert listed["ifran_unprovision"].annotations.destructive_hint is True
+    assert listed["ifran_provision"].annotations.destructive_hint is False
     assert unknown.is_error
     assert "Unknown provisionable resources: ['node9']" in unknown.content[0].text
     assert everything.is_error  # unprovision names its machines
@@ -275,7 +295,7 @@ class Monitoring:
 
     def __init__(self, ifran_file, record_file):
         self.ifran_file = ifran_file
-        self.actions = ActionRunner(record_file)
+        self.actions = ActionRunner("monitoring", record_file)
 
     def read_probes(self) -> Probes:
         """What the probes see, from IFRAN's deployment model file."""
@@ -296,7 +316,7 @@ class Monitoring:
 
 def monitoring_server(monitoring, **options):
     return serving.make_server(
-        "ifran",  # an installed package, for the version; NADOR passes "nador"
+        "ifran",  # an installed package, for the version and the tools' prefix; NADOR passes "nador"
         tools=[
             serving.Tool(monitoring.read_probes, "Probes", serving.READS),
             serving.Tool(monitoring.restart_probes, "Restart probes", serving.CHANGES),
@@ -313,13 +333,13 @@ async def test_another_server_built_with_the_toolkit_runs_alone_with_its_own_act
         names = [tool.name for tool in (await client.list_tools()).tools]
         resources = [str(resource.uri) for resource in (await client.list_resources()).resources]
         instructions = client.instructions
-        probes = (await client.call_tool("read_probes", {})).structured_content
-        handle = (await client.call_tool("restart_probes", {})).structured_content["action"]
+        probes = (await client.call_tool("ifran_read_probes", {})).structured_content
+        handle = (await client.call_tool("ifran_restart_probes", {})).structured_content["action"]
         for _ in range(100):
             if monitoring.actions.get(handle).state != "running":
                 break
             await asyncio.sleep(0.01)
-    assert names == ["read_probes", "restart_probes"]  # none of IFRAN's tools
+    assert names == ["ifran_read_probes", "ifran_restart_probes"]  # none of IFRAN's tools
     assert resources == ["monitoring://profile"]
     assert instructions.startswith("Monitoring only reads")
     assert probes == {"nodes": ["node1", "node2", "node3", "node4"]}
@@ -333,9 +353,9 @@ async def test_both_servers_run_at_once_and_the_second_reads_what_ifran_saved(to
     GATE.set()
     monitoring = Monitoring(tools.deployment_model_file, tmp_path / "monitoring_actions.jsonl")
     async with Client(build_server(tools)) as ifran, Client(monitoring_server(monitoring)) as nador:
-        handle = (await ifran.call_tool("deploy", {"layer": "core"})).structured_content["action"]
+        handle = (await ifran.call_tool("ifran_deploy", {"layer": "core"})).structured_content["action"]
         await until_ended(ifran, handle)
-        probes = await nador.call_tool("read_probes", {})
+        probes = await nador.call_tool("ifran_read_probes", {})
     assert not probes.is_error
     assert "is_installed: true" in tools.deployment_model_file.read_text()
 
@@ -344,12 +364,12 @@ async def test_read_only_leaves_out_the_tools_that_are_not_marked_read_only(tool
     monitoring = Monitoring(tools.deployment_model_file, tmp_path / "actions.jsonl")
     async with Client(monitoring_server(monitoring, read_only=True)) as client:
         names = [tool.name for tool in (await client.list_tools()).tools]
-    assert names == ["read_probes"]
+    assert names == ["ifran_read_probes"]
 
 
 async def test_two_tools_with_one_name_are_refused(tools):
     twice = [serving.Tool(tools.get_status, "Status", serving.READS)] * 2
-    with pytest.raises(ValueError, match="Two tools are named 'get_status'"):
+    with pytest.raises(ValueError, match="Two tools are named 'ifran_get_status'"):
         serving.make_server("ifran", tools=twice)
 
 
@@ -362,8 +382,8 @@ async def test_a_notebook_serves_over_http_on_this_machine_only(tools):
         assert tools.actions.lines() == "No action yet"
         async with Client(running.url) as client:
             names = [tool.name for tool in (await client.list_tools()).tools]
-            status = (await client.call_tool("get_status", {})).structured_content
-        assert "deploy" not in names
+            status = (await client.call_tool("ifran_get_status", {})).structured_content
+        assert "ifran_deploy" not in names
         assert status["master_node"] == "node1"
     finally:
         await running.stop()
@@ -374,16 +394,16 @@ async def test_configure_sets_validated_fields_of_components_that_are_not_instal
     tools.deployment_model.ran.components["gnb"].is_installed = False
     async with Client(build_server(tools)) as client:
         started = await client.call_tool(
-            "configure", {"layer": "ran", "components": {"gnb": {"extra_env_vars": {"CSI_LOGGING_ENABLED": "1"}}}}
+            "ifran_configure", {"layer": "ran", "components": {"gnb": {"extra_env_vars": {"CSI_LOGGING_ENABLED": "1"}}}}
         )
         ended = await until_ended(client, started.structured_content["action"])
-        unknown = await client.call_tool("configure", {"layer": "ran", "components": {"cu": {"image": {}}}})
-        field = await client.call_tool("configure", {"layer": "ran", "components": {"gnb": {"no_such_field": 1}}})
+        unknown = await client.call_tool("ifran_configure", {"layer": "ran", "components": {"cu": {"image": {}}}})
+        field = await client.call_tool("ifran_configure", {"layer": "ran", "components": {"gnb": {"no_such_field": 1}}})
         files = await client.call_tool(
-            "configure", {"layer": "ran", "components": {"gnb": {"custom_chart_path": "/no/such/chart"}}}
+            "ifran_configure", {"layer": "ran", "components": {"gnb": {"custom_chart_path": "/no/such/chart"}}}
         )
         tools.deployment_model.ran.components["gnb"].is_installed = True
-        installed = await client.call_tool("configure", {"layer": "ran", "components": {"gnb": {"start": True}}})
+        installed = await client.call_tool("ifran_configure", {"layer": "ran", "components": {"gnb": {"start": True}}})
     assert ended["state"] == "done"
     assert tools.deployment_model.ran.components["gnb"].extra_env_vars == {"CSI_LOGGING_ENABLED": "1"}
     assert "CSI_LOGGING_ENABLED" in tools.deployment_model_file.read_text()
@@ -394,11 +414,11 @@ async def test_configure_sets_validated_fields_of_components_that_are_not_instal
     assert files.is_error
     assert "/no/such/chart" in files.content[0].text
     assert installed.is_error
-    assert "remove the ran first" in installed.content[0].text
+    assert "ifran_remove(layer='ran') first" in installed.content[0].text
 
 
 async def test_a_short_change_runs_inline_and_is_recorded_like_an_action(tmp_path):
-    runner = ActionRunner(tmp_path / "record" / "actions.jsonl")
+    runner = ActionRunner("nador", tmp_path / "record" / "actions.jsonl")
 
     async def work():
         return {"before": "off", "after": "running"}
@@ -411,8 +431,102 @@ async def test_a_short_change_runs_inline_and_is_recorded_like_an_action(tmp_pat
         await runner.run("stop_metric", {"metric": "rtt"}, broken)
     assert done.state == "done"
     assert done.output == {"before": "off", "after": "running"}
-    assert [(a.tool, a.state, a.error) for a in runner.list().actions] == [
-        ("start_metric", "done", None),
-        ("stop_metric", "failed", "rtt is not deployed"),
+    assert [(a.tool, a.state, a.error) for a in runner.page().actions] == [
+        ("nador_stop_metric", "failed", "rtt is not deployed"),
+        ("nador_start_metric", "done", None),
     ]
     assert len(runner.record_file.read_text().splitlines()) == 4
+
+
+async def test_actions_are_listed_newest_first_in_pages(tmp_path):
+    runner = ActionRunner("nador", tmp_path / "actions.jsonl")
+
+    async def work():
+        return None
+
+    for number in range(serving.PAGE + 5):
+        await runner.run("start_metric", {"number": number}, work)
+    first = runner.page()
+    second = runner.page(cursor=first.next_cursor)
+    assert [a.arguments["number"] for a in first.actions][:2] == [serving.PAGE + 4, serving.PAGE + 3]
+    assert len(first.actions) == serving.PAGE
+    assert [a.arguments["number"] for a in second.actions] == [4, 3, 2, 1, 0]
+    assert second.next_cursor is None
+    assert runner.page(first.actions[0].action).actions == [first.actions[0]]
+
+
+class FakeRIC(BaseManagement):
+    async def deploy(self, **kwargs):
+        CALLS.append(("deploy ric", kwargs))
+        for component in self.deployment_model.ric.components.values():
+            component.is_installed = True
+
+
+class BrokenRIC(BaseManagement):
+    async def deploy(self, **kwargs):
+        CALLS.append(("deploy ric", kwargs))
+        raise RuntimeError("the RIC chart is missing")
+
+
+async def test_the_network_is_deployed_layer_after_layer_as_one_action(tools, monkeypatch):
+    GATE.set()
+    monkeypatch.setitem(mcp_tools.MANAGERS, "ric", FakeRIC)
+    tools.deployment_model.ran.components["gnb"].is_installed = False
+    async with Client(build_server(tools)) as client:
+        started = await client.call_tool("ifran_deploy", {"layer": "network"})
+        ended = await until_ended(client, started.structured_content["action"])
+        again = await client.call_tool("ifran_deploy", {"layer": "network"})
+    assert ended["state"] == "done"
+    assert ended["output"] == {"deploy": "core, ric, ran"}  # Kubernetes and the UEs are deployed already
+    assert [call[0] for call in CALLS] == ["deploy", "deploy ric", "deploy ran"]
+    assert tools.deployment_model.ran.components["gnb"].is_installed
+    assert all(component.is_installed for component in tools.deployment_model.core.components.values())
+    assert again.is_error
+    assert "Every layer is deployed already" in again.content[0].text
+
+
+async def test_deploying_the_network_stops_at_the_first_layer_that_fails_and_keeps_what_was_deployed(
+    tools, monkeypatch
+):
+    GATE.set()
+    monkeypatch.setitem(mcp_tools.MANAGERS, "ric", BrokenRIC)
+    tools.deployment_model.ran.components["gnb"].is_installed = False
+    async with Client(build_server(tools)) as client:
+        started = await client.call_tool("ifran_deploy", {"layer": "network"})
+        ended = await until_ended(client, started.structured_content["action"])
+    assert ended["state"] == "failed"
+    assert ended["error"] == "the RIC chart is missing"
+    assert [call[0] for call in CALLS] == ["deploy", "deploy ric"]  # not the RAN
+    assert "is_installed: true" in tools.deployment_model_file.read_text()  # the core, saved
+
+
+def remover(layer):
+    """A manager that removes one layer, in the deployment model only."""
+
+    class Remover(BaseManagement):
+        async def remove(self, **kwargs):
+            CALLS.append(f"remove {layer}")
+            if layer == "kubernetes":
+                for node in self.deployment_model.nodes.values():
+                    node.k8s_status = "configured"
+            else:
+                for component in components_of(self.deployment_model, layer):
+                    component.is_installed = False
+
+    return Remover
+
+
+def components_of(model, layer):
+    return model.ues.values() if layer == "ues" else getattr(model, layer).components.values()
+
+
+async def test_the_network_is_removed_in_the_reverse_order(tools, monkeypatch):
+    for layer in mcp_tools.LAYERS:
+        monkeypatch.setitem(mcp_tools.MANAGERS, layer, remover(layer))
+    async with Client(build_server(tools)) as client:
+        started = await client.call_tool("ifran_remove", {"layer": "network"})
+        ended = await until_ended(client, started.structured_content["action"])
+        again = await client.call_tool("ifran_remove", {"layer": "network"})
+    assert ended["output"] == {"remove": "ues, ran, kubernetes"}  # the core and the RIC are not installed
+    assert CALLS == ["remove ues", "remove ran", "remove kubernetes"]
+    assert "Every layer is removed already" in again.content[0].text

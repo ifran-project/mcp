@@ -2,8 +2,7 @@
 
 NADOR's MCP server lets an AI agent (Claude Code, Claude Desktop or any client of the
 [Model Context Protocol](https://modelcontextprotocol.io)) read the monitoring of a deployment and record
-experiments: metrics, logs, UEs, probes, handovers, iperf3 tests and experiment runs, each as a tool with bounded
-answers.
+experiments: metrics, logs, UEs, handovers, iperf3 tests and experiment runs, with bounded answers.
 NADOR does not change the 5G network itself: deploying or reconfiguring the core and the RAN is IFRAN's part, through
 IFRAN's own MCP server (`ifran-mcp`). The two servers run side by side, and each works alone; see
 [With IFRAN's server](#with-ifrans-server).
@@ -75,29 +74,29 @@ The server has no authentication, so it only listens on this machine (a loopback
 Resources give the context: `nador://network` (core and RAN components, nodes, UEs; no credentials),
 `nador://profile` (the deployed monitoring profile) and `nador://metrics` (the metric catalog).
 
+Each tool's name starts with `nador_`, so an agent connected to IFRAN's server too tells them apart. Each tool does
+one thing an agent wants, not one step of NADOR's Python API: 14 tools.
+
 Tools that only read:
 
 | Tool | What it returns |
 | --- | --- |
-| `list_metrics` | the catalog metrics and their PromQL, filtered by name |
-| `query_metric` | one catalog metric over the last minutes (at most 60), at most 120 points per series |
-| `check_metrics` | the scrape targets that fail, and which metrics have data |
-| `search_logs` | the last log lines (at most 500) of pods, filtered by namespace, pod, container and text; `quiet_layers` leaves out RAN log layers below `keep_from`, as an experiment run's `loki_drop` does ([Logs](https://nador.readthedocs.io/en/latest/guide/logs.html)) |
-| `get_ue_context` | the UEs of the UE mapper (IMSI, IP, slice, tunnels) and their RNTI in the RAN |
-| `get_probe_status` | each metric of the profile: running, and whether it can be started or stopped |
-| `get_ran_settings` | the settings `ran_kpis` and `csi` need in the RAN, for IFRAN's `configure` (see below) |
-| `watch_handover`, `get_handover_report` | the step-by-step report of an F1 handover ([Handover report](https://nador.readthedocs.io/en/latest/guide/handover.html)): `watch_handover` returns a `watch` handle for the report |
-| `list_runs`, `read_run` | the experiment runs: outcome, warnings (caveats about the collected data, such as an OAI pod with several cells), timeline, collection errors, iperf results, files |
-| `get_action`, `list_actions` | an action started by a tool below, and what the tools changed (see below) |
+| `nador_check_monitoring` | each metric of the profile (running, and whether it can be stopped and started), the scrape targets that fail, and which catalog metrics have data: where to start |
+| `nador_query_metric` | one catalog metric over the last minutes (at most 60), at most 120 points per series |
+| `nador_search_logs` | the last log lines of pods, in pages of at most 500, filtered by namespace, pod, container and text; `quiet_layers` leaves out RAN log layers below `keep_from`, as an experiment run's `loki_drop` does ([Logs](https://nador.readthedocs.io/en/latest/guide/logs.html)) |
+| `nador_get_ue_context` | the UEs of the UE mapper (IMSI, IP, slice, tunnels) and their RNTI in the RAN |
+| `nador_watch_handover`, `nador_get_handover_report` | the step-by-step report of an F1 handover ([Handover report](https://nador.readthedocs.io/en/latest/guide/handover.html)): `nador_watch_handover` returns a `watch` handle for the report |
+| `nador_list_runs`, `nador_read_run` | the experiment runs, in pages: outcome, warnings (caveats about the collected data, such as an OAI pod with several cells), timeline, collection errors, iperf results, files |
+| `nador_get_actions` | an action started by a tool below, or what the tools changed, newest first, in pages (see below) |
 
 Tools that change something, marked as such for the client and left out by `--read-only`:
 
 | Tool | What it does |
 | --- | --- |
-| `start_metric`, `stop_metric` | start, stop or rescope a probe metric (rtt, throughput, host probes...) without reinstalling |
-| `deploy_metric`, `remove_metric` | deploy a metric with its options, or undeploy it, on the running monitoring (Helm releases are installed, upgraded or uninstalled), in the background: they return an `action` handle for `get_action` |
-| `setup_traffic`, `run_traffic` | install iperf3 on a server node and the UEs (`setup_traffic` returns a `traffic` handle), then run a test from a UE (at most 120 s), saved in an experiment if one is given |
-| `start_experiment`, `start_section`, `end_section`, `finish_experiment` | record an experiment run and collect its evidence ([Experiments](https://nador.readthedocs.io/en/latest/guide/experiments.html)); `start_experiment` returns an `experiment` handle that the others take, one experiment at a time |
+| `nador_set_metric` | make a metric run, with its scope (UEs, slices, gNB/UPF), or stop it: a deployed probe metric is switched without reinstalling; a metric not deployed yet, or given `options`, is deployed on the running monitoring (Helm releases), in the background, with an `action` handle for `nador_get_actions` |
+| `nador_remove_metric` | undeploy a metric (Helm releases nothing else needs are uninstalled), in the background |
+| `nador_start_experiment`, `nador_finish_experiment` | record an experiment run and collect its evidence ([Experiments](https://nador.readthedocs.io/en/latest/guide/experiments.html)); `nador_start_experiment` returns an `experiment` handle, one experiment at a time |
+| `nador_run_traffic` | run an iperf3 test from a UE to a server node (at most 120 s); iperf3 is installed and the UE's address found the first time, then reused; with an `experiment`, the test is a section of the run and its report is saved there |
 
 `query_metric` only reads catalog metrics, not arbitrary PromQL, and every answer says what it was computed from
 (query, selector, time range), so an agent's conclusion can be checked.
@@ -108,17 +107,18 @@ Tools that change something, marked as such for the client and left out by `--re
   500 log lines, iperf3 tests of at most 120 s...) and a description of each parameter, so the model sees them before
   calling; a call outside them is refused. Each tool has an `outputSchema`, and its answer is the matching
   `structuredContent`, with the same JSON as text for older clients.
-- **Errors the agent can fix are tool errors.** An unknown metric, a closed section or an unreachable Prometheus comes
-  back as a tool result with `isError` and a message that says what to do; an unexpected failure gives only the
+- **Errors the agent can fix are tool errors.** An unknown metric, a metric that needs RAN settings or an unreachable
+  Prometheus comes back as a tool result with `isError` and a message that says what to do; an unexpected failure gives only the
   tool's name, the details staying in the server's log.
-- **No hidden state between calls.** An experiment, a watched handover and an iperf3 setup are kept under a handle
-  that a tool returns and the next calls take (`experiment`, `watch`, `traffic`). Handles last until the server
-  stops.
-- **Long work runs in the background.** `deploy_metric` and `remove_metric` reinstall Helm releases, which takes
-  minutes: they return an `action` handle at once, and `get_action` tells when it is done or failed. One action runs
-  at a time.
+- **No hidden state between calls.** An experiment and a watched handover are kept under a handle that a tool returns
+  and the next calls take (`experiment`, `watch`). Handles last until the server stops.
+- **Long work runs in the background.** Deploying or removing a metric reinstalls Helm releases, which takes minutes:
+  `nador_set_metric` and `nador_remove_metric` then return an `action` handle at once, and `nador_get_actions` tells
+  when it is done or failed. One action runs at a time.
+- **Long answers come in pages.** Log lines, actions and runs: an answer's `next_cursor`, passed back as `cursor`,
+  gives the next page (older lines, older actions, older runs).
 - **Each tool says what it may do.** Every tool has a title and annotations: read only, or changes something, and
-  whether that is destructive (`remove_metric`) or can be repeated safely. Clients treat them as hints.
+  whether that is destructive (`nador_remove_metric`) or can be repeated safely. Clients treat them as hints.
 - **Calls are rate-limited**: at most 60 tool calls a minute; a call over the limit is refused with the time to wait.
 - **The tools are listed in a fixed order** (`nador_tools` in `nador_mcp/server.py`).
 
@@ -133,13 +133,13 @@ which arguments, its outcome and, for a metric, its state before and after. A ca
 unknown metric, a metric that is not deployed) is an error and changes nothing. The record is:
 
 - `nador_actions.jsonl` in the runs folder, one JSON line when an action starts and one when it ends;
-- the `list_actions` and `get_action` tools, for the agent itself;
+- the `nador_get_actions` tool, for the agent itself;
 - `tools.actions.lines()` in the notebook that runs `serve`:
 
 ```text
-12:04:31 deploy_metric {'metric': 'rtt', 'options': {...}}: done in 41.2 s
-12:05:10 run_traffic {'traffic': 'traffic-3f9a1c2b', 'client': 'sim_ue', ...}: done in 10.6 s
-12:06:02 stop_metric {'metric': 'rtt'}: done in 1.4 s
+12:04:31 nador_set_metric {'metric': 'rtt', 'running': True, 'options': {...}, ...}: done in 41.2 s
+12:05:10 nador_run_traffic {'client': 'sim_ue', 'direction': 'downlink', ...}: done in 10.6 s
+12:06:02 nador_set_metric {'metric': 'rtt', 'running': False, ...}: done in 1.4 s
 ```
 
 ## With IFRAN's server
@@ -164,21 +164,22 @@ network as IFRAN left it. NADOR never writes it.
 deployed: fields of IFRAN's deployment model (`advanced_config`, `image`, `extra_env_vars`, `custom_chart_path`,
 `custom_rendered_files`). NADOR says which; IFRAN applies them:
 
-1. `get_ran_settings` (NADOR), with the metric and its options, gives the fields to set for each RAN component, and
-   what only you can fix (OCUDU log settings, a RAN already deployed without them).
-2. `configure` (IFRAN), with `layer: ran` and these components, checks the fields against IFRAN's models and keeps
-   them. The RAN must not be installed: remove it with IFRAN first.
-3. `deploy` (IFRAN), with `layer: ran`, deploys the RAN with them.
-4. `deploy_metric` (NADOR) then deploys the metric. Before step 2, it refuses with these steps.
+1. `nador_set_metric`, with the metric and its options, refuses it while IFRAN's file lacks them, and its message is
+   the exact `ifran_configure` call to make: for each RAN component, the fields to set. What only you can fix (OCUDU
+   log settings, a RAN already deployed without them) is said instead.
+2. `ifran_configure`, with these arguments, checks the fields against IFRAN's models and keeps them. The RAN must not
+   be installed: `ifran_remove(layer="ran")` first.
+3. `ifran_deploy(layer="ran")` deploys the RAN with them.
+4. `nador_set_metric` again then deploys the metric.
 
 In a notebook, `configure_ran_monitoring` does steps 1 and 2 at once, before `ran.deploy()`.
 
 ## Limits
 
-- `nador-mcp` does not rewrite the saved monitoring model: after `deploy_metric`, `remove_metric`, `start_metric`
-  or `stop_metric`, the cluster and the saved file differ. With `serve`, the tools change the notebook's own
+- `nador-mcp` does not rewrite the saved monitoring model: after `nador_set_metric` or `nador_remove_metric`, the
+  cluster and the saved file differ. With `serve`, the tools change the notebook's own
   `monitoring`, which you can save as usual.
 - For `csi`, the settings point to chart and template files of NADOR's installed package: IFRAN's server must run on
-  the same machine, which `configure` checks.
+  the same machine, which `ifran_configure` checks.
 - The server has no authentication: `serve` only listens on a loopback address, and `nador-mcp` talks only to the
   client that started it (stdio).

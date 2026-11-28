@@ -33,14 +33,16 @@ from nador_mcp.tools import NadorTools
 INSTRUCTIONS = """\
 NADOR monitors a 5G network deployed by IFRAN (core, RAN, UEs). It never changes the network: IFRAN's MCP server
 deploys and changes it. Read the nador://network and nador://profile resources first.
-Metrics: list_metrics names them, query_metric reads one, check_metrics tells which have data.
-search_logs reads the pods' logs; get_ue_context maps the UEs (IMSI, IP, slice, RNTI).
-Handover: watch_handover before triggering it, then get_handover_report with the watch it returned.
-Experiments: start_experiment returns an experiment handle for start_section, end_section, run_traffic and
-finish_experiment; setup_traffic returns a traffic handle for run_traffic (iperf3 from the UEs).
-deploy_metric and remove_metric run in the background and return an action handle: check it with get_action.
-list_actions lists what the tools changed. ran_kpis and csi need settings in the RAN: get_ran_settings says which;
-apply them with IFRAN's configure (layer ran) before IFRAN deploys the RAN.
+Start with nador_check_monitoring: the metrics of the profile, the failing scrape targets, and which catalog metrics
+have data. nador_query_metric reads one; nador_search_logs reads the pods' logs; nador_get_ue_context maps the UEs
+(IMSI, IP, slice, RNTI).
+nador_set_metric makes a metric run (deploying it if needed) or stops it; deploying runs in the background and
+returns an action handle: check it with nador_get_actions(action=...). ran_kpis and csi need settings in the RAN:
+nador_set_metric refuses them with the exact ifran_configure call to make before IFRAN deploys the RAN.
+Handover: nador_watch_handover before triggering it, then nador_get_handover_report with the watch it returned.
+Experiments: nador_start_experiment returns a handle; pass it to nador_run_traffic (iperf3 from the UEs, recorded as
+a section), then nador_finish_experiment collects the evidence. nador_read_run reads a run.
+Long answers (log lines, actions, runs) come in pages: pass next_cursor back as cursor for the next one.
 """
 
 # A tool that records something (an iperf3 test, an experiment): it changes nothing that exists, and repeating it
@@ -49,30 +51,21 @@ RECORDS = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempote
 
 
 def nador_tools(tools: NadorTools) -> list[Tool]:
-    """NADOR's tools, in the order they are listed."""
+    """NADOR's tools, in the order they are listed (served as ``nador_<name>``)."""
     return [
-        Tool(tools.list_metrics, "List the metrics", READS),
+        Tool(tools.check_monitoring, "Check the monitoring", READS),
         Tool(tools.query_metric, "Read a metric", READS),
-        Tool(tools.check_metrics, "Check the metrics", READS),
         Tool(tools.search_logs, "Search the logs", READS),
         Tool(tools.get_ue_context, "Get the UEs", READS),
-        Tool(tools.get_probe_status, "Get the probes", READS),
-        Tool(tools.get_ran_settings, "Get the RAN settings monitoring needs", READS),
         Tool(tools.watch_handover, "Watch a handover", READS),
         Tool(tools.get_handover_report, "Get a handover report", READS),
         Tool(tools.list_runs, "List the experiment runs", READS),
         Tool(tools.read_run, "Read an experiment run", READS),
-        Tool(tools.get_action, "Action state", READS),
-        Tool(tools.list_actions, "List what the tools changed", READS),
-        Tool(tools.start_metric, "Start a metric", CHANGES),
-        Tool(tools.stop_metric, "Stop a metric", CHANGES),
-        Tool(tools.deploy_metric, "Deploy a metric", CHANGES),
+        Tool(tools.get_actions, "What the tools changed", READS),
+        Tool(tools.set_metric, "Run or stop a metric", CHANGES),
         Tool(tools.remove_metric, "Remove a metric", REMOVES),
-        Tool(tools.setup_traffic, "Set up iperf3", CHANGES),
-        Tool(tools.run_traffic, "Run an iperf3 test", RECORDS),
         Tool(tools.start_experiment, "Start an experiment", RECORDS),
-        Tool(tools.start_section, "Start a section", RECORDS),
-        Tool(tools.end_section, "End a section", RECORDS),
+        Tool(tools.run_traffic, "Run an iperf3 test", RECORDS),
         Tool(tools.finish_experiment, "Finish an experiment", RECORDS),
     ]
 
@@ -90,9 +83,9 @@ def build_server(
         """The monitoring profile as deployed: metrics, targets, images (no chart values)."""
         return yaml.safe_dump(tools.profile(), sort_keys=False)
 
-    def metrics() -> dict[str, Any]:
-        """The metrics query_metric can read, with their PromQL."""
-        return tools.list_metrics().model_dump()
+    def metrics() -> dict[str, str]:
+        """The catalog metrics nador_query_metric can read, with their PromQL."""
+        return tools.catalog
 
     return make_server(
         "nador",

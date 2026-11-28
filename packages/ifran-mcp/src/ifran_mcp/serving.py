@@ -1,7 +1,8 @@
 """What any MCP server built on IFRAN needs: tool and resource declarations, the rate limit, and serving.
 
 IFRAN's server uses it (``server.py``), and so can the server of a library built on IFRAN, such as NADOR: each
-library runs its own server, with its own tools, and both follow the same conventions.
+library runs its own server, with its own tools, and both follow the same conventions. Each tool's name starts with
+its server's (``ifran_deploy``, ``nador_query_metric``), so an agent connected to both tells them apart.
 
 ```python
 server = make_server("nador", tools=[Tool(tools.query_metric, "Query a metric", READS)], instructions="...")
@@ -19,11 +20,13 @@ from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from importlib.metadata import version
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import Field
 
 # What a tool may do, for the client: only read, change something, or change something in a way that is hard to undo.
 READS = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
@@ -32,11 +35,29 @@ REMOVES = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempoten
 RUNS = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False)
 MAX_CALLS_PER_MINUTE = 60
 MINUTE = 60.0
+PAGE = 20  # items of a page of a list (actions, runs)
+
+# A page's cursor, as the previous page gave it (``next_cursor``).
+Cursor = Annotated[str | None, Field(description="next_cursor of the previous page; the first page when not given")]
+
+
+def page_start(cursor: str | None) -> int:
+    """Where the page of ``cursor`` starts: 0 for the first page, else the offset the previous page gave."""
+    if cursor is None:
+        return 0
+    if not cursor.isdigit():
+        raise ToolError(f"Invalid cursor {cursor!r}: pass back the next_cursor of the previous page")
+    return int(cursor)
+
+
+def next_cursor(start: int, size: int, total: int) -> str | None:
+    """The cursor of the page after the one of ``size`` items from ``start``, or None after the last page."""
+    return str(start + size) if start + size < total else None
 
 
 @dataclass(frozen=True)
 class Tool:
-    """A tool of a server: the function that runs it (its name is the tool's name), its title, what it may do."""
+    """A tool of a server: the function that runs it (and names it, after the server), its title, what it may do."""
 
     function: Callable[..., Any]
     title: str
@@ -85,8 +106,9 @@ def make_server(  # noqa: PLR0913 - the parts of a server
 ) -> MCPServer:
     """An MCP server with these tools, listed in this order, and these resources.
 
-    ``name`` is the installed package the server belongs to (it gives the version). With ``read_only``, the tools not
-    marked read only are left out. Two tools with one name are refused.
+    ``name`` is the installed package the server belongs to (it gives the version) and starts each tool's name
+    (``ifran`` serves ``get_status`` as ``ifran_get_status``). With ``read_only``, the tools not marked read only are
+    left out. Two tools with one name are refused.
     """
     server = MCPServer(
         name,
@@ -101,12 +123,15 @@ def make_server(  # noqa: PLR0913 - the parts of a server
         )
     names: set[str] = set()
     for tool in tools:
-        if tool.function.__name__ in names:
-            raise ValueError(f"Two tools are named {tool.function.__name__!r}")
-        names.add(tool.function.__name__)
+        tool_name = f"{name}_{tool.function.__name__}"
+        if tool_name in names:
+            raise ValueError(f"Two tools are named {tool_name!r}")
+        names.add(tool_name)
         if read_only and not tool.annotations.read_only_hint:
             continue
-        server.add_tool(tool.function, title=tool.title, annotations=tool.annotations, structured_output=True)
+        server.add_tool(
+            tool.function, name=tool_name, title=tool.title, annotations=tool.annotations, structured_output=True
+        )
     return server
 
 

@@ -22,9 +22,9 @@ async def test_the_command_serves_a_saved_deployment_on_stdio(tmp_path):
     arguments = ["-c", command, "--metamodel", str(metamodel), "--model", str(model), "--runs", str(tmp_path)]
     async with Client(StdioServerParameters(command=sys.executable, args=arguments)) as client:
         tools = {tool.name for tool in (await client.list_tools()).tools}
-        status = await client.call_tool("get_probe_status", {})
-    assert {"query_metric", "get_handover_report", "start_experiment"} <= tools
-    assert [metric["metric"] for metric in json.loads(status.content[0].text)["metrics"]] == ["rtt"]
+        deployed = yaml.safe_load((await client.read_resource("nador://profile")).contents[0].text)
+    assert {"nador_query_metric", "nador_get_handover_report", "nador_start_experiment"} <= tools
+    assert deployed["metrics"]["e2e"]["rtt"]
 
 
 @pytest.mark.integration
@@ -36,9 +36,9 @@ async def test_a_notebook_serves_its_live_deployment_over_http(tmp_path):
         assert tools.actions.lines() == "No action yet"
         async with Client(running.url) as client:
             tools = {tool.name for tool in (await client.list_tools()).tools}
-            status = await client.call_tool("get_probe_status", {})
-        assert "start_experiment" not in tools
-        assert json.loads(status.content[0].text)["metrics"][0]["metric"] == "rtt"
+            actions = await client.call_tool("nador_get_actions", {})
+        assert "nador_start_experiment" not in tools
+        assert json.loads(actions.content[0].text) == {"actions": [], "next_cursor": None}
     finally:
         await running.stop()
     assert not running.running

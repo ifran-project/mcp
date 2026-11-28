@@ -1,7 +1,7 @@
 """Actions: work that takes minutes, started by a tool and followed with a handle.
 
 A tool that starts an action returns at once an ``Action`` with its handle; the agent then checks it with
-``get_action`` until it is done or failed. A short change (seconds) can instead run inline with ``run``: it is
+``<server>_get_actions`` until it is done or failed. A short change (seconds) can instead run inline with ``run``: it is
 recorded the same way. One action runs at a time, and each one is recorded in a JSON-lines file (one line when it
 starts, one when it ends), so a person can see what an agent did.
 
@@ -20,15 +20,17 @@ from typing import Any
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ifran_mcp.results import Action, ActionList
+from ifran_mcp.serving import PAGE, next_cursor, page_start
 
 # What an action runs: it may return what it reports, such as what a command printed on each machine.
 Work = Callable[[], Awaitable[dict[str, str] | None]]
 
 
 class ActionRunner:
-    """Runs actions in the background, one at a time, and records them in ``record_file``."""
+    """Runs the actions of the ``server`` (``ifran``, ``nador``), one at a time, and records them in ``record_file``."""
 
-    def __init__(self, record_file: str | Path) -> None:
+    def __init__(self, server: str, record_file: str | Path) -> None:
+        self.server = server
         self.record_file = Path(record_file)
         self.actions: dict[str, Action] = {}
         self._tasks: set[asyncio.Task] = set()
@@ -37,9 +39,7 @@ class ActionRunner:
         self, tool: str, arguments: dict[str, Any], work: Work, *, when_done: Callable[[], None] | None = None
     ) -> Action:
         """Start ``work`` in the background and return its handle; ``when_done`` runs after it, even if it failed."""
-        running = self.running()
-        if running:
-            raise ToolError(f"{running.action} ({running.tool}) is still running; get_action tells when it ends")
+        self._refuse_if_running()
         action = self._new(tool, arguments)
         task = asyncio.create_task(self._run(action, work, when_done))
         self._tasks.add(task)  # keep a reference until it ends
@@ -48,9 +48,7 @@ class ActionRunner:
 
     async def run(self, tool: str, arguments: dict[str, Any], work: Work) -> Action:
         """Run ``work`` now, for a short change, recorded as an action; a failure is recorded, then raised again."""
-        running = self.running()
-        if running:
-            raise ToolError(f"{running.action} ({running.tool}) is still running; get_action tells when it ends")
+        self._refuse_if_running()
         action = self._new(tool, arguments)
         start = time.monotonic()
         try:
@@ -68,12 +66,16 @@ class ActionRunner:
     def get(self, handle: str) -> Action:
         """The action of ``handle``."""
         if handle not in self.actions:
-            raise ToolError(f"Unknown action {handle!r}: list_actions gives the actions of this session")
+            raise ToolError(f"Unknown action {handle!r}: {self.server}_get_actions without action lists them")
         return self.actions[handle]
 
-    def list(self) -> ActionList:
-        """The actions started since the server started, oldest first."""
-        return ActionList(actions=list(self.actions.values()))
+    def page(self, handle: str | None = None, cursor: str | None = None) -> ActionList:
+        """The action of ``handle``, or a page of the actions, newest first."""
+        if handle is not None:
+            return ActionList(actions=[self.get(handle)])
+        newest = list(reversed(self.actions.values()))
+        start = page_start(cursor)
+        return ActionList(actions=newest[start : start + PAGE], next_cursor=next_cursor(start, PAGE, len(newest)))
 
     def running(self) -> Action | None:
         """The action being run, if any."""
@@ -89,11 +91,18 @@ class ActionRunner:
             lines.append(f"{line}: {action.error}" if action.error else line)
         return "\n".join(lines) or "No action yet"
 
+    def _refuse_if_running(self) -> None:
+        running = self.running()
+        if running:
+            raise ToolError(
+                f"{running.action} ({running.tool}) is still running: {self.server}_get_actions tells when it ends"
+            )
+
     def _new(self, tool: str, arguments: dict[str, Any]) -> Action:
-        """A new running action, kept and recorded."""
+        """A new running action of the tool ``tool`` (named without the server's prefix), kept and recorded."""
         action = Action(
             action=f"action-{secrets.token_hex(4)}",
-            tool=tool,
+            tool=f"{self.server}_{tool}",
             arguments=arguments,
             state="running",
             started=datetime.now(UTC).isoformat(timespec="seconds"),
@@ -107,7 +116,7 @@ class ActionRunner:
         try:
             action.output = await work()
             action.state = "done"
-        except Exception as exc:  # the failure is the action's outcome, read with get_action
+        except Exception as exc:  # the failure is the action's outcome, read with get_actions
             action.state = "failed"
             action.error = str(exc) or type(exc).__name__
         except asyncio.CancelledError:
