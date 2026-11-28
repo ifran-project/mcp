@@ -39,12 +39,13 @@ jobs:
           name: dist
           path: dist/
 
-  # Trusted publishing: no token, PyPI trusts this workflow and the `pypi` environment for each package.
+  # Trusted publishing: no token. PyPI trusts this workflow with one environment per package, pypi-ifran-mcp or
+  # pypi-nador-mcp: PyPI refuses one publisher configuration for two projects that do not exist yet.
   publish:
     needs: build
     runs-on: ubuntu-latest
     environment:
-      name: pypi
+      name: pypi-${{ needs.build.outputs.package }}
       url: https://pypi.org/p/${{ needs.build.outputs.package }}
     permissions:
       id-token: write

@@ -10,4 +10,5 @@ Contributions are welcome. Keep each change focused, simple and consistent with 
 - **Boundaries.** `ifran-mcp` never imports NADOR. `nador-mcp` never changes the network: what it needs from IFRAN, it
   asks for through the agent (see `get_ran_settings`).
 - **Releases.** Each package is released on its own, from `main`, with a tag `ifran-mcp-v<version>` or
-  `nador-mcp-v<version>` matching the version in its `pyproject.toml`; CI publishes it to PyPI.
+  `nador-mcp-v<version>` matching the version in its `pyproject.toml`; CI publishes it to PyPI, through the GitHub
+  environment `pypi-ifran-mcp` or `pypi-nador-mcp` that PyPI's trusted publisher of that package names.
