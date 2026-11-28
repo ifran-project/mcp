@@ -103,7 +103,7 @@ Tools that change something, marked as such for the client and left out by `--re
 | --- | --- |
 | `nador_set_metric` | make a metric run, with its scope (UEs, slices, gNB/UPF), or stop it: a deployed probe metric is switched without reinstalling; a metric not deployed yet, or given `options`, is deployed on the running monitoring (Helm releases), in the background, with an `action` handle for `nador_get_actions` |
 | `nador_remove_metric` | undeploy a metric (Helm releases nothing else needs are uninstalled), in the background |
-| `nador_start_experiment`, `nador_finish_experiment` | record an experiment run and collect its evidence ([Experiments](https://nador.readthedocs.io/en/latest/guide/experiments.html)); `nador_start_experiment` returns an `experiment` handle, one experiment at a time |
+| `nador_start_experiment`, `nador_finish_experiment` | record an experiment run and collect its evidence ([Experiments](https://nador.readthedocs.io/en/latest/guide/experiments.html)); `nador_start_experiment` returns an `experiment` handle, one experiment at a time; with `all_metrics`, the run also records every RAN, core and probe metric of NADOR's metric registry |
 | `nador_run_traffic` | run an iperf3 test from a UE to a server node (at most 120 s); iperf3 is installed and the UE's address found the first time, then reused; with an `experiment`, the test is a section of the run and its report is saved there |
 | `nador_mark_section` | mark where a named part of an experiment starts (a handover, a load level); it ends at the next mark, or when the experiment ends |
 

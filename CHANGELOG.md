@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- `nador-mcp`: `nador_start_experiment(all_metrics=True)` records every RAN, core and probe metric of NADOR's metric
+  registry in the run, so the analysis tools see them all, not only the named queries.
 - `nador-mcp`: `nador_get_timeline`, `nador_find_shifts`, `nador_get_around`, `nador_summarize` and
   `nador_compare_windows` analyse a recorded run with NADOR's `nador.analysis`, assuming nothing about what its
   sections mean: where each series changes, what happened around a moment, and any window, alone or against another.

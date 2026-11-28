@@ -714,3 +714,14 @@ async def test_an_unknown_run_or_window_is_a_tool_error_that_says_what_exists(tm
     assert "['baseline', 'traffic']" in window.content[0].text
     assert [p.name for p in prompts] == ["analyze_run"]
     assert "do not assume a baseline" in prompt.messages[0].content.text
+
+
+async def test_an_experiment_can_record_every_metric_of_the_registry(tmp_path, http, monkeypatch):
+    http.routes["/api/v1/query_range"] = lambda q: matrix(({}, [(float(q["start"]), "1")]))
+    monkeypatch.setattr(collectors, "prometheus_connection", through(http.url))
+    server = nador(runs=tmp_path, run_options={"collect_setup": False, "collect_ue_context": False})
+    experiment = (await call(server, "start_experiment", name="all", all_metrics=True))["experiment"]
+    await call(server, "mark_section", experiment=experiment, name="work")
+    await call(server, "finish_experiment", experiment=experiment)
+    summary = json.loads((tmp_path / experiment / "prometheus_export_summary.json").read_text())
+    assert {"registry_ran", "registry_core", "registry_user_plane"} <= {query["name"] for query in summary["queries"]}

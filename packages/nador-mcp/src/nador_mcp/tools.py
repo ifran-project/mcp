@@ -645,25 +645,34 @@ class NadorTools:
     # --- experiments -----------------------------------------------------------------------------------------------
 
     async def start_experiment(
-        self, name: Annotated[str, Field(min_length=1, max_length=80, description="Name of the experiment")]
+        self,
+        name: Annotated[str, Field(min_length=1, max_length=80, description="Name of the experiment")],
+        all_metrics: Annotated[
+            bool,
+            Field(
+                description="Also record every RAN, core and probe metric NADOR's registry lists, not only its "
+                "named queries: a larger run that the analysis tools see in full"
+            ),
+        ] = False,
     ) -> results.ExperimentStarted:
         """Start recording an experiment run: setup snapshot, UE context and, at the end, metrics and logs.
 
         One experiment is recorded at a time: pass its handle to nador_run_traffic and nador_mark_section, and end it
-        with nador_finish_experiment.
+        with nador_finish_experiment. With all_metrics, the run records every metric of NADOR's metric registry.
         """
         if self._experiments:
             (recording,) = self._experiments
             raise ToolError(f"The experiment {recording!r} is still recording: nador_finish_experiment first")
         directory = self.runs / f"{time.strftime('%Y%m%d-%H%M%S')}-{safe_name(name)}"
-        run = ExperimentRun(directory, name=name, monitoring=self.monitoring, **self.run_options)
+        options: dict[str, Any] = {**self.run_options, **({"record_registry_metrics": True} if all_metrics else {})}
+        run = ExperimentRun(directory, name=name, monitoring=self.monitoring, **options)
 
         async def work() -> dict[str, str]:
             await run.__aenter__()
             self._experiments[directory.name] = Experiment(run)
             return {"experiment": directory.name}
 
-        await self._now("start_experiment", {"name": name}, work)
+        await self._now("start_experiment", {"name": name, "all_metrics": all_metrics}, work)
         return results.ExperimentStarted(experiment=directory.name, directory=str(directory))
 
     async def mark_section(
