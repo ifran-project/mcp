@@ -21,7 +21,8 @@ from nador_mcp import tools as mcp_tools
 
 SESSION = {"rtt": options("rtt")}
 WRITE_TOOLS = {
-    f"nador_{name}" for name in ("set_metric", "remove_metric", "start_experiment", "run_traffic", "finish_experiment")
+    f"nador_{name}"
+    for name in ("set_metric", "remove_metric", "start_experiment", "run_traffic", "mark_section", "finish_experiment")
 }
 TARGETS = {"status": "success", "data": {"activeTargets": []}}
 
@@ -70,7 +71,7 @@ async def test_every_tool_declares_its_title_inputs_and_outputs_in_a_fixed_order
         tools = (await client.list_tools()).tools
     expected = [f"nador_{t.function.__name__}" for t in mcp_server.nador_tools(NadorTools(manager(profile())))]
     assert [tool.name for tool in tools] == expected
-    assert len(tools) == 14
+    assert len(tools) == 15
     assert all(tool.title and tool.description and tool.output_schema for tool in tools)
     minutes = next(tool for tool in tools if tool.name == "nador_query_metric").input_schema["properties"]["minutes"]
     assert (minutes["minimum"], minutes["maximum"]) == (1, 60)  # the model sees the limits before calling
@@ -305,10 +306,20 @@ async def test_the_metrics_of_the_profile_are_checked_and_switched_without_reins
     assert status["rtt"] == {"metric": "rtt", "profile_path": "metrics.e2e.rtt", "running": True, "switchable": True}
     assert status["ngap"]["switchable"] is False
     ansible.clear()
-    stopped = await call(server, "set_metric", metric="rtt", running=False)
+    check = await call(server, "set_metric", metric="rtt", running=False, check_only=True)
+    assert check == {
+        "metric": "rtt",
+        "plan": "stop it at once",
+        "action": None,
+        "ifran_configure": None,
+        "problems": [],
+    }
+    assert ansible.controller_settings() == []  # only checked
+    stopped = (await call(server, "set_metric", metric="rtt", running=False))["action"]
     assert (stopped["state"], stopped["output"]) == ("done", {"before": "running", "after": "deployed, stopped"})
     started = await call(server, "set_metric", metric="rtt", imsis=["001010000000001"])
-    assert started["output"] == {"before": "deployed, stopped", "after": "running"}
+    assert started["plan"] == "start or rescope it at once"
+    assert started["action"]["output"] == {"before": "deployed, stopped", "after": "running"}
     assert ansible.controller_settings() == [
         {"rtt": {"enabled": False}},
         {"rtt": {"enabled": True, "imsis": ["001010000000001"]}},
@@ -407,11 +418,27 @@ async def test_an_experiment_is_recorded_then_read_as_a_run(tmp_path, http, monk
     experiment = started["experiment"]
     assert experiment.endswith("-iperf_load")
     assert "is still recording: nador_finish_experiment first" in await error(server, "start_experiment", name="again")
-    run = await call(server, "finish_experiment", experiment=experiment)
+    assert "No section is open" in await error(server, "mark_section", experiment=experiment)
+    marked = await call(server, "mark_section", experiment=experiment, name="before handover")
+    assert (marked["started"], marked["ended"]) == ("before handover", None)
+    marked = await call(server, "mark_section", experiment=experiment, name="after handover")
+    assert (marked["started"], marked["ended"]) == ("after handover", "before handover")
+    assert "Duplicate section 'before handover'" in await error(
+        server, "mark_section", experiment=experiment, name="before handover"
+    )
+    run = await call(server, "finish_experiment", experiment=experiment)  # also ends "after handover"
     assert run["run"] == experiment
     assert "No experiment" in await error(server, "finish_experiment", experiment=experiment)  # finished
     assert run["metadata"]["status"] == "completed"
     assert "experiment_metadata.json" in run["files"]
+    events = [json.loads(line) for line in (tmp_path / experiment / "timeline_events.jsonl").read_text().splitlines()]
+    sections = [(e["phase"], e["name"]) for e in events if e["level"] == "section"]
+    assert sections == [
+        ("start", "before handover"),
+        ("end", "before handover"),
+        ("start", "after handover"),
+        ("end", "after handover"),
+    ]
     assert await call(server, "list_runs") == {
         "runs": [{"run": run["run"], "name": "iperf load", "status": "completed", "warnings": 0}],
         "next_cursor": None,
@@ -497,7 +524,9 @@ async def test_a_metric_is_deployed_and_removed_on_the_running_monitoring(ansibl
     tools = NadorTools(monitoring, runs=tmp_path)
     server = build_server(tools)
     ansible.clear()
-    started = await call(server, "set_metric", metric="rtt", options=options("rtt"))
+    changed = await call(server, "set_metric", metric="rtt", options=options("rtt"))
+    assert changed["plan"] == "deploy it in the background"
+    started = changed["action"]
     assert started["state"] == "running"
     deployed = await ended(server, started)
     assert (deployed["state"], deployed["output"]) == ("done", {"before": "off", "after": "running"})
@@ -603,6 +632,9 @@ async def test_settings_only_you_can_fix_are_problems_not_values(tmp_path):
     refused = await error(server, "set_metric", metric="ran_kpis", options=options("ran_kpis"))
     assert "ran_kpis needs what only you can fix in the RAN" in refused
     assert "configure RAN KPIs before deploying the RAN" in refused
+    check = await call(server, "set_metric", metric="ran_kpis", options=options("ran_kpis"), check_only=True)
+    assert check["action"] is None
+    assert any("configure RAN KPIs before deploying the RAN" in problem for problem in check["problems"])
 
 
 async def test_without_ifran_s_file_nador_runs_alone_on_its_saved_model(tmp_path):

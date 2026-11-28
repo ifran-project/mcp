@@ -75,7 +75,7 @@ Resources give the context: `nador://network` (core and RAN components, nodes, U
 `nador://profile` (the deployed monitoring profile) and `nador://metrics` (the metric catalog).
 
 Each tool's name starts with `nador_`, so an agent connected to IFRAN's server too tells them apart. Each tool does
-one thing an agent wants, not one step of NADOR's Python API: 14 tools.
+one thing an agent wants, not one step of NADOR's Python API: 15 tools.
 
 Tools that only read:
 
@@ -93,10 +93,11 @@ Tools that change something, marked as such for the client and left out by `--re
 
 | Tool | What it does |
 | --- | --- |
-| `nador_set_metric` | make a metric run, with its scope (UEs, slices, gNB/UPF), or stop it: a deployed probe metric is switched without reinstalling; a metric not deployed yet, or given `options`, is deployed on the running monitoring (Helm releases), in the background, with an `action` handle for `nador_get_actions` |
+| `nador_set_metric` | make a metric run, with its scope (UEs, slices, gNB/UPF), or stop it: a deployed probe metric is switched without reinstalling; a metric not deployed yet, or given `options`, is deployed on the running monitoring (Helm releases), in the background, with an `action` handle for `nador_get_actions`. With `check_only`, it only says what it would do and which RAN settings are missing |
 | `nador_remove_metric` | undeploy a metric (Helm releases nothing else needs are uninstalled), in the background |
 | `nador_start_experiment`, `nador_finish_experiment` | record an experiment run and collect its evidence ([Experiments](https://nador.readthedocs.io/en/latest/guide/experiments.html)); `nador_start_experiment` returns an `experiment` handle, one experiment at a time |
 | `nador_run_traffic` | run an iperf3 test from a UE to a server node (at most 120 s); iperf3 is installed and the UE's address found the first time, then reused; with an `experiment`, the test is a section of the run and its report is saved there |
+| `nador_mark_section` | mark where a named part of an experiment starts (a handover, a load level); it ends at the next mark, or when the experiment ends |
 
 `query_metric` only reads catalog metrics, not arbitrary PromQL, and every answer says what it was computed from
 (query, selector, time range), so an agent's conclusion can be checked.
@@ -166,7 +167,8 @@ deployed: fields of IFRAN's deployment model (`advanced_config`, `image`, `extra
 
 1. `nador_set_metric`, with the metric and its options, refuses it while IFRAN's file lacks them, and its message is
    the exact `ifran_configure` call to make: for each RAN component, the fields to set. What only you can fix (OCUDU
-   log settings, a RAN already deployed without them) is said instead.
+   log settings, a RAN already deployed without them) is said instead. With `check_only`, it gives the same as
+   `ifran_configure` and `problems`, without trying, for planning before the RAN is deployed.
 2. `ifran_configure`, with these arguments, checks the fields against IFRAN's models and keeps them. The RAN must not
    be installed: `ifran_remove(layer="ran")` first.
 3. `ifran_deploy(layer="ran")` deploys the RAN with them.

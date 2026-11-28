@@ -8,6 +8,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from ifran_mcp.results import Action
+
 # --- metrics -------------------------------------------------------------------------------------------------------
 
 
@@ -92,6 +94,20 @@ class UeContext(BaseModel):
     rntis: list[dict[str, str]] = Field(description="ran_ue_info series: the RNTI, cell and name of each UE")
 
 
+class MetricChange(BaseModel):
+    """What set_metric did to a metric, or would do (check_only)."""
+
+    metric: str
+    plan: str = Field(description="What it does: stop it or start it at once, or deploy it in the background")
+    action: Action | None = Field(
+        default=None, description="The action: its state before and after, or a handle for nador_get_actions"
+    )
+    ifran_configure: dict[str, Any] | None = Field(
+        default=None, description="check_only: the ifran_configure arguments the RAN needs first; None if none"
+    )
+    problems: list[str] = Field(default=[], description="check_only: what only you can fix in the RAN")
+
+
 # --- traffic -------------------------------------------------------------------------------------------------------
 
 
@@ -152,8 +168,17 @@ class HandoverResult(BaseModel):
 class ExperimentStarted(BaseModel):
     """An experiment being recorded (start_experiment)."""
 
-    experiment: str = Field(description="Pass it to nador_run_traffic and nador_finish_experiment")
+    experiment: str = Field(description="Pass it to nador_run_traffic, nador_mark_section and nador_finish_experiment")
     directory: str
+
+
+class Section(BaseModel):
+    """A mark in an experiment (mark_section)."""
+
+    experiment: str
+    started: str | None = Field(description="The section that starts here")
+    ended: str | None = Field(description="The section that ends here")
+    time: float = Field(description="Unix time (s) of the mark")
 
 
 class RunEntry(BaseModel):

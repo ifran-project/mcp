@@ -37,7 +37,7 @@ import re
 import secrets
 import time
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AbstractContextManager, AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -87,6 +87,20 @@ RAN_METRICS = ("ran_kpis", "csi")  # the metrics that need settings in the RAN, 
 
 
 @dataclass
+class Experiment:
+    """An experiment being recorded, and the section nador_mark_section opened, if one is open."""
+
+    run: ExperimentRun
+    section: tuple[str, AbstractContextManager[None]] | None = None
+
+    def end_section(self) -> None:
+        """End the marked section, if one is open."""
+        if self.section is not None:
+            self.section[1].__exit__(None, None, None)
+            self.section = None
+
+
+@dataclass
 class Traffic:
     """An iperf3 setup: the server and the client UEs it can run tests from."""
 
@@ -124,7 +138,7 @@ class NadorTools:
         self.catalog = {query["name"]: query["query"] for query in load_queries(None)}
         self.actions = ActionRunner("nador", self.runs / "nador_actions.jsonl")
         # The state kept between calls: by handle, and the iperf3 setups by (server, interface, physical UEs)
-        self._experiments: dict[str, ExperimentRun] = {}
+        self._experiments: dict[str, Experiment] = {}
         self._watches: dict[str, HandoverWatch] = {}
         self._traffic: dict[tuple[str, str, bool], Traffic] = {}
 
@@ -369,13 +383,16 @@ class NadorTools:
         imsis: Annotated[list[str] | None, Field(description="Only these UEs (IMSIs)")] = None,
         slices: Annotated[list[str] | None, Field(description="Only these slices (SST-SD)")] = None,
         at: Annotated[list[str] | None, Field(description="Only at these RAN or UPF components")] = None,
-    ) -> Action:
+        check_only: Annotated[
+            bool, Field(description="Only say what it would do and which RAN settings are missing; change nothing")
+        ] = False,
+    ) -> results.MetricChange:
         """Make a metric run, with this scope (UEs, slices, gNB/UPF), or stop it.
 
         A deployed metric is started, rescoped or stopped at once, without reinstalling it. A metric not deployed yet,
         or given options, is deployed in the background (Helm releases): nador_get_actions tells when it is done.
         ran_kpis and csi need settings in the RAN first: set_metric refuses them with the settings to apply with
-        ifran_configure (layer ran) before IFRAN deploys the RAN.
+        ifran_configure (layer ran) before IFRAN deploys the RAN; check_only gives them without trying.
         """
         if metric not in Metrics.model_fields:
             raise ToolError(f"Unknown metric {metric!r}: nador_check_monitoring lists the metrics of the profile")
@@ -386,20 +403,31 @@ class NadorTools:
             if not deployed:
                 raise ToolError(f"{metric} is not deployed: there is nothing to stop")
             change = self._changing(metric, lambda m: m.stop(metric, quiet=True))
-            return await self._now("set_metric", arguments, change)
+            return await self._metric_change(metric, "stop it at once", arguments, check_only, change)
         if deployed and options is None:
             change = self._changing(metric, lambda m: m.start(metric, imsis=imsis, slices=slices, at=at, quiet=True))
-            return await self._now("set_metric", arguments, change)
+            return await self._metric_change(metric, "start or rescope it at once", arguments, check_only, change)
         options = True if options is None else options
-        if metric in RAN_METRICS:
-            self._refuse_without_ran_settings(metric, options)
+        configure, problems = self._ran_settings(metric, options) if metric in RAN_METRICS else (None, [])
+        plan = "deploy it in the background"
+        if check_only:
+            return results.MetricChange(metric=metric, plan=plan, ifran_configure=configure, problems=problems)
+        if problems:
+            raise ToolError(f"{metric} needs what only you can fix in the RAN: " + "; ".join(problems))
+        if configure:
+            raise ToolError(
+                f"{metric} needs settings in the RAN first. Call ifran_configure with {json.dumps(configure)} (the RAN "
+                "must not be installed: ifran_remove(layer='ran') first if it is), deploy it with "
+                "ifran_deploy(layer='ran'), then call nador_set_metric again"
+            )
 
         async def deploy(monitoring: MonitoringManagement) -> None:
             await monitoring.deploy_probe(metric, options, quiet=True)
             if any(scope.values()):
                 await monitoring.start(metric, imsis=imsis, slices=slices, at=at, quiet=True)
 
-        return self.actions.start("set_metric", arguments, self._changing(metric, deploy))
+        action = self.actions.start("set_metric", arguments, self._changing(metric, deploy))
+        return results.MetricChange(metric=metric, plan=plan, action=action)
 
     async def remove_metric(self, metric: Metric) -> Action:
         """Remove a metric: uninstall the Helm releases nothing else needs, in the background; its data stops."""
@@ -419,21 +447,15 @@ class NadorTools:
         """
         return self.actions.page(action, cursor)
 
-    def _refuse_without_ran_settings(self, metric: str, options: dict[str, Any] | bool) -> None:
-        """Refuse a RAN metric whose settings IFRAN's deployment model lacks, saying how to apply them."""
-        components, problems = self._ran_settings(metric, options)
-        if problems:
-            raise ToolError(f"{metric} needs what only you can fix in the RAN: " + "; ".join(problems))
-        if components:
-            payload = json.dumps({"layer": "ran", "components": components})
-            raise ToolError(
-                f"{metric} needs settings in the RAN first. Call ifran_configure with {payload} (the RAN must not be "
-                f"installed: ifran_remove(layer='ran') first if it is), deploy it with ifran_deploy(layer='ran'), then "
-                f"call nador_set_metric again"
-            )
+    async def _metric_change(
+        self, metric: str, plan: str, arguments: dict[str, Any], check_only: bool, work: Work
+    ) -> results.MetricChange:
+        """Run a short change of a metric inline, unless only checking."""
+        action = None if check_only else await self._now("set_metric", arguments, work)
+        return results.MetricChange(metric=metric, plan=plan, action=action)
 
-    def _ran_settings(self, metric: str, options: dict[str, Any] | bool) -> tuple[dict[str, dict[str, Any]], list[str]]:
-        """The fields of IFRAN's RAN components the profile with this metric needs, and what only the user can fix."""
+    def _ran_settings(self, metric: str, options: dict[str, Any] | bool) -> tuple[dict[str, Any] | None, list[str]]:
+        """The ifran_configure arguments this metric needs (None if none), and what only you can fix in the RAN."""
         data = self.monitoring.deployment_model.monitoring.model_dump(mode="python")
         data["metrics"][GROUP_OF[metric]][profile_key(metric)] = options
         try:
@@ -459,7 +481,7 @@ class NadorTools:
             changed = {field: value for field, value in after.items() if value != before[name].get(field)}
             if changed:
                 components[name] = changed
-        return components, problems
+        return ({"layer": "ran", "components": components} if components else None), problems
 
     async def _now(self, tool: str, arguments: dict[str, Any], work: Work) -> Action:
         """Run a short change inline, recorded as an action; what the agent can fix is a tool error."""
@@ -504,7 +526,7 @@ class NadorTools:
 
         iperf3 is installed and the UE's tunnel address found the first time, then reused.
         """
-        run = self._experiment(experiment) if experiment else None
+        run = self._experiment(experiment).run if experiment else None
         key = (server, interface, physical_ues)
         test: dict[str, Any] = {}
 
@@ -595,8 +617,8 @@ class NadorTools:
     ) -> results.ExperimentStarted:
         """Start recording an experiment run: setup snapshot, UE context and, at the end, metrics and logs.
 
-        One experiment is recorded at a time: pass its handle to nador_run_traffic, and end it with
-        nador_finish_experiment.
+        One experiment is recorded at a time: pass its handle to nador_run_traffic and nador_mark_section, and end it
+        with nador_finish_experiment.
         """
         if self._experiments:
             (recording,) = self._experiments
@@ -606,20 +628,48 @@ class NadorTools:
 
         async def work() -> dict[str, str]:
             await run.__aenter__()
-            self._experiments[directory.name] = run
+            self._experiments[directory.name] = Experiment(run)
             return {"experiment": directory.name}
 
         await self._now("start_experiment", {"name": name}, work)
         return results.ExperimentStarted(experiment=directory.name, directory=str(directory))
 
+    async def mark_section(
+        self,
+        experiment: ExperimentHandle,
+        name: Annotated[
+            str | None,
+            Field(min_length=1, description="Name of the section (a handover, a load level...); none only ends one"),
+        ] = None,
+    ) -> results.Section:
+        """Mark where a named part of the experiment starts: it ends at the next mark, or when the experiment ends.
+
+        The marks are in the run's timeline, so its metrics and logs can be read part by part.
+        """
+        recording = self._experiment(experiment)
+        ended = recording.section[0] if recording.section else None
+        if name is None and ended is None:
+            raise ToolError("No section is open: pass a name to start one")
+
+        async def work() -> None:
+            recording.end_section()
+            if name is not None:
+                section = recording.run.section(name)
+                section.__enter__()
+                recording.section = (name, section)
+
+        await self._now("mark_section", {"experiment": experiment, "name": name}, work)
+        return results.Section(experiment=experiment, started=name, ended=ended, time=time.time())
+
     async def finish_experiment(self, experiment: ExperimentHandle) -> results.Run:
-        """End the experiment and collect its evidence (metrics, logs...); return the run."""
-        run = self._experiment(experiment)
+        """End the experiment (and its marked section) and collect its evidence (metrics, logs...); return the run."""
+        recording = self._experiment(experiment)
 
         async def work() -> dict[str, str]:
             del self._experiments[experiment]
+            recording.end_section()
             with suppress(RuntimeError):  # an incomplete collection is recorded in the run's metadata, read below
-                await run.__aexit__(None, None, None)
+                await recording.run.__aexit__(None, None, None)
             return {"status": str(self.read_run(experiment).status)}
 
         await self._now("finish_experiment", {"experiment": experiment}, work)
@@ -662,7 +712,7 @@ class NadorTools:
             files=sorted(path.name + ("/" if path.is_dir() else "") for path in directory.iterdir()),
         )
 
-    def _experiment(self, handle: str) -> ExperimentRun:
+    def _experiment(self, handle: str) -> Experiment:
         if handle not in self._experiments:
             raise ToolError(f"No experiment {handle!r} is recording: nador_start_experiment gives one")
         return self._experiments[handle]

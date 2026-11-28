@@ -38,10 +38,12 @@ have data. nador_query_metric reads one; nador_search_logs reads the pods' logs;
 (IMSI, IP, slice, RNTI).
 nador_set_metric makes a metric run (deploying it if needed) or stops it; deploying runs in the background and
 returns an action handle: check it with nador_get_actions(action=...). ran_kpis and csi need settings in the RAN:
-nador_set_metric refuses them with the exact ifran_configure call to make before IFRAN deploys the RAN.
+nador_set_metric refuses them with the exact ifran_configure call to make before IFRAN deploys the RAN;
+nador_set_metric(check_only=true) says what it would do and which settings are missing, changing nothing.
 Handover: nador_watch_handover before triggering it, then nador_get_handover_report with the watch it returned.
 Experiments: nador_start_experiment returns a handle; pass it to nador_run_traffic (iperf3 from the UEs, recorded as
-a section), then nador_finish_experiment collects the evidence. nador_read_run reads a run.
+a section) and nador_mark_section (where a part of the experiment, such as a handover, starts), then
+nador_finish_experiment collects the evidence. nador_read_run reads a run.
 Long answers (log lines, actions, runs) come in pages: pass next_cursor back as cursor for the next one.
 """
 
@@ -66,6 +68,7 @@ def nador_tools(tools: NadorTools) -> list[Tool]:
         Tool(tools.remove_metric, "Remove a metric", REMOVES),
         Tool(tools.start_experiment, "Start an experiment", RECORDS),
         Tool(tools.run_traffic, "Run an iperf3 test", RECORDS),
+        Tool(tools.mark_section, "Mark a section of an experiment", RECORDS),
         Tool(tools.finish_experiment, "Finish an experiment", RECORDS),
     ]
 

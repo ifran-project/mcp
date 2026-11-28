@@ -50,12 +50,17 @@ async def test_the_ran_settings_a_metric_needs_go_through_ifran_s_configure(tmp_
     assert set(settings["components"]["gnb"]) == {"advanced_config"}
     assert settings["components"]["gnb"]["advanced_config"]["metrics"]["enable_json"] is True
 
-    # ... which validates the settings, keeps them and saves its file ...
+    # ... the same arguments, asked for without trying ...
+    check = await call(nador, "nador_set_metric", metric="ran_kpis", options=kpis, check_only=True)
+    assert (check["ifran_configure"], check["problems"], check["action"]) == (settings, [], None)
+
+    # ... which IFRAN validates, keeps and saves to its file ...
     configured = await ended(ifran, "ifran_get_actions", await call(ifran, "ifran_configure", **settings))
     assert configured["state"] == "done"
 
     # ... which NADOR reads again: the metric is deployed.
-    deployed = await ended(
-        nador, "nador_get_actions", await call(nador, "nador_set_metric", metric="ran_kpis", options=kpis)
-    )
+    check = await call(nador, "nador_set_metric", metric="ran_kpis", options=kpis, check_only=True)
+    assert check["ifran_configure"] is None
+    changed = await call(nador, "nador_set_metric", metric="ran_kpis", options=kpis)
+    deployed = await ended(nador, "nador_get_actions", changed["action"])
     assert (deployed["state"], deployed["output"]) == ("done", {"before": "off", "after": "running"})
