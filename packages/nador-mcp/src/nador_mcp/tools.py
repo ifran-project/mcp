@@ -72,7 +72,7 @@ from pydantic import Field
 
 from ifran_mcp.actions import ActionRunner, Work
 from ifran_mcp.results import Action, ActionList
-from ifran_mcp.serving import PAGE, Cursor, next_cursor, page_start
+from ifran_mcp.serving import PAGE, Cursor, WaitSeconds, next_cursor, page_start
 from nador_mcp import results
 
 KUBECONFIG = "/etc/kubernetes/admin.conf"
@@ -440,15 +440,21 @@ class NadorTools:
         work = self._changing(metric, lambda m: m.remove_probe(metric, quiet=True))
         return self.actions.start("remove_metric", {"metric": metric}, work)
 
-    def get_actions(
+    async def get_actions(
         self,
         action: Annotated[str | None, Field(description="An action handle, from the tool that started it")] = None,
         cursor: Cursor = None,
+        wait_seconds: WaitSeconds = 0,
     ) -> ActionList:
         """An action's state, or what the tools changed (metrics, iperf3 tests, experiments), newest first.
 
         An action's state says whether it runs, is done or failed, how long it took, why it failed, what it reports.
+        To follow a running action, pass its handle and wait_seconds (such as 300) rather than calling again and again.
         """
+        if wait_seconds and action is None:
+            raise ToolError("wait_seconds needs an action: the handle of the action to wait for")
+        if action is not None:
+            await self.actions.wait(action, wait_seconds)
         return self.actions.page(action, cursor)
 
     def get_ran_settings(

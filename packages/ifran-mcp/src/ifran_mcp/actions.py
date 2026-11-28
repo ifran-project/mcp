@@ -1,9 +1,9 @@
 """Actions: work that takes minutes, started by a tool and followed with a handle.
 
 A tool that starts an action returns at once an ``Action`` with its handle; the agent then checks it with
-``<server>_get_actions`` until it is done or failed. A short change (seconds) can instead run inline with ``run``: it is
-recorded the same way. One action runs at a time, and each one is recorded in a JSON-lines file (one line when it
-starts, one when it ends), so a person can see what an agent did.
+``<server>_get_actions``, which can wait for it to end (``wait``), until it is done or failed. A short change (seconds)
+can instead run inline with ``run``: it is recorded the same way. One action runs at a time, and each one is recorded
+in a JSON-lines file (one line when it starts, one when it ends), so a person can see what an agent did.
 
 ``ActionRunner`` is used by IFRAN's server, and by the servers of libraries built on IFRAN, such as NADOR.
 """
@@ -33,7 +33,7 @@ class ActionRunner:
         self.server = server
         self.record_file = Path(record_file)
         self.actions: dict[str, Action] = {}
-        self._tasks: set[asyncio.Task] = set()
+        self._tasks: dict[str, asyncio.Task] = {}  # the running actions' tasks, by handle
 
     def start(
         self, tool: str, arguments: dict[str, Any], work: Work, *, when_done: Callable[[], None] | None = None
@@ -42,8 +42,16 @@ class ActionRunner:
         self._refuse_if_running()
         action = self._new(tool, arguments)
         task = asyncio.create_task(self._run(action, work, when_done))
-        self._tasks.add(task)  # keep a reference until it ends
-        task.add_done_callback(self._tasks.discard)
+        self._tasks[action.action] = task  # keep a reference until it ends
+        task.add_done_callback(lambda _: self._tasks.pop(action.action, None))
+        return action
+
+    async def wait(self, handle: str, seconds: float) -> Action:
+        """The action of ``handle`` once it ends, or after ``seconds`` if it still runs."""
+        action = self.get(handle)
+        task = self._tasks.get(handle)
+        if task is not None and seconds > 0:
+            await asyncio.wait({task}, timeout=seconds)
         return action
 
     async def run(self, tool: str, arguments: dict[str, Any], work: Work) -> Action:

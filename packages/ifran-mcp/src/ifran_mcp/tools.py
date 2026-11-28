@@ -11,6 +11,9 @@ The server keeps one metamodel and one deployment model. An action builds an IFR
 does, runs in the background (see ``actions.py``) and returns at once an ``action`` handle; when it ends, its updated
 deployment model is kept for the next action and written back to the deployment model file.
 
+The server may also start with no network: the agent then writes one, checks it with ``check_network`` and makes it
+the server's with ``new_network`` (see ``networks.py`` and the guide ``networks.md``).
+
 The tools are served with the server's name first (``get_status`` as ``ifran_get_status``), and their messages name
 them so.
 
@@ -19,6 +22,8 @@ IFRAN owns the deployment model: only this server writes it. Another server, suc
 
 import re
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from importlib.resources import files
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -39,9 +44,10 @@ from metamodel_3gpp.models.metamodel import MetaModel
 from metamodel_3gpp.models.ue import UEType
 from pydantic import Field
 
+from ifran_mcp import networks
 from ifran_mcp.actions import ActionRunner
-from ifran_mcp.results import Action, ActionList, Component, Logs, Node, Status
-from ifran_mcp.serving import Cursor, next_cursor, page_start
+from ifran_mcp.results import Action, ActionList, Component, Logs, NetworkCheck, Node, Status
+from ifran_mcp.serving import Cursor, WaitSeconds, next_cursor, page_start
 
 LAYERS = ("kubernetes", "core", "ric", "ran", "ues")  # in the order they are deployed
 Layer = Literal["network", "kubernetes", "core", "ric", "ran", "ues"]
@@ -61,39 +67,85 @@ SECRETS = re.compile(
 
 MAX_OUTPUT = 20_000  # characters of a command's output kept for each machine
 UENames = Annotated[list[str] | None, Field(default=None, description="The UEs to act on; all of them when not given")]
+MetamodelYAML = Annotated[str, Field(description="The metamodel (YAML): what the network is")]
+DeploymentModelYAML = Annotated[str, Field(description="The deployment model (YAML): how and where it is deployed")]
+NO_NETWORK = (
+    "No network yet: read ifran://guide/networks, write a metamodel and a deployment model, check them with "
+    "ifran_check_network, then make them the network with ifran_new_network"
+)
 
 
 class IfranTools:
     """IFRAN's actions, served to an AI agent: one deployment, one action at a time."""
 
     def __init__(
-        self, metamodel: MetaModel, deployment_model: DeploymentModel, deployment_model_file: str | Path
+        self,
+        metamodel: MetaModel | None,
+        deployment_model: DeploymentModel | None,
+        deployment_model_file: str | Path,
+        metamodel_file: str | Path | None = None,
     ) -> None:
         """Serve ``metamodel`` and ``deployment_model``; the deployment model is saved to its file after each action.
 
         In a notebook, give the models of a manager: ``IfranTools(ran.metamodel, ran.deployment_model, "model.yaml")``.
+        With no models (``None``), the agent writes the network with ``new_network``, saved to ``metamodel_file``
+        (``metamodel.yaml`` next to the deployment model file when not given) and ``deployment_model_file``.
         The actions are recorded in ``ifran_actions.jsonl``, next to the deployment model file.
         """
-        self.metamodel = metamodel.model_copy(deep=True)
-        self.deployment_model = deployment_model.model_copy(deep=True)
+        if (metamodel is None) != (deployment_model is None):
+            raise ValueError("Give both the metamodel and the deployment model, or neither for no network yet")
+        self._metamodel = metamodel.model_copy(deep=True) if metamodel else None
+        self._deployment_model = deployment_model.model_copy(deep=True) if deployment_model else None
         self.deployment_model_file = Path(deployment_model_file)
+        self.metamodel_file = Path(metamodel_file or self.deployment_model_file.with_name("metamodel.yaml"))
         self.actions = ActionRunner("ifran", self.deployment_model_file.with_name("ifran_actions.jsonl"))
 
     @classmethod
     def from_files(cls, metamodel_file: str | Path, deployment_model_file: str | Path) -> "IfranTools":
-        """Serve the models saved in these files (YAML)."""
+        """Serve the models saved in these files (YAML); when neither file exists yet, there is no network yet."""
+        exists = [Path(metamodel_file).exists(), Path(deployment_model_file).exists()]
+        if not any(exists):
+            return cls(None, None, deployment_model_file, metamodel_file)
+        if not all(exists):
+            missing = metamodel_file if not exists[0] else deployment_model_file
+            raise FileNotFoundError(f"{missing} does not exist: give both files, or neither for no network yet")
         return cls(
             MetaModel.from_yaml_file(str(metamodel_file)),
             DeploymentModel.from_yaml_file(str(deployment_model_file)),
             deployment_model_file,
+            metamodel_file,
         )
+
+    @property
+    def metamodel(self) -> MetaModel:
+        """The network's metamodel; with no network yet, the agent is told how to write one."""
+        if self._metamodel is None:
+            raise ToolError(NO_NETWORK)
+        return self._metamodel
+
+    @property
+    def deployment_model(self) -> DeploymentModel:
+        """The network's deployment model, as the last action left it."""
+        if self._deployment_model is None:
+            raise ToolError(NO_NETWORK)
+        return self._deployment_model
+
+    @deployment_model.setter
+    def deployment_model(self, model: DeploymentModel) -> None:
+        self._deployment_model = model
 
     # Context, served as a resource.
 
     def deployment(self) -> dict[str, Any]:
         """The merged metamodel and deployment model, with credentials hidden."""
+        if self._metamodel is None:
+            return {"network": None, "next": NO_NETWORK}
         merged = self._manager(BaseManagement).output_merged()
         return _hide_secrets(merged)
+
+    def guide(self) -> str:
+        """How to write a network for IFRAN: the two models, their references, placement, rules per implementation."""
+        return files("ifran_mcp").joinpath("networks.md").read_text(encoding="utf-8")
 
     # Tools that only read.
 
@@ -173,29 +225,84 @@ class IfranTools:
             next_cursor=next_cursor(skipped, lines, longest),
         )
 
-    def get_actions(
+    async def get_actions(
         self,
         action: Annotated[str | None, Field(description="An action handle, from the tool that started it")] = None,
         cursor: Cursor = None,
+        wait_seconds: WaitSeconds = 0,
     ) -> ActionList:
         """An action's state (running, done or failed, how long it took, why it failed), or all actions, newest first.
 
-        Actions take minutes: call it with the action's handle until it is done or failed.
+        Actions take minutes: call it with the action's handle and wait_seconds (such as 300) until it is done or
+        failed, rather than calling it again and again.
         """
+        if wait_seconds and action is None:
+            raise ToolError("wait_seconds needs an action: the handle of the action to wait for")
+        if action is not None:
+            await self.actions.wait(action, wait_seconds)
         return self.actions.page(action, cursor)
+
+    def check_network(self, metamodel: MetamodelYAML, deployment_model: DeploymentModelYAML) -> NetworkCheck:
+        """Check a network before creating it: IFRAN's own checks of every layer, without creating anything.
+
+        It parses both models as IFRAN does, resolves every reference between components as IFRAN does when deploying
+        each layer, and checks what IFRAN only meets while deploying: provisioners, node roles for each component,
+        identities that must differ. It answers with the problems to fix, warnings, and a summary of the network.
+        Read ifran://guide/networks first.
+        """
+        return networks.check_yaml(metamodel, deployment_model)[0]
 
     # Tools that act on the network: each starts an action and returns its handle at once. They are async so that
     # they run in the server's event loop, where the action keeps running after the tool returns.
+
+    async def new_network(self, metamodel: MetamodelYAML, deployment_model: DeploymentModelYAML) -> Action:
+        """Make these two models the server's network, once ifran_check_network finds no problem in them.
+
+        Only while nothing of the current network is provisioned or deployed. The files of the previous network, if
+        any, are kept with the time as a suffix. Then ifran_deploy(layer="network") brings the new network up.
+        """
+        up = self._still_up()
+        if up:
+            raise ToolError(
+                f"The current network is still up ({'; '.join(up)}): ifran_remove(layer='network'), then "
+                "ifran_unprovision its machines, before a new network"
+            )
+        result, parsed_metamodel, parsed_deployment = networks.check_yaml(metamodel, deployment_model)
+        if not result.ok or parsed_metamodel is None or parsed_deployment is None:
+            raise ToolError("ifran_check_network finds problems: " + "; ".join(result.problems))
+        entries = [*(getattr(parsed_deployment, layer).components.items() for layer in ("core", "ric", "ran"))]
+        entries.append(
+            {n: ue for n, ue in parsed_deployment.ues.items() if not isinstance(ue, ProvisionableUE)}.items()
+        )
+        installed = [name for items in entries for name, entry in items if entry.is_installed]
+        if installed:
+            raise ToolError(f"A new network has nothing installed yet; is_installed is true for {installed}")
+
+        async def work() -> dict[str, str]:
+            kept = _keep_previous([self.metamodel_file, self.deployment_model_file])
+            # As a notebook's first manager does: every component of the metamodel gets its deployment entry.
+            base = BaseManagement(metamodel=parsed_metamodel, deployment_model=parsed_deployment)
+            base.output(metamodel_file=str(self.metamodel_file), deployment_model_file=str(self.deployment_model_file))
+            self._metamodel, self._deployment_model = base.metamodel, base.deployment_model
+            output = {"metamodel": str(self.metamodel_file), "deployment_model": str(self.deployment_model_file)}
+            if kept:
+                output["previous"] = ", ".join(kept)
+            if result.warnings:
+                output["warnings"] = "; ".join(result.warnings)
+            return output
+
+        return await self.actions.run("new_network", {}, work)
 
     async def deploy(
         self, layer: Annotated[Layer, Field(description="network for every layer not deployed yet, in order")]
     ) -> Action:
         """Deploy the network, or a layer: the Kubernetes cluster, the core, the RIC, the RAN or the containerized UEs.
 
-        Layers are deployed in this order; network deploys, in this order, every layer with something not deployed.
-        COTS UEs are not deployed but configured and connected (ifran_manage_ues).
+        Layers are deployed in this order. network first provisions the machines that are not yet (nodes, RUs, COTS
+        UEs), then deploys, in this order, every layer with something not deployed. COTS UEs are not deployed but
+        configured and connected (ifran_manage_ues).
         """
-        return self._layers("deploy", layer, LAYERS)
+        return self._layers("deploy", layer, ("provision", *LAYERS) if layer == "network" else LAYERS)
 
     async def remove(
         self, layer: Annotated[Layer, Field(description="network for every deployed layer, in reverse order")]
@@ -358,9 +465,14 @@ class IfranTools:
 
         async def run(carrier: Any) -> dict[str, str]:
             for name in layers:  # each layer's manager starts from the model the previous one left
-                manager = MANAGERS[name](preceding=carrier)
+                if name == "provision":
+                    manager: Any = ProvisioningManagement(preceding=carrier)
+                    step = manager.provision
+                else:
+                    manager = MANAGERS[name](preceding=carrier)
+                    step = getattr(manager, operation)
                 try:
-                    await getattr(manager, operation)(quiet=True)
+                    await step(quiet=True)
                 finally:
                     carrier.deployment_model = manager.deployment_model
             return {operation: ", ".join(layers)}
@@ -368,7 +480,10 @@ class IfranTools:
         return self._start(operation, {"layer": layer}, BaseManagement, run)
 
     def _applies(self, operation: str, layer: str) -> bool:
-        """Whether deploying (or removing) ``layer`` would deploy (or remove) something."""
+        """Whether deploying (or removing) ``layer`` would deploy (or remove) something; provision: provision any."""
+        if layer == "provision":
+            model = self.deployment_model
+            return any(not model_entry.is_provisioned for model_entry in self._provisionable_entries(model).values())
         if layer == "kubernetes":
             in_cluster = [str(node.k8s_status) == "in_cluster" for node in self.deployment_model.nodes.values()]
             return not all(in_cluster) if operation == "deploy" else any(in_cluster)
@@ -397,8 +512,30 @@ class IfranTools:
 
     def _provisionable(self) -> list[str]:
         """The machines IFRAN provisions: the nodes, the RUs and the COTS UEs."""
+        return list(self._provisionable_entries(self.deployment_model))
+
+    @staticmethod
+    def _provisionable_entries(model: DeploymentModel) -> dict[str, Any]:
+        cots = {name: ue for name, ue in model.ues.items() if isinstance(ue, ProvisionableUE)}
+        return {**model.nodes, **model.rus, **cots}
+
+    def _still_up(self) -> list[str]:
+        """What of the current network is provisioned by a provisioner, in the Kubernetes cluster or installed."""
+        if self._metamodel is None:
+            return []
         model = self.deployment_model
-        return [*model.nodes, *model.rus, *(name for name, ue in model.ues.items() if isinstance(ue, ProvisionableUE))]
+        up = [
+            f"{name} is provisioned"
+            for name, entry in self._provisionable_entries(model).items()
+            if entry.is_provisioned and entry.provisioner is not None
+        ]
+        up += [
+            f"{name} is in the cluster"
+            for name, node in model.nodes.items()
+            if str(node.k8s_status) != "not_configured"
+        ]
+        up += [f"{layer} is deployed" for layer in LAYERS[1:] if self._applies("remove", layer)]
+        return up
 
     def _start(
         self,
@@ -418,6 +555,12 @@ class IfranTools:
             manager.output(deployment_model_file=str(self.deployment_model_file))
 
         return self.actions.start(tool, arguments, lambda: run(manager), when_done=keep)
+
+
+def _keep_previous(paths: list[Path]) -> list[str]:
+    """Rename the files that exist with the time as a suffix (``metamodel.20261128-1405.yaml``); their new names."""
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    return [str(p.rename(p.with_name(f"{p.stem}.{stamp}{p.suffix}"))) for p in paths if p.exists()]
 
 
 def _installed(installed: bool) -> str:

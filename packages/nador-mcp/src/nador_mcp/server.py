@@ -37,7 +37,7 @@ nador_get_monitoring says at once what is monitored (the profile's metrics) and 
 metrics, for nador_query_metric); nador_check_monitoring checks with Prometheus that data comes in.
 nador_search_logs searches the pods' logs; nador_get_ue_context maps the UEs (IMSI, IP, slice, RNTI).
 nador_set_metric makes a metric run (deploying it if needed) or stops it; deploying runs in the background and
-returns an action handle: check it with nador_get_actions(action=...).
+returns an action handle: follow it with nador_get_actions(action=..., wait_seconds=300), which answers when it ends.
 ran_kpis and csi need settings in the RAN, applied before IFRAN deploys the RAN: nador_get_ran_settings gives them as
 the arguments of ifran_configure (nador_set_metric refuses those metrics until they are applied).
 Handover: nador_watch_handover before triggering it, then nador_get_handover_report with the watch it returned.

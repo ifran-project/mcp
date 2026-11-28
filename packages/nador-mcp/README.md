@@ -90,7 +90,7 @@ Tools that only read:
 | `nador_get_ran_settings` | the settings `ran_kpis` or `csi` need in the RAN, as the arguments of `ifran_configure` (see below) |
 | `nador_watch_handover`, `nador_get_handover_report` | the step-by-step report of an F1 handover ([Handover report](https://nador.readthedocs.io/en/latest/guide/handover.html)): `nador_watch_handover` returns a `watch` handle for the report |
 | `nador_list_runs`, `nador_read_run` | the experiment runs, in pages: outcome, warnings (caveats about the collected data, such as an OAI pod with several cells), timeline, collection errors, iperf results, files |
-| `nador_get_actions` | an action started by a tool below, or what the tools changed, newest first, in pages (see below) |
+| `nador_get_actions` | an action started by a tool below (with `wait_seconds`, it answers when the action ends), or what the tools changed, newest first, in pages (see below) |
 
 Tools that change something, marked as such for the client and left out by `--read-only`:
 

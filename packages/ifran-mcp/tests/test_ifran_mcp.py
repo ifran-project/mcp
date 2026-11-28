@@ -82,7 +82,7 @@ async def test_tools_are_listed_in_order_with_titles_schemas_and_annotations(too
         listed = (await client.list_tools()).tools
     expected = [f"ifran_{tool.function.__name__}" for tool in mcp_server.ifran_tools(tools, allow_commands=True)]
     assert [tool.name for tool in listed] == expected
-    assert len(listed) == 11
+    assert len(listed) == 13
     assert all(tool.title and tool.description and tool.output_schema for tool in listed)
     remove = next(tool for tool in listed if tool.name == "ifran_remove")
     assert remove.annotations.destructive_hint is True
@@ -92,7 +92,7 @@ async def test_tools_are_listed_in_order_with_titles_schemas_and_annotations(too
 async def test_read_only_leaves_out_the_tools_that_act(tools):
     async with Client(build_server(tools, read_only=True)) as client:
         names = [tool.name for tool in (await client.list_tools()).tools]
-    assert names == ["ifran_get_status", "ifran_get_logs", "ifran_get_actions"]
+    assert names == ["ifran_get_status", "ifran_get_logs", "ifran_get_actions", "ifran_check_network"]
 
 
 async def test_an_action_runs_in_the_background_and_updates_the_saved_model(tools):

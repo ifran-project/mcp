@@ -65,6 +65,42 @@ class Action(BaseModel):
     )
 
 
+class PlannedNode(BaseModel):
+    """A machine of a network that is not deployed yet."""
+
+    name: str
+    roles: list[str]
+    provisioner: str | None = Field(description="None for a machine that already exists")
+    flavor: str | None = Field(description="Its VM flavor, with a BI provisioner")
+    can_run: list[str] = Field(description="The components that its roles let Kubernetes schedule on it")
+
+
+class PlannedComponent(BaseModel):
+    """A component of a network that is not deployed yet."""
+
+    name: str
+    layer: Literal["core", "ric", "ran", "ues", "rus"]
+    type: str
+    implementation: str | None
+    connects_to: list[str] = Field(description="The components it references: its CU-CP, its DUs, its RU...")
+
+
+class NetworkSummary(BaseModel):
+    """What a network would be: its machines and components."""
+
+    nodes: list[PlannedNode]
+    components: list[PlannedComponent]
+
+
+class NetworkCheck(BaseModel):
+    """Whether a metamodel and a deployment model make a network IFRAN can deploy."""
+
+    ok: bool = Field(description="True when there is no problem: ifran_new_network accepts it")
+    problems: list[str] = Field(description="What IFRAN would refuse or fail on, each with where it is")
+    warnings: list[str] = Field(description="What may work but deserves a look")
+    summary: NetworkSummary | None = Field(description="The network, once both models parse")
+
+
 class ActionList(BaseModel):
     """A page of the actions started since the server started, newest first."""
 

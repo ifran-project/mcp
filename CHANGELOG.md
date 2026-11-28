@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- `ifran-mcp`: an agent can write a new network itself. `ifran_check_network` checks a metamodel and a deployment
+  model as IFRAN would, before anything is created: IFRAN's own parsing, every reference between components, the
+  provisioners and node roles, the identities that must differ, and one UE per DU with OCUDU over ZMQ. It answers
+  with a summary of the network. `ifran_new_network` then makes the network the server's, and the
+  `ifran://guide/networks` resource and the `new_network` prompt guide the agent. The server can start with no
+  network yet, and `ifran_deploy(layer="network")` now provisions the machines first.
+- Both servers: `ifran_get_actions` and `nador_get_actions` take `wait_seconds` and answer when the action ends, so
+  following a long deployment takes a few calls instead of hundreds.
 - `ifran-mcp`: an MCP server, `ifran-mcp`, so AI agents can read an IFRAN deployment's state, provision its machines,
   and configure, deploy, remove and connect its components; it is also served over HTTP from a notebook. Its parts
   (tool declarations, rate limit, actions with handles, serving) are shared with the servers built on IFRAN

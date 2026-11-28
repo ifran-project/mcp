@@ -1,4 +1,4 @@
-"""What any MCP server built on IFRAN needs: tool and resource declarations, the rate limit, and serving.
+"""What any MCP server built on IFRAN needs: tool, resource and prompt declarations, the rate limit, and serving.
 
 IFRAN's server uses it (``server.py``), and so can the server of a library built on IFRAN, such as NADOR: each
 library runs its own server, with its own tools, and both follow the same conventions. Each tool's name starts with
@@ -39,6 +39,11 @@ PAGE = 20  # items of a page of a list (actions, runs)
 
 # A page's cursor, as the previous page gave it (``next_cursor``).
 Cursor = Annotated[str | None, Field(description="next_cursor of the previous page; the first page when not given")]
+MAX_WAIT = 300  # seconds <server>_get_actions may wait for an action to end
+# How long <server>_get_actions waits for the action it is given to end, so an agent asks once rather than every second.
+WaitSeconds = Annotated[
+    int, Field(ge=0, le=MAX_WAIT, description="With action: answer when it ends, or after these seconds")
+]
 
 
 def page_start(cursor: str | None) -> int:
@@ -73,6 +78,17 @@ class Resource:
     mime_type: str = "application/json"
 
 
+@dataclass(frozen=True)
+class Prompt:
+    """A prompt of a server: a ready-made request the user picks; the function's parameters are its arguments.
+
+    The function returns the text sent to the agent as the user's message; its docstring describes the prompt.
+    """
+
+    function: Callable[..., str]
+    title: str
+
+
 class RateLimit:
     """Middleware that refuses tool calls beyond ``max_calls`` a minute, with the time to wait."""
 
@@ -100,11 +116,12 @@ def make_server(  # noqa: PLR0913 - the parts of a server
     *,
     tools: Sequence[Tool],
     resources: Sequence[Resource] = (),
+    prompts: Sequence[Prompt] = (),
     instructions: str = "",
     read_only: bool = False,
     max_calls_per_minute: int = MAX_CALLS_PER_MINUTE,
 ) -> MCPServer:
-    """An MCP server with these tools, listed in this order, and these resources.
+    """An MCP server with these tools, listed in this order, and these resources and prompts.
 
     ``name`` is the installed package the server belongs to (it gives the version) and starts each tool's name
     (``ifran`` serves ``get_status`` as ``ifran_get_status``). With ``read_only``, the tools not marked read only are
@@ -121,6 +138,8 @@ def make_server(  # noqa: PLR0913 - the parts of a server
         server.resource(resource.uri, mime_type=resource.mime_type, description=resource.function.__doc__)(
             resource.function
         )
+    for prompt in prompts:
+        server.prompt(name=prompt.function.__name__, title=prompt.title)(prompt.function)
     names: set[str] = set()
     for tool in tools:
         tool_name = f"{name}_{tool.function.__name__}"

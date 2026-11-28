@@ -27,8 +27,8 @@ The servers never call each other: the agent connected to both does. They share 
   rate limit, pages, stdio and HTTP) and `ifran_mcp.actions` (actions with handles). Each tool's name starts with its
   server's (`ifran_deploy`, `nador_set_metric`) and does one thing an agent wants, not one step of the library; it
   declares its inputs, with their limits, and its outputs; errors the agent can fix are tool errors that say what to
-  do next; long work returns an `action` handle for `ifran_get_actions` or `nador_get_actions`; long answers come in
-  pages (`next_cursor`); every change is recorded in a JSON-lines file (`ifran_actions.jsonl`,
+  do next; long work returns an `action` handle for `ifran_get_actions` or `nador_get_actions`, which wait for it to end
+  with `wait_seconds`; long answers come in pages (`next_cursor`); every change is recorded in a JSON-lines file (`ifran_actions.jsonl`,
   `nador_actions.jsonl`).
 - **One owner per piece of state.** IFRAN's server owns the network: it writes the deployment model file after each
   action. NADOR's server only reads that file (`--ifran-model`), again each time it changes, and writes only its own

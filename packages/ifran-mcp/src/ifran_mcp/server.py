@@ -4,6 +4,9 @@
 ifran-mcp --metamodel metamodel.yaml --deployment-model deployment_model.yaml
 ```
 
+When neither file exists yet, the server starts with no network: the agent writes one (``ifran_check_network``,
+``ifran_new_network``), saved to these two files.
+
 From a notebook, over HTTP:
 
 ```python
@@ -18,17 +21,19 @@ import argparse
 
 from mcp.server.mcpserver import MCPServer
 
-from ifran_mcp.serving import CHANGES, MAX_CALLS_PER_MINUTE, READS, REMOVES, RUNS, Resource, Tool, make_server
+from ifran_mcp.serving import CHANGES, MAX_CALLS_PER_MINUTE, READS, REMOVES, RUNS, Prompt, Resource, Tool, make_server
 from ifran_mcp.tools import IfranTools
 
 INSTRUCTIONS = """\
 IFRAN deploys a 5G network: it provisions the machines if needed, deploys a Kubernetes cluster on them, then the
 core, the RIC, the RAN and the containerized UEs; COTS UEs (phones, modems) are configured, then connected.
 Read ifran://deployment and ifran_get_status first.
-To bring the whole network up, ifran_deploy(layer="network") deploys every layer not deployed yet, in order;
-ifran_remove(layer="network") takes it down.
-The tools that act start an action and return an `action` handle at once: actions take minutes, so check them with
-ifran_get_actions(action=...) until they are done or failed. One action runs at a time.
+A new network is written as two YAML models, following ifran://guide/networks: check them with ifran_check_network
+until it finds no problem, show the user its summary, then ifran_new_network makes them the network.
+To bring the whole network up, ifran_deploy(layer="network") provisions the machines, then deploys every layer not
+deployed yet, in order; ifran_remove(layer="network") takes it down.
+The tools that act start an action and return an `action` handle at once: actions take minutes, so follow them with
+ifran_get_actions(action=..., wait_seconds=300), which answers when they end. One action runs at a time.
 Long answers (logs, actions) come in pages: pass next_cursor back as cursor for the next one.
 IFRAN only deploys and acts on the network. When another server (such as NADOR's monitoring) needs settings in the
 network, it says which ones: apply them with ifran_configure before deploying the layer.
@@ -41,6 +46,8 @@ def ifran_tools(tools: IfranTools, *, allow_commands: bool = False) -> list[Tool
         Tool(tools.get_status, "Deployment status", READS),
         Tool(tools.get_logs, "Component logs", READS),
         Tool(tools.get_actions, "Actions and their state", READS),
+        Tool(tools.check_network, "Check a network before creating it", READS),
+        Tool(tools.new_network, "Make a checked network the server's", CHANGES),
         Tool(tools.provision, "Reserve or provision machines", CHANGES),
         Tool(tools.unprovision, "Unprovision machines", REMOVES),
         Tool(tools.configure, "Configure components", CHANGES),
@@ -52,6 +59,23 @@ def ifran_tools(tools: IfranTools, *, allow_commands: bool = False) -> list[Tool
     if allow_commands:
         listed.append(Tool(tools.run_command, "Run a command on machines", RUNS))
     return listed
+
+
+def new_network(request: str) -> str:
+    """Bring up the network you describe, such as "OCUDU ZMQ, 2 CUs, 3 DUs and 3 UEs on 6 xlarge VMs"."""
+    return f"""\
+I want this network: {request}
+
+1. Read ifran://guide/networks, then ifran_get_status: if a network is still up, tell me and stop.
+2. Write the metamodel and the deployment model for it. Keep IFRAN's defaults wherever I said nothing.
+3. Check them with ifran_check_network, and fix them until it finds no problem.
+4. Show me the summary in a few lines (machines, with flavor and what runs where; RAN components and their UEs), the
+   warnings, and each choice you made that I did not ask for. Then wait for my go-ahead.
+5. ifran_new_network, then ifran_deploy(layer="network"). Follow it with ifran_get_actions(action=...,
+   wait_seconds=300) until it ends.
+6. Report each layer as done or failed. For a failure, read the logs of the failed components (ifran_get_logs) and
+   quote the lines that say why.
+"""
 
 
 def build_server(
@@ -68,7 +92,11 @@ def build_server(
     return make_server(
         "ifran",
         tools=ifran_tools(tools, allow_commands=allow_commands),
-        resources=[Resource("ifran://deployment", tools.deployment)],
+        resources=[
+            Resource("ifran://deployment", tools.deployment),
+            Resource("ifran://guide/networks", tools.guide, mime_type="text/markdown"),
+        ],
+        prompts=[] if read_only else [Prompt(new_network, "Bring up a new network")],
         instructions=INSTRUCTIONS,
         read_only=read_only,
         max_calls_per_minute=max_calls_per_minute,
@@ -80,9 +108,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         prog="ifran-mcp", description="Serve an IFRAN deployment to an AI agent, on stdio."
     )
-    parser.add_argument("--metamodel", required=True, help="the metamodel file (YAML)")
+    parser.add_argument("--metamodel", required=True, help="the metamodel file (YAML); may not exist yet")
     parser.add_argument(
-        "--deployment-model", required=True, help="the deployment model file (YAML), updated after each action"
+        "--deployment-model",
+        required=True,
+        help="the deployment model file (YAML), updated after each action; when neither file exists, no network yet",
     )
     parser.add_argument("--read-only", action="store_true", help="leave out the tools that act on the network")
     parser.add_argument(
