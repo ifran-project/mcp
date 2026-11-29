@@ -14,7 +14,9 @@ running = await serve(server)              # or over HTTP, from a notebook
 import asyncio
 import contextlib
 import ipaddress
+import os
 import socket
+import sysconfig
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
@@ -111,6 +113,14 @@ class RateLimit:
         return await call_next(ctx)
 
 
+def find_ansible() -> None:
+    """Put this Python's scripts folder (ansible-playbook, installed with IFRAN) first on the PATH, if not there."""
+    scripts = sysconfig.get_path("scripts")
+    path = os.environ.get("PATH", "")
+    if scripts not in path.split(os.pathsep):
+        os.environ["PATH"] = os.pathsep.join([scripts, path]) if path else scripts
+
+
 def make_server(  # noqa: PLR0913 - the parts of a server
     name: str,
     *,
@@ -126,7 +136,11 @@ def make_server(  # noqa: PLR0913 - the parts of a server
     ``name`` is the installed package the server belongs to (it gives the version) and starts each tool's name
     (``ifran`` serves ``get_status`` as ``ifran_get_status``). With ``read_only``, the tools not marked read only are
     left out. Two tools with one name are refused.
+
+    IFRAN runs ``ansible-playbook`` from the PATH: this Python's scripts folder, where it was installed with IFRAN, is
+    put first on it (an MCP client starts the server from its path, without activating its environment).
     """
+    find_ansible()
     server = MCPServer(
         name,
         title=name.upper(),

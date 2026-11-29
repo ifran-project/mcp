@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import os
 import shutil
+import sysconfig
 from pathlib import Path
 
 import pytest
@@ -93,6 +95,16 @@ async def test_read_only_leaves_out_the_tools_that_act(tools):
     async with Client(build_server(tools, read_only=True)) as client:
         names = [tool.name for tool in (await client.list_tools()).tools]
     assert names == ["ifran_get_status", "ifran_get_logs", "ifran_get_actions", "ifran_check_network"]
+
+
+def test_a_server_started_outside_its_environment_finds_ansible_playbook(tools, monkeypatch):
+    # An MCP client starts .../venv/bin/ifran-mcp without activating the venv: IFRAN's ansible-playbook is beside it
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    build_server(tools)
+    scripts = sysconfig.get_path("scripts")
+    assert os.environ["PATH"].split(os.pathsep) == [scripts, "/usr/bin", "/bin"]
+    build_server(tools)  # once only
+    assert os.environ["PATH"].split(os.pathsep).count(scripts) == 1
 
 
 async def test_an_action_runs_in_the_background_and_updates_the_saved_model(tools):

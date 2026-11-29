@@ -7,6 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- Both servers: started by an MCP client from their path, without their environment activated (as `claude mcp
+  add` does), they could not deploy or run iperf3: IFRAN runs `ansible-playbook` from the PATH. They now put their
+  Python's scripts folder, where it is installed with IFRAN, first on the PATH.
+
 ### Added
 - `nador-mcp`: `nador_start_experiment(all_metrics=True)` records every RAN, core and probe metric of NADOR's metric
   registry in the run, so the analysis tools see them all, not only the named queries.
