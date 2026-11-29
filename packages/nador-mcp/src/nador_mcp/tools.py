@@ -765,7 +765,7 @@ class NadorTools:
 
         No window is taken as a reference, whatever the experiment: a shift splits a series in two parts whose medians
         differ by many times its sample-to-sample noise and by a real share of its query's scale. Each finding is
-        evidence to cite (series, query, medians before and after, samples, when); largest first.
+        evidence to cite (series, query, medians before and after, samples, when); those that stand out most first.
         """
         loaded = await self._analysed_run(run)
         found = await self._shifts(run, loaded)
@@ -829,7 +829,7 @@ class NadorTools:
         )  # fmt: skip
 
     async def get_timeline(self, run: RunName, window: Window = None, cursor: Cursor = None) -> results.RunTimeline:
-        """A recorded run's events in time order: sections, UEs, error bursts in its logs, its largest shifts.
+        """A recorded run's events in time order: sections, UEs, error bursts in its logs, the shifts standing out most.
 
         UEs are seen, lost or moved to another gNB; nador_find_shifts gives the evidence of each shift. Events close
         in time are worth reading together (nador_get_around); whether one caused another is checked with another run.

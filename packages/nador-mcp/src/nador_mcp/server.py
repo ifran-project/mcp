@@ -44,10 +44,11 @@ Handover: nador_watch_handover before triggering it, then nador_get_handover_rep
 Experiments: nador_start_experiment returns a handle; pass it to nador_run_traffic (iperf3 from the UEs, recorded as
 a section) and nador_mark_section (where a part of the experiment, such as a handover, starts), then
 nador_finish_experiment collects the evidence. nador_read_run reads a run.
-Analysing a recorded run, whatever the experiment: nador_get_timeline (sections, UEs, error bursts, largest shifts),
-nador_find_shifts (where each series changes level, starts or stops), nador_get_around (what happened near a moment),
-nador_summarize and nador_compare_windows (any window: a section or start:end seconds). They are observations: say
-what you observed with its evidence, and mark any explanation as a hypothesis to check with another run.
+Analysing a recorded run, whatever the experiment: nador_get_timeline (sections, UEs, error bursts, the shifts that
+stand out most), nador_find_shifts (where each series changes level, starts or stops), nador_get_around (what
+happened near a moment), nador_summarize and nador_compare_windows (any window: a section or start:end seconds). They
+are observations: say what you observed with its evidence, and mark any explanation as a hypothesis to check with
+another run.
 """
 
 # A tool that records something (an iperf3 test, an experiment): it changes nothing that exists, and repeating it

@@ -237,8 +237,11 @@ class RunShift(BaseModel):
     after: float | None = Field(description="Median of the samples after; None when it stops")
     samples_before: int
     samples_after: int
-    noise: float | None = Field(description="The change in sample-to-sample noise of the series")
-    share: float = Field(description="The change as a share of the query's scale: how shifts rank")
+    noise: float | None = Field(
+        description="The change in the series' noise (from sample to sample or around its levels, the larger): how "
+        "much it stands out of how the series moves anyway, which is how shifts rank"
+    )
+    share: float = Field(description="The change as a share of the query's scale")
 
 
 class RunShifts(BaseModel):
@@ -246,7 +249,10 @@ class RunShifts(BaseModel):
 
     run: str
     counts: dict[str, int] = Field(description="Findings of each kind: shift, starts, stops")
-    shifts: list[RunShift] = Field(description="A page of the findings of the kind asked, largest first")
+    shifts: list[RunShift] = Field(
+        description="A page of the findings of the kind asked, those that stand out most first: the 5G and probe "
+        "metrics before the platform's, and one change seen in several series of a metric once"
+    )
     next_cursor: str | None = Field(description="Pass it as cursor for the next page; None at the end")
 
 
