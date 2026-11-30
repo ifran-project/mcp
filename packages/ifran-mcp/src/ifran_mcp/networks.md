@@ -87,6 +87,39 @@ These come from IFRAN's split tutorial ("each DU has its own Cell ID and PCI"). 
 IFRAN derives the duplex mode and the ARFCNs it can from the band. A containerized UE lists the bands it scans in
 `config.nrBands`.
 
+#### TDD pattern
+
+A TDD band (n78 by default) has a `tddConfiguration`, which IFRAN passes to OAI and OCUDU as written:
+
+```yaml
+tddConfiguration:
+  periodicityMilliseconds: 5    # 0.5, 0.625, 1, 1.25, 2, 2.5, 3, 4, 5 or 10
+  nrofDownlinkSlots: 7          # full downlink slots, first
+  nrofDownlinkSymbols: 6        # then one special slot: downlink symbols,
+  nrofUplinkSymbols: 4          #   guard symbols, uplink symbols (at most 14 in all)
+  nrofUplinkSlots: 2            # then full uplink slots, last
+```
+
+- **Write all five fields.** A field you leave out takes its default (above), not a value that fits yours: only
+  `nrofUplinkSlots: 4` gives 7 + 1 + 4 = 12 slots in a 5 ms period that has 10.
+- **The slots must fit the period.** At a spacing of S kHz, a period of P ms has P × S / 15 slots (30 kHz: 2 per ms,
+  so 10 in 5 ms, 5 in 2.5 ms). Downlink slots, the special slot (when it has symbols) and uplink slots must fit in
+  it; slots left over are flexible. Keep a full downlink slot (SSB, PDCCH) and some uplink.
+- **The check shows the pattern it will configure**, slot by slot (D downlink, S special, U uplink, F flexible), in
+  each gNB's or DU's `radio` of the summary: show it to the user.
+
+Patterns at 30 kHz (n78):
+
+| Pattern | Fields (period, DL slots, DL symbols, UL symbols, UL slots) | Use |
+| --- | --- | --- |
+| `DDDDDDDSUU` | 5, 7, 6, 4, 2: IFRAN's default | Downlink-heavy; the one deployed in NADOR's tests (OAI RFsim) |
+| `DDDSU` | 2.5, 3, 6, 4, 1 | Balanced, shorter period |
+| `DDSUU` | 2.5, 2, 6, 4, 2 | More uplink |
+| `DSUUU` | 2.5, 1, 6, 4, 3 | Uplink-heavy |
+
+Only IFRAN's default has been run in NADOR's tests; the others follow the same rules and pass the check, but a gNB
+can still refuse a pattern its scheduler does not support: after deploying, read its logs (`ifran_get_logs`).
+
 ## The deployment model
 
 ```yaml

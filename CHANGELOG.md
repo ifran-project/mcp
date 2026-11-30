@@ -7,7 +7,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- `nador-mcp`: `nador_run_traffic` in an experiment ends a section `nador_mark_section` left open before opening
+  the test's own section, and says so (`ended_section`). Before, the two overlapped: a marked "idle" section went on
+  through the traffic test, and the analysis of that window mixed both.
+- Both servers: started by an MCP client from their path, without their environment activated (as `claude mcp
+  add` does), they could not deploy or run iperf3: IFRAN runs `ansible-playbook` from the PATH. They now put their
+  Python's scripts folder, where it is installed with IFRAN, first on the PATH.
+
 ### Added
+- `ifran-mcp`: `ifran_check_network` checks each gNB's and DU's TDD pattern, which IFRAN passes to OAI and OCUDU as
+  written: whole slots in the period at its subcarrier spacing, downlink, special and uplink slots that fit, at most
+  14 symbols in the special slot, a downlink slot and some uplink. A pattern written in part takes its other fields'
+  defaults, which may not fit: the check says so. Its summary gives each gNB's and DU's radio as IFRAN will configure
+  it, defaults included, with the TDD pattern slot by slot (`DDDDDDDSUU`). The networks guide gives the rules and
+  patterns to start from.
+- `nador-mcp`: an agent can deploy NADOR's monitoring itself, on a network `ifran-mcp` brought up.
+  `nador_check_profile` checks a monitoring profile against the network without deploying anything (every metric
+  and option written out, each target found, the RAN settings `ran_kpis` or `csi` need first, with NADOR's OAI
+  charts for `ran_kpis` on an OAI RAN, UEs already attached), and `nador_deploy_monitoring` deploys it in the
+  background. The `nador://guide/profiles` resource says how to write one. `nador-mcp` starts without a monitoring
+  model (`--model` not existing yet, with `--ifran-model`), and saves it after every change, so it starts again from
+  what is deployed.
+- `nador-mcp`: `nador_start_experiment(all_metrics=True)` records every RAN, core and probe metric of NADOR's metric
+  registry in the run, so the analysis tools see them all, not only the named queries.
+- `nador-mcp`: `nador_get_timeline`, `nador_find_shifts`, `nador_get_around`, `nador_summarize` and
+  `nador_compare_windows` analyse a recorded run with NADOR's `nador.analysis`, assuming nothing about what its
+  sections mean: where each series changes, what happened around a moment, and any window, alone or against another.
+  The `analyze_run` prompt asks for an answer that separates observations from hypotheses. Needs a NADOR with
+  `nador.analysis` and its metric registry.
 - `ifran-mcp`: an agent can write a new network itself. `ifran_check_network` checks a metamodel and a deployment
   model as IFRAN would, before anything is created: IFRAN's own parsing, every reference between components, the
   provisioners and node roles, the identities that must differ, and one UE per DU with OCUDU over ZMQ. It answers

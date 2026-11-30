@@ -83,6 +83,11 @@ class PlannedComponent(BaseModel):
     type: str
     implementation: str | None
     connects_to: list[str] = Field(description="The components it references: its CU-CP, its DUs, its RU...")
+    radio: str | None = Field(
+        default=None,
+        description="A gNB's or DU's radio as IFRAN will configure it, defaults included: band, bandwidth, spacing, "
+        "and the TDD pattern slot by slot (D downlink, S special, U uplink, F flexible)",
+    )
 
 
 class NetworkSummary(BaseModel):

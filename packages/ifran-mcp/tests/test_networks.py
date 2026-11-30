@@ -133,6 +133,10 @@ async def test_a_network_ifran_can_deploy_is_ok_with_its_summary(empty):
     assert components["du1"]["connects_to"] == ["cucp", "cuup", "sim_ru"]
     assert components["du1"]["implementation"] == "oai"
     assert components["ue2"]["connects_to"] == ["du2", "sim_ru"]
+    assert components["du1"]["radio"] == (  # every default shown: what the cell will be
+        "n78, 40 MHz, 30 kHz spacing, TDD 5 ms: DDDDDDDSUU (7 DL slots, special 6 DL + 4 UL symbols, 2 UL slots)"
+    )
+    assert components["cucp"]["radio"] is None
 
 
 async def test_parsing_problems_name_their_path_in_the_file(empty):
@@ -162,7 +166,7 @@ async def test_identities_roles_and_provisioners_are_checked(empty):
         result = await check(client, metamodel, deployment_model)
     assert not result["ok"]
     assert "DUs of cucp must differ in gnbDuId: du1, du2 share 1" in result["problems"]
-    assert "ue1 (ues containerized): no node has the roles ['ue']" in result["problems"]
+    assert "ue1 (ues containerized): no node has the roles ['ue']; give them to a node" in result["problems"]
     assert any(
         p.startswith("vm-ues: NODE 'vm-ues' references undefined provisioner 'slices'") for p in result["problems"]
     )
@@ -294,9 +298,57 @@ async def test_components_pinned_to_a_node_need_its_roles_and_an_unused_ric_is_p
     )
     async with Client(build_server(empty)) as client:
         result = await check(client, metamodel, deployment_model)
-    assert "cucp (ran cu_cp): no node has the roles ['cu_cp', 'ran']" in result["problems"]
+    assert "cucp (ran cu_cp): no node has the roles ['cu_cp', 'ran']; give them to a node" in result["problems"]
     assert "du1: its node 'vm-core' needs the roles ['ran']" in result["problems"]
     assert any(p.startswith("du2: node_name 'vm-gpu' is not a node") for p in result["problems"])
     assert any(
         w.startswith("The RIC (ric) is deployed, but no RAN component connects to it") for w in result["warnings"]
     )
+
+
+async def test_ifran_s_default_ric_with_no_ric_node_is_a_problem_that_says_how_to_leave_it_out(empty):
+    metamodel = METAMODEL.replace("ric: {components: {}}\n", "")  # IFRAN's default metamodel keeps its RIC
+    async with Client(build_server(empty)) as client:
+        result = await check(client, metamodel, DEPLOYMENT_MODEL)
+    (problem,) = [p for p in result["problems"] if p.startswith("ric (ric")]
+    assert problem.endswith("or leave the RIC out with ric: {components: {}} in the metamodel")
+
+
+def tdd(du: str, pattern: str) -> str:
+    """The test network with this TDD pattern on a DU."""
+    config = "{gnbDuId: 1, nrCellId: 1, physicalCellId: 1, cu_cp: cucp, cu_up: cuup"
+    return changed(
+        METAMODEL,
+        f"    {du}: {{type: du, config: {config}}}}}",
+        f"    {du}: {{type: du, config: {config}, radioConfiguration: {{tddConfiguration: {pattern}}}}}}}",
+    )
+
+
+async def test_a_tdd_pattern_written_in_part_is_completed_by_defaults_that_may_not_fit(empty):
+    async with Client(build_server(empty)) as client:
+        result = await check(client, tdd("du1", "{nrofUplinkSlots: 4}"))
+    (problem,) = result["problems"]
+    assert problem.startswith("du1: radioConfiguration.tddConfiguration: 7 DL slots + 1 special + 4 UL slots = 12, ")
+    assert "a 5 ms period at 30 kHz has 10 slots; write all five fields" in problem
+    components = {c["name"]: c for c in result["summary"]["components"]}
+    assert ": DDDDDDDSUUUU (" in components["du1"]["radio"]  # what the defaults made of it
+
+
+async def test_tdd_patterns_must_fit_whole_slots_and_14_symbols_and_carry_both_directions(empty):
+    cases = {
+        "{periodicityMilliseconds: 0.625}": "a 0.625 ms period is not a whole number of slots at 30 kHz (1.25)",
+        "{nrofDownlinkSymbols: 10, nrofUplinkSymbols: 6}": "16 DL + UL symbols in the special slot, which has 14",
+        "{nrofDownlinkSlots: 0, nrofDownlinkSymbols: 6, nrofUplinkSlots: 2, nrofUplinkSymbols: 4}": "no full downlink",
+        "{nrofDownlinkSlots: 7, nrofDownlinkSymbols: 6, nrofUplinkSlots: 0, nrofUplinkSymbols: 0}": "no uplink at all",
+    }
+    async with Client(build_server(empty)) as client:
+        for pattern, expected in cases.items():
+            problems = (await check(client, tdd("du1", pattern)))["problems"]
+            assert any(expected in problem for problem in problems), (pattern, problems)
+        shorter = "{periodicityMilliseconds: 2.5, nrofDownlinkSlots: 3, nrofDownlinkSymbols: 6, nrofUplinkSymbols: 4, "
+        result = await check(client, tdd("du1", shorter + "nrofUplinkSlots: 1}"))
+        assert result["ok"], result["problems"]
+        components = {c["name"]: c for c in result["summary"]["components"]}
+        assert ": DDDSU (" in components["du1"]["radio"]
+        flexible = await check(client, tdd("du1", shorter + "nrofUplinkSlots: 0}"))
+        assert any("1 of the 5 slots are neither downlink nor uplink" in w for w in flexible["warnings"])

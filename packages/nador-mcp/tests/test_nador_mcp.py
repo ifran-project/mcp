@@ -10,8 +10,10 @@ from mcp.client import Client
 from mcp.server.mcpserver import MCPServer
 from nador.artifacts import collectors
 from nador.artifacts.loki_export import log_query, ran_log_filter
+from nador.deployment import MonitoringManagement
 from nador.handover import HandoverReport
 from nador.handover.report import Step
+from support import TARGETS as PROFILE_TARGETS
 from support import manager, matrix, network, options, profile
 
 from ifran_mcp.serving import PAGE
@@ -22,7 +24,15 @@ from nador_mcp import tools as mcp_tools
 SESSION = {"rtt": options("rtt")}
 WRITE_TOOLS = {
     f"nador_{name}"
-    for name in ("set_metric", "remove_metric", "start_experiment", "run_traffic", "mark_section", "finish_experiment")
+    for name in (
+        "deploy_monitoring",
+        "set_metric",
+        "remove_metric",
+        "start_experiment",
+        "run_traffic",
+        "mark_section",
+        "finish_experiment",
+    )
 }
 TARGETS = {"status": "success", "data": {"activeTargets": []}}
 
@@ -71,7 +81,7 @@ async def test_every_tool_declares_its_title_inputs_and_outputs_in_a_fixed_order
         tools = (await client.list_tools()).tools
     expected = [f"nador_{t.function.__name__}" for t in mcp_server.nador_tools(NadorTools(manager(profile())))]
     assert [tool.name for tool in tools] == expected
-    assert len(tools) == 17
+    assert len(tools) == 24
     assert all(tool.title and tool.description and tool.output_schema for tool in tools)
     minutes = next(tool for tool in tools if tool.name == "nador_query_metric").input_schema["properties"]["minutes"]
     assert (minutes["minimum"], minutes["maximum"]) == (1, 60)  # the model sees the limits before calling
@@ -480,6 +490,18 @@ async def test_only_runs_of_the_runs_folder_can_be_read(tmp_path):
     assert await call(server, "list_runs") == {"runs": [], "next_cursor": None}
 
 
+async def test_a_run_linked_into_the_runs_folder_is_listed_and_read(tmp_path):
+    kept = tmp_path / "archive" / "run1"
+    kept.mkdir(parents=True)
+    (kept / "experiment_metadata.json").write_text(json.dumps({"name": "load", "status": "completed"}))
+    (tmp_path / "results").mkdir()
+    (tmp_path / "results" / "linked").symlink_to(kept)
+    server = nador(runs=tmp_path / "results")
+    assert [run["run"] for run in (await call(server, "list_runs"))["runs"]] == ["linked"]
+    assert (await call(server, "read_run", run="linked"))["status"] == "completed"
+    assert "Unknown run 'linked/..'" in await error(server, "read_run", run="linked/..")
+
+
 async def test_a_run_with_iperf_reports_lists_them(tmp_path):
     run = tmp_path / "run1"
     run.mkdir()
@@ -494,11 +516,13 @@ async def test_a_run_with_iperf_reports_lists_them(tmp_path):
 # Command line
 
 
-def test_the_command_serves_the_saved_deployment_on_stdio(monkeypatch):
+def test_the_command_serves_the_saved_deployment_on_stdio(monkeypatch, tmp_path):
     served = []
+    saved = tmp_path / "d.yaml"
+    saved.write_text("{}")
     monkeypatch.setattr(mcp_server.MonitoringManagement, "from_yaml_files", lambda m, d: manager(profile()))
     monkeypatch.setattr(MCPServer, "run", lambda self, transport: served.append((self, transport)))
-    mcp_server.main(["--metamodel", "m.yaml", "--model", "d.yaml", "--read-only", "--prometheus-url", "http://p"])
+    mcp_server.main(["--metamodel", "m.yaml", "--model", str(saved), "--read-only", "--prometheus-url", "http://p"])
     ((server, transport),) = served
     assert transport == "stdio"
     assert server.name == "nador"
@@ -600,6 +624,7 @@ async def test_traffic_runs_from_the_ues_and_is_recorded_in_the_experiment(tmp_p
         "received_mbps": 98.77,
         "retransmits": 3,
         "error": None,
+        "ended_section": None,
     }
     await call(server, "run_traffic", client="ue1", direction="downlink", **TEST)  # set up once, then reused
     assert FakeIperf.managers == ["UEManagement"]
@@ -616,6 +641,23 @@ async def test_traffic_runs_from_the_ues_and_is_recorded_in_the_experiment(tmp_p
     run = await call(server, "finish_experiment", experiment=experiment)
     assert run["iperf"] == ["ue1_uplink_4  ERROR unable to connect to server"]
     assert [line for line in run["timeline"] if "ue1_uplink_4" in line]  # the test is a section of the run
+
+
+async def test_a_traffic_test_ends_the_marked_section_so_sections_never_overlap(tmp_path, http, monkeypatch):
+    monkeypatch.setattr(mcp_tools, "Iperf", FakeIperf)
+    monkeypatch.setattr(mcp_tools, "UEManagement", UEManagement)
+    http.routes["/api/v1/query_range"] = lambda q: matrix()
+    monkeypatch.setattr(collectors, "prometheus_connection", through(http.url))
+    server = nador(runs=tmp_path, run_options={"collect_setup": False, "collect_ue_context": False})
+    experiment = (await call(server, "start_experiment", name="load"))["experiment"]
+    await call(server, "mark_section", experiment=experiment, name="idle")
+    test = await call(server, "run_traffic", client="ue1", direction="downlink", experiment=experiment, **TEST)
+    assert test["ended_section"] == "idle"
+    assert "No section is open" in await error(server, "mark_section", experiment=experiment)  # nothing left open
+    await call(server, "finish_experiment", experiment=experiment)
+    events = [json.loads(line) for line in (tmp_path / experiment / "timeline_events.jsonl").read_text().splitlines()]
+    sections = [(e["name"], e["phase"]) for e in events if e.get("level") == "section"]
+    assert sections == [("idle", "start"), ("idle", "end"), (test["test"], "start"), (test["test"], "end")]
 
 
 # What the RAN needs, through IFRAN
@@ -639,3 +681,180 @@ async def test_without_ifran_s_file_nador_runs_alone_on_its_saved_model(tmp_path
     assert "IFRAN's deployment model file" in await error(server, "set_metric", metric="rtt", running=False)
     alone = build_server(NadorTools(manager(profile()), runs=tmp_path))
     assert "rtt is not deployed" in await error(alone, "set_metric", metric="rtt", running=False)
+
+
+def recorded_run(runs, name="run1"):
+    """A run folder as ExperimentRun saves it: a baseline, a traffic section, and an RTT that rises with traffic."""
+    directory = runs / name
+    directory.mkdir(parents=True)
+    t0 = 1_700_000_000.0
+    (directory / "experiment_metadata.json").write_text(json.dumps({"name": "iperf", "status": "completed"}))
+    events = [("baseline", 0, 10), ("traffic", 10, 30)]
+    (directory / "timeline_events.jsonl").write_text(
+        "".join(
+            json.dumps({"level": "section", "phase": phase, "name": section, "epoch": t0 + at, "status": "completed"})
+            + "\n"
+            for section, start, end in events
+            for phase, at in (("start", start), ("end", end))
+        )
+    )
+    query = "rate(gtp_teid_latency_observed_ns_sum[5s]) / rate(gtp_teid_latency_observed_ns_count[5s]) / 1000000"
+    rows = ["query_name,query,timestamp,value,metric_json"]
+    for t in range(30):
+        value = 10 + (0.5 if t % 2 else -0.5) + (30 if t >= 15 else 0)
+        labels = json.dumps({"imsi": "001010000000101", "probe_role": "upf"}).replace('"', '""')
+        rows.append(f'direct_mean_ms_5s,"{query}",{t0 + t},{value},"{labels}"')
+    (directory / "prometheus_timeseries.csv").write_text("\n".join(rows) + "\n")
+    return name
+
+
+async def test_where_a_run_changed_comes_with_its_evidence(tmp_path):
+    run = recorded_run(tmp_path)
+    server = nador(runs=tmp_path)
+    found = await call(server, "find_shifts", run=run)
+    assert found["counts"] == {"shift": 1, "starts": 0, "stops": 0}
+    (shift,) = found["shifts"]
+    assert shift["about"]["series"] == '{imsi="001010000000101",probe_role="upf"}'
+    assert (shift["offset"], shift["before"], shift["after"]) == (15.0, 9.5, 40.5)
+    assert (shift["about"]["unit"], shift["about"]["better"]) == ("ms", "lower")
+    assert shift["about"]["query"].startswith("rate(gtp_teid_latency_observed_ns_sum")
+
+
+async def test_windows_are_summarized_and_compared_as_the_agent_chooses(tmp_path):
+    run = recorded_run(tmp_path)
+    server = nador(runs=tmp_path)
+    (summary,) = (await call(server, "summarize", run=run, contains="001010000000101", window="15:30"))["summaries"]
+    (difference,) = (await call(server, "compare_windows", run=run, a="baseline", b="15:30"))["differences"]
+    assert (summary["summary"]["window"], summary["summary"]["samples"]) == ("15:30", 15)
+    assert (summary["summary"]["minimum"], summary["summary"]["maximum"]) == (39.5, 40.5)
+    assert (difference["a"]["median"], difference["b"]["median"], difference["change"]) == (10.0, 40.5, 30.5)
+
+
+async def test_the_timeline_and_what_happened_around_a_moment(tmp_path):
+    run = recorded_run(tmp_path)
+    server = nador(runs=tmp_path)
+    timeline = await call(server, "get_timeline", run=run)
+    near = await call(server, "get_around", run=run, offset=15, within=1)
+    assert [event["what"] for event in timeline["events"]][:2] == [
+        "section baseline started",
+        "section baseline ended (completed)",
+    ]
+    assert near["events"][0]["kind"] == "shift"
+    assert near["events"][0]["offset"] == 15.0
+
+
+async def test_an_unknown_run_or_window_is_a_tool_error_that_says_what_exists(tmp_path):
+    run = recorded_run(tmp_path)
+    async with Client(nador(runs=tmp_path)) as client:
+        unknown = await client.call_tool("nador_find_shifts", {"run": "../etc"})
+        window = await client.call_tool("nador_summarize", {"run": run, "contains": "x", "window": "idle"})
+        prompts = (await client.list_prompts()).prompts
+        prompt = await client.get_prompt("analyze_run", {"run": run})
+    assert unknown.is_error
+    assert "Unknown run" in unknown.content[0].text
+    assert window.is_error
+    assert "['baseline', 'traffic']" in window.content[0].text
+    assert [p.name for p in prompts] == ["analyze_run"]
+    assert "do not assume a baseline" in prompt.messages[0].content.text
+
+
+async def test_an_experiment_can_record_every_metric_of_the_registry(tmp_path, http, monkeypatch):
+    http.routes["/api/v1/query_range"] = lambda q: matrix(({}, [(float(q["start"]), "1")]))
+    monkeypatch.setattr(collectors, "prometheus_connection", through(http.url))
+    server = nador(runs=tmp_path, run_options={"collect_setup": False, "collect_ue_context": False})
+    experiment = (await call(server, "start_experiment", name="all", all_metrics=True))["experiment"]
+    await call(server, "mark_section", experiment=experiment, name="work")
+    await call(server, "finish_experiment", experiment=experiment)
+    summary = json.loads((tmp_path / experiment / "prometheus_export_summary.json").read_text())
+    assert {"registry_ran", "registry_core", "registry_user_plane"} <= {query["name"] for query in summary["queries"]}
+
+
+# Deploying the monitoring
+
+
+def ifran_files(directory, *, installed=True):
+    """The two files ifran-mcp keeps: an Open5GS core and an OAI gNB, deployed up to the RAN."""
+    net = network()
+    model = net.deployment_model.model_dump(mode="json")
+    for layer in ("core", "ran"):
+        for index, component in enumerate(model[layer]["components"].values()):
+            component["is_installed"] = installed
+            if installed:
+                component["network_info"] = f"10.244.0.{index + 2}"  # IFRAN records the pod address on install
+    metamodel, deployment = directory / "metamodel.yaml", directory / "deployment_model.yaml"
+    metamodel.write_text(yaml.safe_dump(net.metamodel.model_dump(mode="json")))
+    deployment.write_text(yaml.safe_dump(model))
+    return {"metamodel_file": metamodel, "ifran_model_file": deployment}
+
+
+def undeployed(tmp_path, **kwargs):
+    return NadorTools(None, runs=tmp_path, model_file=tmp_path / "monitoring_model.yaml", **kwargs)
+
+
+async def test_with_no_monitoring_yet_the_tools_say_how_to_deploy_it(tmp_path):
+    server = build_server(undeployed(tmp_path, **ifran_files(tmp_path)))
+    assert "nador_deploy_monitoring" in await error(server, "get_monitoring")
+    assert yaml.safe_load(await resource(server, "nador://profile"))["next"].startswith("No monitoring deployed yet")
+    assert sorted(json.loads(await resource(server, "nador://network"))["ran"]) == ["gnb"]
+    assert "## Targets" in await resource(server, "nador://guide/profiles")
+
+
+async def test_a_profile_is_checked_against_the_network_before_anything_is_deployed(tmp_path):
+    server = build_server(undeployed(tmp_path, **ifran_files(tmp_path)))
+    good = await call(server, "check_profile", profile=yaml.safe_dump(profile(metrics={"rtt": options("rtt")})))
+    assert good["ok"], good["problems"]
+    assert good["metrics"] == ["rtt"]
+    assert "gnb (gnb)" in good["targets"]
+    unwritten = profile(metrics={"ngap": True})
+    del unwritten["metrics"]["host"]["logs"]
+    missing = await call(server, "check_profile", profile=yaml.safe_dump(unwritten))
+    assert any("ngap: list every option" in p for p in missing["problems"])
+    assert any("metrics.host.logs: write true, false or its options" in p for p in missing["problems"])
+    unknown = profile(targets=[{**PROFILE_TARGETS["gnb"], "component": "gnb9"}])
+    assert not (await call(server, "check_profile", profile=yaml.safe_dump(unknown)))["ok"]
+    assert "not valid YAML" in (await call(server, "check_profile", profile="metrics: ["))["problems"][0]
+
+
+async def test_ran_kpis_on_an_oai_ran_deployed_without_nador_s_charts_asks_to_deploy_it_again_with_them(tmp_path):
+    server = build_server(undeployed(tmp_path, **ifran_files(tmp_path)))
+    kpis = profile(metrics={"ran_kpis": options("ran_kpis")})
+    (problem,) = (await call(server, "check_profile", profile=yaml.safe_dump(kpis)))["problems"]
+    assert problem.startswith("ran_kpis or csi need settings in the RAN, applied before it is deployed. Call ifran_co")
+    assert "assets/ran/oai/oai-gnb" in problem  # NADOR's OAI charts: the metrics-parser sidecar
+    assert "ifran_remove(layer='ran') first, since the RAN is deployed without them" in problem
+
+
+async def test_before_the_ran_is_deployed_the_check_says_what_it_needs(tmp_path):
+    server = build_server(undeployed(tmp_path, **ifran_files(tmp_path, installed=False)))
+    kpis = profile(metrics={"ran_kpis": options("ran_kpis")})
+    settings, not_deployed = (await call(server, "check_profile", profile=yaml.safe_dump(kpis)))["problems"]
+    assert "assets/ran/oai/oai-gnb" in settings
+    assert "then ifran_deploy(layer='ran'), then check the profile again" in settings
+    assert not_deployed.startswith("The RAN is not deployed (gnb)")
+
+
+async def test_the_ran_must_be_deployed_before_the_monitoring(tmp_path):
+    server = build_server(undeployed(tmp_path, **ifran_files(tmp_path, installed=False)))
+    (problem,) = (await call(server, "check_profile", profile=yaml.safe_dump(profile())))["problems"]
+    assert problem.startswith("The RAN is not deployed (gnb): ifran_deploy(layer='ran') first")
+
+
+async def test_the_monitoring_is_deployed_saved_and_then_changed_by_metric(ansible, tmp_path):
+    files = ifran_files(tmp_path)
+    tools = undeployed(tmp_path, **files)
+    server = build_server(tools)
+
+    def restarted():  # what nador-mcp reads at its next start
+        model = tmp_path / "monitoring_model.yaml"
+        return MonitoringManagement.from_yaml_files(files["metamodel_file"], model).deployment_model.monitoring
+
+    started = await call(server, "deploy_monitoring", profile=yaml.safe_dump(profile(metrics={"rtt": options("rtt")})))
+    deployed = await ended(server, started)
+    assert deployed["state"] == "done", deployed["error"]
+    assert deployed["output"]["metrics"] == "rtt"
+    assert "monitoring-controller" in ansible.releases("install")
+    assert restarted().metrics.available("rtt")
+    assert [m["metric"] for m in (await call(server, "get_monitoring"))["profile"]] == ["rtt"]
+    assert "deployed already" in await error(server, "deploy_monitoring", profile=yaml.safe_dump(profile()))
+    await ended(server, await call(server, "remove_metric", metric="rtt"))
+    assert not restarted().metrics.available("rtt")  # the file follows each change

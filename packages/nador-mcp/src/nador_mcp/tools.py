@@ -39,14 +39,18 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import AbstractContextManager, AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
+from importlib.resources import files
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import yaml
 from ifran.deployment import ProvisioningManagement, RANManagement, UEManagement
 from ifran.deployment.base import BaseManagement
 from ifran.models.deployment import DeploymentModel
 from ifran.utils.utils import ReferenceNotFoundError
 from mcp.server.mcpserver.exceptions import ToolError
+from metamodel_3gpp.models.metamodel import MetaModel
+from nador import analysis
 from nador.artifacts import ExperimentRun, iperf_summary
 from nador.artifacts.loki_export import log_query, query_logs, ran_log_filter
 from nador.artifacts.metrics_check_cli import check_targets, summarize_query
@@ -83,7 +87,20 @@ MAX_LINE_CHARS = 500  # per log line
 Minutes = Annotated[int, Field(ge=1, le=60, description="How many minutes back, up to now")]
 Metric = Annotated[str, Field(description="A metric of the profile, as nador_get_monitoring lists them (rtt...)")]
 ExperimentHandle = Annotated[str, Field(description="The experiment handle nador_start_experiment returned")]
+RunName = Annotated[str, Field(description="A run from nador_list_runs")]
+Window = Annotated[
+    str | None,
+    Field(
+        description='A section of the run, "start:end" in seconds from its first section such as "12:30", or none '
+        "for the whole run"
+    ),
+]
 RAN_METRICS = ("ran_kpis", "csi")  # the metrics that need settings in the RAN, applied before it is deployed
+ProfileYAML = Annotated[str, Field(description="The monitoring profile (YAML), as nador://guide/profiles describes")]
+NO_MONITORING = (
+    "No monitoring deployed yet: read nador://guide/profiles and nador://network, write a profile, check it with "
+    "nador_check_profile, then deploy it with nador_deploy_monitoring"
+)
 
 
 @dataclass
@@ -111,8 +128,10 @@ class Traffic:
 class NadorTools:
     """The tools of the NADOR MCP server, on one deployment.
 
-    ``monitoring`` is the deployed monitoring. With ``ifran_model_file``, IFRAN's deployment model file, the network is
-    read from that file, again each time it changes. Prometheus and Loki are reached through SSH tunnels to the
+    ``monitoring`` is the deployed monitoring, or None before nador_deploy_monitoring, which needs IFRAN's files
+    (``metamodel_file`` and ``ifran_model_file``). With ``ifran_model_file``, IFRAN's deployment model file, the network
+    is read from that file, again each time it changes. The monitoring model is saved in ``model_file`` after each
+    change, when given. Prometheus and Loki are reached through SSH tunnels to the
     Kubernetes control node, or directly at ``prometheus_url`` and ``loki_url``. Experiment runs are written and read
     under ``runs``, with ``run_options`` (``RunOptions`` fields); the actions are recorded in ``nador_actions.jsonl``
     there.
@@ -120,10 +139,12 @@ class NadorTools:
 
     def __init__(  # noqa: PLR0913 - the options of nador-mcp
         self,
-        monitoring: MonitoringManagement,
+        monitoring: MonitoringManagement | None,
         *,
         runs: str | Path = "results",
         ifran_model_file: str | Path | None = None,
+        metamodel_file: str | Path | None = None,
+        model_file: str | Path | None = None,
         prometheus_url: str | None = None,
         loki_url: str | None = None,
         run_options: dict[str, Any] | None = None,
@@ -131,6 +152,9 @@ class NadorTools:
         self._monitoring = monitoring
         self.runs = Path(runs)
         self.ifran_model_file = Path(ifran_model_file) if ifran_model_file else None
+        self.metamodel_file = Path(metamodel_file) if metamodel_file else None
+        self.model_file = Path(model_file) if model_file else None
+        self._deploying = False
         self._ifran_mtime: float | None = None
         self.prometheus_url = prometheus_url
         self.loki_url = loki_url
@@ -141,10 +165,14 @@ class NadorTools:
         self._experiments: dict[str, Experiment] = {}
         self._watches: dict[str, HandoverWatch] = {}
         self._traffic: dict[tuple[str, str, bool], Traffic] = {}
+        self._analysed: dict[str, tuple[float, analysis.Run]] = {}  # runs read for analysis, by run, with their mtime
+        self._shifts_found: dict[str, tuple[analysis.Run, list[analysis.Shift]]] = {}
 
     @property
     def monitoring(self) -> MonitoringManagement:
         """The monitoring, on the network as IFRAN's deployment model file has it now (when that file is given)."""
+        if self._monitoring is None:
+            raise ToolError(NO_MONITORING)
         if self.ifran_model_file is not None:
             if not self.ifran_model_file.is_file():
                 raise ToolError(f"IFRAN's deployment model file {self.ifran_model_file} does not exist")
@@ -162,11 +190,18 @@ class NadorTools:
 
     def profile(self) -> dict[str, Any]:
         """The monitoring profile as deployed: metrics, targets, images (no chart values)."""
+        if self._monitoring is None:
+            return {"profile": None, "next": NO_MONITORING}
         return self.monitoring.deployment_model.monitoring.model_dump(mode="json", exclude={"components"})
+
+    def guide(self) -> str:
+        """How to write a monitoring profile for nador_check_profile and nador_deploy_monitoring."""
+        return (files("nador_mcp") / "profiles.md").read_text(encoding="utf-8")
 
     def network(self) -> dict[str, Any]:
         """The 5G network NADOR monitors: core and RAN components, nodes and UEs (no credentials or tokens)."""
-        model = self.monitoring.deployment_model
+        manager: BaseManagement = self.monitoring if self._monitoring is not None else self._network()
+        model = manager.deployment_model
 
         def components(group: Any) -> dict[str, dict[str, Any]]:
             return {
@@ -185,7 +220,7 @@ class NadorTools:
             "kubernetes_control_node": model.params.k8s.master_node,
             "core": components(model.core),
             "ran": components(model.ran),
-            "ues": sorted(self.monitoring.metamodel.ues),
+            "ues": sorted(manager.metamodel.ues),
         }
 
     # --- metrics ---------------------------------------------------------------------------------------------------
@@ -478,31 +513,151 @@ class NadorTools:
             config = validate_deployment(data, explicit=True)
         except ValueError as error:
             raise ToolError(f"Invalid options for {metric}: {error}") from error
-        ran = self._ifran()  # a copy of IFRAN's deployment: NADOR's settings are applied to it, never to IFRAN's
-        before = {
-            name: component.model_dump(mode="json") for name, component in ran.deployment_model.ran.components.items()
-        }
-        problems = []
-        try:
-            check_ran_logs(ran, config)
-        except ValueError as error:
-            problems.append(str(error))
-        try:
-            configure_ran_monitoring(ran, config)
-        except ValueError as error:
-            problems.append(str(error))
-        components = {}
-        for name, component in ran.deployment_model.ran.components.items():
-            after = component.model_dump(mode="json")
-            changed = {field: value for field, value in after.items() if value != before[name].get(field)}
-            if changed:
-                components[name] = changed
+        components, problems = _ran_needs(self._ifran(), config)
         return results.RanSettings(
             metric=metric,
             satisfied=not components and not problems,
             ifran_configure={"layer": "ran", "components": components} if components else None,
             problems=problems,
         )
+
+    # --- deploying the monitoring ----------------------------------------------------------------------------------
+
+    def check_profile(self, profile: ProfileYAML) -> results.ProfileCheck:
+        """Check a monitoring profile against the network IFRAN deployed, without deploying anything.
+
+        It parses the profile as NADOR does (every metric written out, every option), finds each target in the
+        network, and says which RAN settings ran_kpis or csi need first (as ifran_configure arguments). It answers
+        with the problems to fix, warnings, and the metrics and targets it would deploy. Read nador://guide/profiles.
+        """
+        return self._check(profile)[0]
+
+    async def deploy_monitoring(self, profile: ProfileYAML) -> Action:
+        """Deploy NADOR's monitoring on the network with this profile, once nador_check_profile finds no problem.
+
+        Only when no monitoring is deployed yet; afterwards nador_set_metric and nador_remove_metric change it. Deploy
+        it after the RAN and before the UEs attach, so the session sniffers see them. It runs in the background (Helm
+        releases, a few minutes): follow it with nador_get_actions(action=..., wait_seconds=300).
+        """
+        if self._monitoring is not None or self._deploying:
+            raise ToolError("Monitoring is deployed already: nador_set_metric and nador_remove_metric change it")
+        result, monitoring = self._check(profile)
+        if not result.ok or monitoring is None:
+            raise ToolError("nador_check_profile finds problems: " + "; ".join(result.problems))
+        self._deploying = True
+
+        async def work() -> dict[str, str]:
+            try:
+                await monitoring.deploy(quiet=True)
+            finally:
+                self._deploying = False
+            self._monitoring = monitoring
+            self._ifran_mtime = self.ifran_model_file.stat().st_mtime if self.ifran_model_file else None
+            output = {"metrics": ", ".join(result.metrics), "targets": ", ".join(result.targets)}
+            if self._save():
+                output["model"] = str(self.model_file)
+            if result.warnings:
+                output["warnings"] = "; ".join(result.warnings)
+            return output
+
+        return self.actions.start("deploy_monitoring", {"metrics": result.metrics}, work)
+
+    def _check(self, profile: str) -> tuple[results.ProfileCheck, MonitoringManagement | None]:
+        """The check of a profile, and the monitoring it would deploy when there is no problem."""
+
+        def refused(*problems: str) -> tuple[results.ProfileCheck, None]:
+            return results.ProfileCheck(ok=False, problems=list(problems), warnings=[], metrics=[], targets=[]), None
+
+        config, parse_problems = self._parsed(profile)
+        if config is None:
+            return refused(*parse_problems)
+        network = self._network()
+        ran = network.deployment_model.ran.components
+        not_installed = sorted(name for name, component in ran.items() if not component.is_installed)
+        # What the RAN needs, as if it were not deployed yet: the settings to apply before (re)deploying it
+        undeployed = self._network()
+        for component in undeployed.deployment_model.ran.components.values():
+            component.is_installed = False
+        components, problems = _ran_needs(undeployed, config)
+        if components:
+            before = (
+                "ifran_deploy(layer='ran')"
+                if len(not_installed) == len(ran)
+                else (
+                    "ifran_remove(layer='ran') first, since the RAN is deployed without them, then "
+                    "ifran_deploy(layer='ran')"
+                )
+            )
+            problems.append(
+                "ran_kpis or csi need settings in the RAN, applied before it is deployed. Call ifran_configure with "
+                f"{json.dumps({'layer': 'ran', 'components': components})}, then {before}, then check the profile "
+                "again"
+            )
+        if not_installed:
+            problems.append(
+                f"The RAN is not deployed ({', '.join(not_installed)}): ifran_deploy(layer='ran') first; monitoring "
+                "watches deployed components"
+            )
+            return refused(*problems)
+        try:
+            monitoring = MonitoringManagement(preceding=network, config=config)
+            plan = monitoring.plan()
+        except (ValueError, KeyError, ReferenceNotFoundError) as error:
+            return refused(*problems, f"targets: {error}")
+        warnings = []
+        attached = sorted(
+            name for name, ue in network.deployment_model.ues.items() if getattr(ue, "is_installed", False)
+        )
+        if attached and config.needs_session_stack:
+            warnings.append(
+                f"UEs already attached ({', '.join(attached)}): the NGAP and PFCP sniffers only see sessions set up "
+                "after monitoring is deployed; ifran_remove(layer='ues') then ifran_deploy(layer='ues') afterwards"
+            )
+        metrics = [name for name in Metrics.model_fields if config.metrics.get(name) is not None]
+        targets = [f"{target.component} ({target.role or 'scraped'})" for target in plan.targets]
+        return (
+            results.ProfileCheck(
+                ok=not problems, problems=problems, warnings=warnings, metrics=metrics, targets=targets
+            ),
+            None if problems else monitoring,
+        )
+
+    def _parsed(self, profile: str) -> tuple[Any, list[str]]:
+        """The profile as NADOR reads it (every metric and option written out), or why it cannot be read."""
+        if self._monitoring is not None:
+            return None, ["Monitoring is deployed already: nador_set_metric and nador_remove_metric change it"]
+        try:
+            data = yaml.safe_load(profile)
+        except yaml.YAMLError as error:
+            return None, [f"profile: not valid YAML: {error}"]
+        if not isinstance(data, dict):
+            return None, ["profile: a mapping, with namespace, metrics and targets (nador://guide/profiles)"]
+        try:
+            return validate_deployment(data, source="Invalid profile", explicit=True), []
+        except ValueError as error:
+            return None, [line.strip(" -") for line in str(error).splitlines()[1:]] or [str(error)]
+
+    def _network(self) -> BaseManagement:
+        """The network as IFRAN's files have it now, before any monitoring."""
+        if self.metamodel_file is None or self.ifran_model_file is None:
+            raise ToolError("nador-mcp needs IFRAN's files (--metamodel and --ifran-model) to deploy monitoring")
+        for path in (self.metamodel_file, self.ifran_model_file):
+            if not path.is_file():
+                raise ToolError(f"{path} does not exist: IFRAN writes it (ifran_new_network)")
+        try:
+            return BaseManagement(
+                metamodel=MetaModel.from_yaml_file(str(self.metamodel_file)),
+                deployment_model=DeploymentModel.from_yaml_file(str(self.ifran_model_file)),
+            )
+        except (ValueError, ReferenceNotFoundError) as error:
+            raise ToolError(f"IFRAN's files do not read as a network: {error}") from error
+
+    def _save(self) -> bool:
+        """Save the monitoring model in model_file, when given: nador-mcp starts from it again."""
+        if self.model_file is None or self._monitoring is None:
+            return False
+        self._monitoring.output(deployment_model_file=str(self.model_file))
+        return True
 
     async def _now(self, tool: str, arguments: dict[str, Any], work: Work) -> Action:
         """Run a short change inline, recorded as an action; what the agent can fix is a tool error."""
@@ -524,6 +679,7 @@ class NadorTools:
                 await change(monitoring)
             finally:
                 self.monitoring.deployment_model.monitoring = monitoring.deployment_model.monitoring
+                self._save()  # what is deployed now, for the next start of nador-mcp
             return {"before": before, "after": _state(monitoring, metric)}
 
         return work
@@ -545,9 +701,12 @@ class NadorTools:
     ) -> results.TrafficTest:
         """Run an iperf3 test from a UE to a server node, uplink or downlink, and return its throughput.
 
-        iperf3 is installed and the UE's tunnel address found the first time, then reused.
+        iperf3 is installed and the UE's tunnel address found the first time, then reused. In an experiment, the test
+        is its own section: a section nador_mark_section opened and left open is ended first, so sections never
+        overlap (mark a new one after the test if the experiment goes on).
         """
-        run = self._experiment(experiment).run if experiment else None
+        recording = self._experiment(experiment) if experiment else None
+        run = recording.run if recording else None
         key = (server, interface, physical_ues)
         test: dict[str, Any] = {}
 
@@ -566,6 +725,9 @@ class NadorTools:
                 report = await setup.iperf.run(client, direction, seconds)
                 saved = None
             else:
+                if recording is not None and recording.section is not None:
+                    test["ended_section"] = recording.section[0]
+                    recording.end_section()
                 with run.section(name):
                     report = await setup.iperf.run(client, direction, seconds)
                 saved = str(run.save_json(f"{name}.json", report))
@@ -634,25 +796,34 @@ class NadorTools:
     # --- experiments -----------------------------------------------------------------------------------------------
 
     async def start_experiment(
-        self, name: Annotated[str, Field(min_length=1, max_length=80, description="Name of the experiment")]
+        self,
+        name: Annotated[str, Field(min_length=1, max_length=80, description="Name of the experiment")],
+        all_metrics: Annotated[
+            bool,
+            Field(
+                description="Also record every RAN, core and probe metric NADOR's registry lists, not only its "
+                "named queries: a larger run that the analysis tools see in full"
+            ),
+        ] = False,
     ) -> results.ExperimentStarted:
         """Start recording an experiment run: setup snapshot, UE context and, at the end, metrics and logs.
 
         One experiment is recorded at a time: pass its handle to nador_run_traffic and nador_mark_section, and end it
-        with nador_finish_experiment.
+        with nador_finish_experiment. With all_metrics, the run records every metric of NADOR's metric registry.
         """
         if self._experiments:
             (recording,) = self._experiments
             raise ToolError(f"The experiment {recording!r} is still recording: nador_finish_experiment first")
         directory = self.runs / f"{time.strftime('%Y%m%d-%H%M%S')}-{safe_name(name)}"
-        run = ExperimentRun(directory, name=name, monitoring=self.monitoring, **self.run_options)
+        options: dict[str, Any] = {**self.run_options, **({"record_registry_metrics": True} if all_metrics else {})}
+        run = ExperimentRun(directory, name=name, monitoring=self.monitoring, **options)
 
         async def work() -> dict[str, str]:
             await run.__aenter__()
             self._experiments[directory.name] = Experiment(run)
             return {"experiment": directory.name}
 
-        await self._now("start_experiment", {"name": name}, work)
+        await self._now("start_experiment", {"name": name, "all_metrics": all_metrics}, work)
         return results.ExperimentStarted(experiment=directory.name, directory=str(directory))
 
     async def mark_section(
@@ -717,9 +888,7 @@ class NadorTools:
         self, run: Annotated[str, Field(description="A run from nador_list_runs (or an experiment handle)")]
     ) -> results.Run:
         """Read an experiment run: its outcome, warnings, timeline, collection errors, iperf3 results and files."""
-        directory = (self.runs / run).resolve()
-        if directory.parent != self.runs.resolve() or not (directory / "experiment_metadata.json").is_file():
-            raise ToolError(f"Unknown run {run!r}: nador_list_runs gives the runs")
+        directory = self._run_directory(run)
         metadata = json.loads((directory / "experiment_metadata.json").read_text())
         recap = directory / "timeline_recap.txt"
         iperf = iperf_summary(directory)
@@ -732,6 +901,143 @@ class NadorTools:
             iperf=[] if iperf.startswith("No iperf report") else iperf.splitlines(),
             files=sorted(path.name + ("/" if path.is_dir() else "") for path in directory.iterdir()),
         )
+
+    async def find_shifts(
+        self,
+        run: RunName,
+        kind: Annotated[
+            Literal["shift", "starts", "stops"],
+            Field(description="shift: changes level; starts: begins after the run started; stops: ends before"),
+        ] = "shift",
+        contains: Annotated[str | None, Field(description="Only series or queries containing this text")] = None,
+        cursor: Cursor = None,
+    ) -> results.RunShifts:
+        """Where each series of a recorded run changes level, starts or stops, found in the series itself.
+
+        No window is taken as a reference, whatever the experiment: a shift splits a series in two parts whose medians
+        differ by many times its sample-to-sample noise and by a real share of its query's scale. Each finding is
+        evidence to cite (series, query, medians before and after, samples, when); those that stand out most first.
+        """
+        loaded = await self._analysed_run(run)
+        found = await self._shifts(run, loaded)
+        counts = {name: sum(shift.kind == name for shift in found) for name in ("shift", "starts", "stops")}
+        chosen = [
+            s for s in found if s.kind == kind and (not contains or contains in s.about.series + s.about.query_name)
+        ]
+        start = page_start(cursor)
+        return results.RunShifts(
+            run=run,
+            counts=counts,
+            shifts=[_run_shift(shift) for shift in chosen[start : start + PAGE]],
+            next_cursor=next_cursor(start, PAGE, len(chosen)),
+        )
+
+    async def summarize(
+        self,
+        run: RunName,
+        contains: Annotated[str, Field(min_length=1, description="Only series or queries containing this text")],
+        window: Window = None,
+        cursor: Cursor = None,
+    ) -> results.RunSummaries:
+        """Series of a recorded run over a window: samples, range, mean, median, percentiles, spread, trend, gaps."""
+        loaded = await self._analysed_run(run)
+        rows = await self._analysis(analysis.summarize, loaded, window, contains)
+        start = page_start(cursor)
+        return results.RunSummaries(
+            run=run,
+            summaries=[
+                results.SeriesSummary(about=_about(row.about), summary=_summary(row))
+                for row in rows[start : start + PAGE]
+            ],
+            next_cursor=next_cursor(start, PAGE, len(rows)),
+        )
+
+    async def compare_windows(
+        self,
+        run: RunName,
+        a: Window,
+        b: Window,
+        contains: Annotated[str | None, Field(description="Only series or queries containing this text")] = None,
+        cursor: Cursor = None,
+    ) -> results.RunDifferences:
+        """Series of a recorded run in two windows you choose, most different first; neither is a reference.
+
+        The change is the median of b minus the median of a, also in the series' noise and as a share of its scale.
+        """
+        loaded = await self._analysed_run(run)
+        rows = await self._analysis(analysis.compare_windows, loaded, a, b, contains)
+        start = page_start(cursor)
+        return results.RunDifferences(
+            run=run,
+            differences=[
+                results.WindowDifference(
+                    about=_about(row.about), a=_summary(row.a), b=_summary(row.b), change=row.change,
+                    noise=row.noise, share=row.share,
+                )
+                for row in rows[start : start + PAGE]
+            ],
+            next_cursor=next_cursor(start, PAGE, len(rows)),
+        )  # fmt: skip
+
+    async def get_timeline(self, run: RunName, window: Window = None, cursor: Cursor = None) -> results.RunTimeline:
+        """A recorded run's events in time order: sections, UEs, error bursts in its logs, the shifts standing out most.
+
+        UEs are seen, lost or moved to another gNB; nador_find_shifts gives the evidence of each shift. Events close
+        in time are worth reading together (nador_get_around); whether one caused another is checked with another run.
+        """
+        loaded = await self._analysed_run(run)
+        found = await self._shifts(run, loaded)
+        events = await self._analysis(analysis.timeline, loaded, found, 30, window)
+        return _timeline(run, events, cursor)
+
+    async def get_around(
+        self,
+        run: RunName,
+        offset: Annotated[float, Field(description="The moment: seconds from the run's first section")],
+        within: Annotated[float, Field(gt=0, le=300, description="Seconds before and after")] = 5.0,
+        cursor: Cursor = None,
+    ) -> results.RunTimeline:
+        """Everything within a few seconds of a moment of a recorded run, nearest first: every shift, UE, error burst
+        and section mark. What changed together with something.
+        """  # noqa: D205
+        loaded = await self._analysed_run(run)
+        found = await self._shifts(run, loaded)
+        events = await self._analysis(analysis.around, loaded, offset, within, found)
+        return _timeline(run, events, cursor)
+
+    def _run_directory(self, run: str) -> Path:
+        """A run's folder: an entry of the runs folder, by its name only (it may link to a run kept elsewhere)."""
+        directory = self.runs / run
+        if run in ("", ".", "..") or Path(run).name != run or not (directory / "experiment_metadata.json").is_file():
+            raise ToolError(f"Unknown run {run!r}: nador_list_runs gives the runs")
+        return directory
+
+    async def _analysis(self, function: Any, *args: Any) -> Any:
+        """An analysis, in a thread: it reads large runs; a bad window is a tool error that lists the run's sections."""
+        try:
+            return await asyncio.to_thread(function, *args)
+        except ValueError as error:
+            raise ToolError(str(error)) from error
+
+    async def _shifts(self, run: str, loaded: analysis.Run) -> list[analysis.Shift]:
+        """The run's shifts, computed once per loaded run."""
+        if run not in self._shifts_found or self._shifts_found[run][0] is not loaded:
+            self._shifts_found[run] = (loaded, await self._analysis(analysis.shifts, loaded))
+        return self._shifts_found[run][1]
+
+    async def _analysed_run(self, run: str) -> analysis.Run:
+        """The run read for analysis, again only when its series file changed."""
+        directory = self._run_directory(run)
+        series_file = directory / "prometheus_timeseries.csv"
+        mtime = series_file.stat().st_mtime if series_file.is_file() else 0.0
+        cached = self._analysed.get(run)
+        if cached is None or cached[0] != mtime:
+            try:
+                loaded = await asyncio.to_thread(analysis.load_run, directory)
+            except ValueError as error:  # no timeline: not a recorded experiment run
+                raise ToolError(str(error)) from error
+            self._analysed[run] = (mtime, loaded)
+        return self._analysed[run][1]
 
     def _experiment(self, handle: str) -> Experiment:
         if handle not in self._experiments:
@@ -781,6 +1087,56 @@ class NadorTools:
             command=["kubectl", "--kubeconfig", KUBECONFIG, *args], nodes=[master], become=True, quiet=True
         )
         return str(output)
+
+
+def _ran_needs(ran: BaseManagement, config: Any) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """What a profile needs in the RAN: the changes NADOR would make to each component (to pass to ifran_configure),
+    and what only the user can fix. ``ran`` is a copy of IFRAN's deployment: NADOR's settings are applied to it.
+    """  # noqa: D205
+    before = {
+        name: component.model_dump(mode="json") for name, component in ran.deployment_model.ran.components.items()
+    }
+    problems = []
+    try:
+        check_ran_logs(ran, config)
+    except ValueError as error:
+        problems.append(str(error))
+    try:
+        configure_ran_monitoring(ran, config)
+    except ValueError as error:
+        problems.append(str(error))
+    components = {}
+    for name, component in ran.deployment_model.ran.components.items():
+        after = component.model_dump(mode="json")
+        changed = {field: value for field, value in after.items() if value != before[name].get(field)}
+        if changed:
+            components[name] = changed
+    return components, problems
+
+
+def _about(about: analysis.About) -> results.SeriesAbout:
+    return results.SeriesAbout(**vars(about))
+
+
+def _summary(summary: analysis.Summary) -> results.WindowSummary:
+    return results.WindowSummary(**{key: value for key, value in vars(summary).items() if key != "about"})
+
+
+def _run_shift(shift: analysis.Shift) -> results.RunShift:
+    fields = {key: value for key, value in vars(shift).items() if key not in ("about", "time")}
+    return results.RunShift(about=_about(shift.about), **fields)
+
+
+def _timeline(run: str, events: list[analysis.Event], cursor: str | None) -> results.RunTimeline:
+    start = page_start(cursor)
+    return results.RunTimeline(
+        run=run,
+        events=[
+            results.RunEvent(offset=e.offset, kind=e.kind, what=e.what, evidence=e.evidence)
+            for e in events[start : start + PAGE]
+        ],
+        next_cursor=next_cursor(start, PAGE, len(events)),
+    )
 
 
 def _state(monitoring: MonitoringManagement, metric: str) -> str:

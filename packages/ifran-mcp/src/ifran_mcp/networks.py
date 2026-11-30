@@ -133,7 +133,10 @@ def _placement(metamodel: MetaModel, model: DeploymentModel) -> tuple[list[Plann
             continue
         hosts = [node for node, held in roles.items() if needed <= held]
         if not hosts:
-            problems.append(f"{name} ({layer} {kind}): no node has the roles {sorted(needed)}")
+            fix = "give them to a node"
+            if layer == "ric":  # IFRAN's default metamodel has a RIC, which ifran_deploy(layer="network") deploys
+                fix += ", or leave the RIC out with ric: {components: {}} in the metamodel"
+            problems.append(f"{name} ({layer} {kind}): no node has the roles {sorted(needed)}; {fix}")
         for node in hosts:
             can_run[node].append(name)
     nodes = [
@@ -221,10 +224,77 @@ def _own_checks(metamodel: MetaModel, model: DeploymentModel, nodes: list[Planne
     warnings += _same("cells", cells, "physicalCellId")
     supis = {name: ue.config.supi for name, ue in metamodel.ues.items()}
     problems += _same("UEs", supis, "supi")
+    for name, component in ran.items():
+        if component.type in CELLS:
+            tdd_problems, tdd_warnings = _tdd(name, component.config.radioConfiguration)  # type: ignore[union-attr]
+            problems += tdd_problems
+            warnings += tdd_warnings
     zmq_problems, zmq_warnings = _ocudu_zmq(metamodel, model, nodes)
     problems += zmq_problems
     warnings += zmq_warnings + _unused_ric(metamodel)
     return problems, warnings
+
+
+SLOT_SYMBOLS = 14  # OFDM symbols in a slot (normal cyclic prefix)
+TDD_DEFAULTS = "unset fields take their defaults: 5 ms, 7 DL slots, 6 DL symbols, 2 UL slots, 4 UL symbols"
+
+
+def _tdd_slots(radio: Any) -> tuple[float, int, int]:
+    """A cell's TDD period in slots, as computed (period x spacing / 15 kHz), and its slots used and special slots."""
+    tdd = radio.tddConfiguration
+    exact = float(tdd.periodicityMilliseconds.value) * int(radio.subcarrierSpacingKhz.value) / 15
+    special = 1 if tdd.nrofDownlinkSymbols or tdd.nrofUplinkSymbols else 0
+    return exact, tdd.nrofDownlinkSlots + special + tdd.nrofUplinkSlots, special
+
+
+def _tdd(name: str, radio: Any) -> tuple[list[str], list[str]]:
+    """A TDD pattern that fits its period: whole slots, at most 14 symbols in the special slot, downlink and uplink.
+
+    IFRAN passes the pattern to OAI and OCUDU as written; one that does not fit fails when the gNB or DU starts.
+    """
+    tdd = radio.tddConfiguration
+    if tdd is None:
+        return [], []
+    where = f"{name}: radioConfiguration.tddConfiguration"
+    period, scs = float(tdd.periodicityMilliseconds.value), int(radio.subcarrierSpacingKhz.value)
+    exact, used, special = _tdd_slots(radio)
+    if exact != int(exact) or exact < 1:
+        return [f"{where}: a {period:g} ms period is not a whole number of slots at {scs} kHz ({exact:g})"], []
+    slots = int(exact)
+    problems, warnings = [], []
+    if used > slots:
+        problems.append(
+            f"{where}: {tdd.nrofDownlinkSlots} DL slots + {special} special + {tdd.nrofUplinkSlots} UL slots = {used}, "
+            f"but a {period:g} ms period at {scs} kHz has {slots} slots; write all five fields ({TDD_DEFAULTS})"
+        )
+    symbols = tdd.nrofDownlinkSymbols + tdd.nrofUplinkSymbols
+    if symbols > SLOT_SYMBOLS:
+        problems.append(f"{where}: {symbols} DL + UL symbols in the special slot, which has {SLOT_SYMBOLS}")
+    elif special and symbols == SLOT_SYMBOLS:
+        warnings.append(f"{where}: no guard symbol in the special slot between downlink and uplink")
+    if not tdd.nrofDownlinkSlots:
+        problems.append(f"{where}: no full downlink slot; the SSB and the PDCCH need one")
+    if not tdd.nrofUplinkSlots and not tdd.nrofUplinkSymbols:
+        problems.append(f"{where}: no uplink at all")
+    if not problems and used < slots:
+        warnings.append(f"{where}: {slots - used} of the {slots} slots are neither downlink nor uplink (flexible)")
+    return problems, warnings
+
+
+def _radio(radio: Any) -> str:
+    """A cell's radio settings as IFRAN will configure them, defaults included: band, bandwidth, spacing, duplex."""
+    text = f"n{radio.nrBand}, {radio.channelBandwidthMhz} MHz, {int(radio.subcarrierSpacingKhz.value)} kHz spacing"
+    tdd = radio.tddConfiguration
+    if tdd is None:
+        return f"{text}, FDD"
+    exact, used, special = _tdd_slots(radio)
+    pattern = "D" * tdd.nrofDownlinkSlots + "S" * special + "U" * tdd.nrofUplinkSlots
+    if exact == int(exact) and used < exact:
+        pattern += "F" * (int(exact) - used)
+    return (
+        f"{text}, TDD {float(tdd.periodicityMilliseconds.value):g} ms: {pattern} ({tdd.nrofDownlinkSlots} DL slots, "
+        f"special {tdd.nrofDownlinkSymbols} DL + {tdd.nrofUplinkSymbols} UL symbols, {tdd.nrofUplinkSlots} UL slots)"
+    )
 
 
 def _provisioners(model: DeploymentModel) -> list[str]:
@@ -308,6 +378,7 @@ def _components(metamodel: MetaModel, model: DeploymentModel) -> list[PlannedCom
                     type=str(component.type),
                     implementation=str(deployed[name].implementation),
                     connects_to=_references(component.config),
+                    radio=_radio(component.config.radioConfiguration) if component.type in CELLS else None,  # type: ignore[union-attr]
                 )
             )
     for name, ue in metamodel.ues.items():
