@@ -572,28 +572,39 @@ class NadorTools:
         if config is None:
             return refused(*parse_problems)
         network = self._network()
-        not_installed = sorted(
-            name for name, component in network.deployment_model.ran.components.items() if not component.is_installed
-        )
+        ran = network.deployment_model.ran.components
+        not_installed = sorted(name for name, component in ran.items() if not component.is_installed)
+        # What the RAN needs, as if it were not deployed yet: the settings to apply before (re)deploying it
+        undeployed = self._network()
+        for component in undeployed.deployment_model.ran.components.values():
+            component.is_installed = False
+        components, problems = _ran_needs(undeployed, config)
+        if components:
+            before = (
+                "ifran_deploy(layer='ran')"
+                if len(not_installed) == len(ran)
+                else (
+                    "ifran_remove(layer='ran') first, since the RAN is deployed without them, then "
+                    "ifran_deploy(layer='ran')"
+                )
+            )
+            problems.append(
+                "ran_kpis or csi need settings in the RAN, applied before it is deployed. Call ifran_configure with "
+                f"{json.dumps({'layer': 'ran', 'components': components})}, then {before}, then check the profile "
+                "again"
+            )
         if not_installed:
-            return refused(
+            problems.append(
                 f"The RAN is not deployed ({', '.join(not_installed)}): ifran_deploy(layer='ran') first; monitoring "
                 "watches deployed components"
             )
+            return refused(*problems)
         try:
             monitoring = MonitoringManagement(preceding=network, config=config)
             plan = monitoring.plan()
         except (ValueError, KeyError, ReferenceNotFoundError) as error:
-            return refused(f"targets: {error}")
-        problems, warnings = [], []
-        components, ran_problems = _ran_needs(self._network(), config)
-        problems += ran_problems
-        if components:
-            problems.append(
-                "ran_kpis or csi need settings in the RAN first. Call ifran_configure with "
-                f"{json.dumps({'layer': 'ran', 'components': components})} (the RAN must not be installed: "
-                "ifran_remove(layer='ran') first), ifran_deploy(layer='ran'), then check the profile again"
-            )
+            return refused(*problems, f"targets: {error}")
+        warnings = []
         attached = sorted(
             name for name, ue in network.deployment_model.ues.items() if getattr(ue, "is_installed", False)
         )
@@ -1078,23 +1089,6 @@ class NadorTools:
         return str(output)
 
 
-OAI_CHARTS = files("nador") / "assets" / "ran" / "oai"  # NADOR's OAI charts: the metrics-parser sidecar
-OAI_CHART_TYPES = ("gnb", "cu", "cu_cp", "cu_up", "du")
-
-
-def _oai_charts(ran: BaseManagement) -> None:
-    """Point OAI components without a chart of their own at NADOR's OAI charts, as NADOR's notebooks do.
-
-    ran_kpis reads OAI's stats files through the metrics-parser sidecar of these charts; with IFRAN's default chart
-    the parser does not run and the OAI KPIs stay empty. NADOR's configure_ran_monitoring does it only for csi.
-    """
-    for component in ran.deployment_model.ran.components.values():
-        oai = str(component.implementation) == "oai" and str(component.type) in OAI_CHART_TYPES
-        if oai and not component.custom_chart_path:
-            component.custom_chart_path = str(OAI_CHARTS / f"oai-{component.type}")
-            component.custom_rendered_files = [str(OAI_CHARTS / "values.yaml.j2"), str(OAI_CHARTS / "config.yaml.j2")]
-
-
 def _ran_needs(ran: BaseManagement, config: Any) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """What a profile needs in the RAN: the changes NADOR would make to each component (to pass to ifran_configure),
     and what only the user can fix. ``ran`` is a copy of IFRAN's deployment: NADOR's settings are applied to it.
@@ -1111,8 +1105,6 @@ def _ran_needs(ran: BaseManagement, config: Any) -> tuple[dict[str, dict[str, An
         configure_ran_monitoring(ran, config)
     except ValueError as error:
         problems.append(str(error))
-    if config.metrics.ran_kpis:
-        _oai_charts(ran)
     components = {}
     for name, component in ran.deployment_model.ran.components.items():
         after = component.model_dump(mode="json")

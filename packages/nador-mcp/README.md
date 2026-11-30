@@ -192,8 +192,9 @@ In a notebook, `configure_ran_monitoring` does steps 1 and 2 at once, before `ra
   `nador_remove_metric`, so it starts again from what is deployed. With `serve`, the tools change the notebook's own
   `monitoring`, which you can save as usual.
 - `nador_deploy_monitoring` deploys monitoring once, on a network with no monitoring yet; afterwards the metric tools
-  change it. NADOR's OAI charts for `ran_kpis` are set by `nador_check_profile`'s `ifran_configure` arguments, not by
-  NADOR's `configure_ran_monitoring`, which sets them only for `csi`.
+  change it. What the RAN needs (`ran_kpis`, `csi`: for an OAI RAN, NADOR's OAI charts with the metrics parser) is
+  applied with `ifran_configure` before the RAN is deployed: `nador_check_profile` gives the arguments, even before
+  the RAN is deployed.
 - For `csi`, the settings point to chart and template files of NADOR's installed package: IFRAN's server must run on
   the same machine, which `ifran_configure` checks.
 - The server has no authentication: `serve` only listens on a loopback address, and `nador-mcp` talks only to the

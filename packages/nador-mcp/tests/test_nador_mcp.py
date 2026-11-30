@@ -815,12 +815,22 @@ async def test_a_profile_is_checked_against_the_network_before_anything_is_deplo
     assert "not valid YAML" in (await call(server, "check_profile", profile="metrics: ["))["problems"][0]
 
 
-async def test_ran_kpis_on_an_oai_ran_asks_for_nador_s_oai_charts_first(tmp_path):
+async def test_ran_kpis_on_an_oai_ran_deployed_without_nador_s_charts_asks_to_deploy_it_again_with_them(tmp_path):
     server = build_server(undeployed(tmp_path, **ifran_files(tmp_path)))
     kpis = profile(metrics={"ran_kpis": options("ran_kpis")})
     (problem,) = (await call(server, "check_profile", profile=yaml.safe_dump(kpis)))["problems"]
-    assert problem.startswith("ran_kpis or csi need settings in the RAN first. Call ifran_configure with")
-    assert "assets/ran/oai/oai-gnb" in problem  # the metrics-parser sidecar
+    assert problem.startswith("ran_kpis or csi need settings in the RAN, applied before it is deployed. Call ifran_co")
+    assert "assets/ran/oai/oai-gnb" in problem  # NADOR's OAI charts: the metrics-parser sidecar
+    assert "ifran_remove(layer='ran') first, since the RAN is deployed without them" in problem
+
+
+async def test_before_the_ran_is_deployed_the_check_says_what_it_needs(tmp_path):
+    server = build_server(undeployed(tmp_path, **ifran_files(tmp_path, installed=False)))
+    kpis = profile(metrics={"ran_kpis": options("ran_kpis")})
+    settings, not_deployed = (await call(server, "check_profile", profile=yaml.safe_dump(kpis)))["problems"]
+    assert "assets/ran/oai/oai-gnb" in settings
+    assert "then ifran_deploy(layer='ran'), then check the profile again" in settings
+    assert not_deployed.startswith("The RAN is not deployed (gnb)")
 
 
 async def test_the_ran_must_be_deployed_before_the_monitoring(tmp_path):
