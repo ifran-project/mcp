@@ -13,6 +13,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Python's scripts folder, where it is installed with IFRAN, first on the PATH.
 
 ### Added
+- `ifran-mcp`: `ifran_check_network` checks each gNB's and DU's TDD pattern, which IFRAN passes to OAI and OCUDU as
+  written: whole slots in the period at its subcarrier spacing, downlink, special and uplink slots that fit, at most
+  14 symbols in the special slot, a downlink slot and some uplink. A pattern written in part takes its other fields'
+  defaults, which may not fit: the check says so. Its summary gives each gNB's and DU's radio as IFRAN will configure
+  it, defaults included, with the TDD pattern slot by slot (`DDDDDDDSUU`). The networks guide gives the rules and
+  patterns to start from.
 - `nador-mcp`: an agent can deploy NADOR's monitoring itself, on a network `ifran-mcp` brought up.
   `nador_check_profile` checks a monitoring profile against the network without deploying anything (every metric
   and option written out, each target found, the RAN settings `ran_kpis` or `csi` need first, with NADOR's OAI
