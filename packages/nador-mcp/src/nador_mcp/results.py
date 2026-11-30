@@ -121,6 +121,9 @@ class TrafficTest(BaseModel):
     seconds: int
     address: str = Field(description="The UE's tunnel address the test ran from")
     saved: str | None = Field(description="The report file in the experiment run, if one was given")
+    ended_section: str | None = Field(
+        default=None, description="The marked section this test ended, so that its own section does not overlap it"
+    )
     sent_mbps: float | None = None
     received_mbps: float | None = None
     retransmits: int | None = None

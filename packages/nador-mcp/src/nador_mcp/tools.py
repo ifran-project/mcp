@@ -690,9 +690,12 @@ class NadorTools:
     ) -> results.TrafficTest:
         """Run an iperf3 test from a UE to a server node, uplink or downlink, and return its throughput.
 
-        iperf3 is installed and the UE's tunnel address found the first time, then reused.
+        iperf3 is installed and the UE's tunnel address found the first time, then reused. In an experiment, the test
+        is its own section: a section nador_mark_section opened and left open is ended first, so sections never
+        overlap (mark a new one after the test if the experiment goes on).
         """
-        run = self._experiment(experiment).run if experiment else None
+        recording = self._experiment(experiment) if experiment else None
+        run = recording.run if recording else None
         key = (server, interface, physical_ues)
         test: dict[str, Any] = {}
 
@@ -711,6 +714,9 @@ class NadorTools:
                 report = await setup.iperf.run(client, direction, seconds)
                 saved = None
             else:
+                if recording is not None and recording.section is not None:
+                    test["ended_section"] = recording.section[0]
+                    recording.end_section()
                 with run.section(name):
                     report = await setup.iperf.run(client, direction, seconds)
                 saved = str(run.save_json(f"{name}.json", report))

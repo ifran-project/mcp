@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- `nador-mcp`: `nador_run_traffic` in an experiment ends a section `nador_mark_section` left open before opening
+  the test's own section, and says so (`ended_section`). Before, the two overlapped: a marked "idle" section went on
+  through the traffic test, and the analysis of that window mixed both.
 - Both servers: started by an MCP client from their path, without their environment activated (as `claude mcp
   add` does), they could not deploy or run iperf3: IFRAN runs `ansible-playbook` from the PATH. They now put their
   Python's scripts folder, where it is installed with IFRAN, first on the PATH.

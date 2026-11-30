@@ -624,6 +624,7 @@ async def test_traffic_runs_from_the_ues_and_is_recorded_in_the_experiment(tmp_p
         "received_mbps": 98.77,
         "retransmits": 3,
         "error": None,
+        "ended_section": None,
     }
     await call(server, "run_traffic", client="ue1", direction="downlink", **TEST)  # set up once, then reused
     assert FakeIperf.managers == ["UEManagement"]
@@ -640,6 +641,23 @@ async def test_traffic_runs_from_the_ues_and_is_recorded_in_the_experiment(tmp_p
     run = await call(server, "finish_experiment", experiment=experiment)
     assert run["iperf"] == ["ue1_uplink_4  ERROR unable to connect to server"]
     assert [line for line in run["timeline"] if "ue1_uplink_4" in line]  # the test is a section of the run
+
+
+async def test_a_traffic_test_ends_the_marked_section_so_sections_never_overlap(tmp_path, http, monkeypatch):
+    monkeypatch.setattr(mcp_tools, "Iperf", FakeIperf)
+    monkeypatch.setattr(mcp_tools, "UEManagement", UEManagement)
+    http.routes["/api/v1/query_range"] = lambda q: matrix()
+    monkeypatch.setattr(collectors, "prometheus_connection", through(http.url))
+    server = nador(runs=tmp_path, run_options={"collect_setup": False, "collect_ue_context": False})
+    experiment = (await call(server, "start_experiment", name="load"))["experiment"]
+    await call(server, "mark_section", experiment=experiment, name="idle")
+    test = await call(server, "run_traffic", client="ue1", direction="downlink", experiment=experiment, **TEST)
+    assert test["ended_section"] == "idle"
+    assert "No section is open" in await error(server, "mark_section", experiment=experiment)  # nothing left open
+    await call(server, "finish_experiment", experiment=experiment)
+    events = [json.loads(line) for line in (tmp_path / experiment / "timeline_events.jsonl").read_text().splitlines()]
+    sections = [(e["name"], e["phase"]) for e in events if e.get("level") == "section"]
+    assert sections == [("idle", "start"), ("idle", "end"), (test["test"], "start"), (test["test"], "end")]
 
 
 # What the RAN needs, through IFRAN
