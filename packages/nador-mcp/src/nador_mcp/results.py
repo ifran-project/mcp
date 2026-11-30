@@ -227,6 +227,16 @@ class SeriesAbout(BaseModel):
     compared: str = Field(description="values, or increase per second for a running total")
 
 
+class ProfileCheck(BaseModel):
+    """Whether a monitoring profile can be deployed on the network, and what it would deploy."""
+
+    ok: bool = Field(description="True when there is no problem: nador_deploy_monitoring accepts it")
+    problems: list[str] = Field(description="What NADOR would refuse or fail on, each with where it is")
+    warnings: list[str] = Field(description="What may work but deserves a look")
+    metrics: list[str] = Field(description="The metrics it turns on")
+    targets: list[str] = Field(description="The network functions it watches: component (role, or scraped)")
+
+
 class RunShift(BaseModel):
     """A series changing level, starting or stopping during a run: the evidence of one finding."""
 

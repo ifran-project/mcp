@@ -46,7 +46,7 @@ With Claude Desktop or another client, add it to the client's `mcpServers` confi
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `--metamodel`, `--model` | required | The network and the deployed monitoring |
+| `--metamodel`, `--model` | required | The network, and the monitoring model: saved after each change; when it does not exist yet, `nador_deploy_monitoring` deploys the monitoring and writes it (needs `--ifran-model`) |
 | `--ifran-model` | none | IFRAN's deployment model file, as `ifran-mcp` saves it: the network is read from it, again each time it changes |
 | `--runs` | `results` | Folder where experiment runs are written and read |
 | `--prometheus-url`, `--loki-url` | SSH tunnel | Reach Prometheus or Loki directly instead of through the control node |
@@ -72,7 +72,8 @@ The server has no authentication, so it only listens on this machine (a loopback
 ## What the agent gets
 
 Resources give the context: `nador://network` (core and RAN components, nodes, UEs; no credentials),
-`nador://profile` (the deployed monitoring profile) and `nador://metrics` (the metric catalog).
+`nador://profile` (the deployed monitoring profile), `nador://metrics` (the metric catalog) and
+`nador://guide/profiles` (how to write a profile).
 
 Each tool's name starts with `nador_`, so an agent connected to IFRAN's server too tells them apart. Each tool does
 one thing an agent wants, not one step of NADOR's Python API, and reads are kept apart from changes, so `--read-only`
@@ -88,6 +89,7 @@ Tools that only read:
 | `nador_search_logs` | the last log lines of pods, in pages of at most 500, filtered by namespace, pod, container and text; `quiet_layers` leaves out RAN log layers below `keep_from`, as an experiment run's `loki_drop` does ([Logs](https://nador.readthedocs.io/en/latest/guide/logs.html)) |
 | `nador_get_ue_context` | the UEs of the UE mapper (IMSI, IP, slice, tunnels) and their RNTI in the RAN |
 | `nador_get_ran_settings` | the settings `ran_kpis` or `csi` need in the RAN, as the arguments of `ifran_configure` (see below) |
+| `nador_check_profile` | checks a monitoring profile (YAML) against the network IFRAN deployed, without deploying anything: every metric and option written out, each target found, the RAN settings `ran_kpis` or `csi` need first (with an OAI RAN, NADOR's OAI charts for `ran_kpis`), UEs already attached |
 | `nador_watch_handover`, `nador_get_handover_report` | the step-by-step report of an F1 handover ([Handover report](https://nador.readthedocs.io/en/latest/guide/handover.html)): `nador_watch_handover` returns a `watch` handle for the report |
 | `nador_list_runs`, `nador_read_run` | the experiment runs, in pages: outcome, warnings (caveats about the collected data, such as an OAI pod with several cells), timeline, collection errors, iperf results, files |
 | `nador_get_timeline` | a recorded run's sections, UEs seen, lost or moved, error bursts in its logs and its largest shifts, in time order |
@@ -101,6 +103,7 @@ Tools that change something, marked as such for the client and left out by `--re
 
 | Tool | What it does |
 | --- | --- |
+| `nador_deploy_monitoring` | deploys NADOR's monitoring with a profile `nador_check_profile` accepts, on a network with no monitoring yet (after the RAN, before the UEs attach), in the background, with an `action` handle for `nador_get_actions`; then saves the monitoring model |
 | `nador_set_metric` | make a metric run, with its scope (UEs, slices, gNB/UPF), or stop it: a deployed probe metric is switched without reinstalling; a metric not deployed yet, or given `options`, is deployed on the running monitoring (Helm releases), in the background, with an `action` handle for `nador_get_actions` |
 | `nador_remove_metric` | undeploy a metric (Helm releases nothing else needs are uninstalled), in the background |
 | `nador_start_experiment`, `nador_finish_experiment` | record an experiment run and collect its evidence ([Experiments](https://nador.readthedocs.io/en/latest/guide/experiments.html)); `nador_start_experiment` returns an `experiment` handle, one experiment at a time; with `all_metrics`, the run also records every RAN, core and probe metric of NADOR's metric registry |
@@ -185,9 +188,12 @@ In a notebook, `configure_ran_monitoring` does steps 1 and 2 at once, before `ra
 
 ## Limits
 
-- `nador-mcp` does not rewrite the saved monitoring model: after `nador_set_metric` or `nador_remove_metric`, the
-  cluster and the saved file differ. With `serve`, the tools change the notebook's own
+- `nador-mcp` saves the monitoring model (`--model`) after `nador_deploy_monitoring`, `nador_set_metric` and
+  `nador_remove_metric`, so it starts again from what is deployed. With `serve`, the tools change the notebook's own
   `monitoring`, which you can save as usual.
+- `nador_deploy_monitoring` deploys monitoring once, on a network with no monitoring yet; afterwards the metric tools
+  change it. NADOR's OAI charts for `ran_kpis` are set by `nador_check_profile`'s `ifran_configure` arguments, not by
+  NADOR's `configure_ran_monitoring`, which sets them only for `csi`.
 - For `csi`, the settings point to chart and template files of NADOR's installed package: IFRAN's server must run on
   the same machine, which `ifran_configure` checks.
 - The server has no authentication: `serve` only listens on a loopback address, and `nador-mcp` talks only to the

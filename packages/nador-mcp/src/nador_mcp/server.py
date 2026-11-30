@@ -20,6 +20,7 @@ await mcp.stop()
 """
 
 import argparse
+from pathlib import Path
 from typing import Any
 
 import yaml
@@ -33,6 +34,9 @@ from nador_mcp.tools import NadorTools
 INSTRUCTIONS = """\
 NADOR monitors a 5G network deployed by IFRAN (core, RAN, UEs). It never changes the network: IFRAN's MCP server
 deploys and changes it. Read the nador://network and nador://profile resources first.
+With no monitoring deployed yet, write a profile following nador://guide/profiles for the network of nador://network,
+check it with nador_check_profile until it finds no problem, then deploy it with nador_deploy_monitoring (after the
+RAN, before the UEs attach), and follow it with nador_get_actions(action=..., wait_seconds=300).
 nador_get_monitoring says at once what is monitored (the profile's metrics) and what can be read (the catalog
 metrics, for nador_query_metric); nador_check_monitoring checks with Prometheus that data comes in.
 nador_search_logs searches the pods' logs; nador_get_ue_context maps the UEs (IMSI, IP, slice, RNTI).
@@ -65,6 +69,7 @@ def nador_tools(tools: NadorTools) -> list[Tool]:
         Tool(tools.search_logs, "Search the logs", READS),
         Tool(tools.get_ue_context, "Get the UEs", READS),
         Tool(tools.get_ran_settings, "Get the RAN settings a metric needs", READS),
+        Tool(tools.check_profile, "Check a monitoring profile", READS),
         Tool(tools.watch_handover, "Watch a handover", READS),
         Tool(tools.get_handover_report, "Get a handover report", READS),
         Tool(tools.list_runs, "List the experiment runs", READS),
@@ -75,6 +80,7 @@ def nador_tools(tools: NadorTools) -> list[Tool]:
         Tool(tools.summarize, "Series of a run over a window", READS),
         Tool(tools.compare_windows, "Series of a run in two windows", READS),
         Tool(tools.get_actions, "What the tools changed", READS),
+        Tool(tools.deploy_monitoring, "Deploy the monitoring", CHANGES),
         Tool(tools.set_metric, "Run or stop a metric", CHANGES),
         Tool(tools.remove_metric, "Remove a metric", REMOVES),
         Tool(tools.start_experiment, "Start an experiment", RECORDS),
@@ -127,6 +133,7 @@ def build_server(
             Resource("nador://network", network),
             Resource("nador://profile", profile, mime_type="application/yaml"),
             Resource("nador://metrics", metrics),
+            Resource("nador://guide/profiles", tools.guide, mime_type="text/markdown"),
         ],
         prompts=[Prompt(analyze_run, "Analyse an experiment run")],
         instructions=INSTRUCTIONS,
@@ -139,7 +146,12 @@ def main(argv: list[str] | None = None) -> None:
     """``nador-mcp``: serve NADOR's tools on stdio for an MCP client (Claude Desktop, Claude Code, an agent)."""
     parser = argparse.ArgumentParser(prog="nador-mcp", description="Serve NADOR's tools to an MCP client, on stdio.")
     parser.add_argument("--metamodel", required=True, help="IFRAN meta model (YAML) of the network")
-    parser.add_argument("--model", required=True, help="deployment model saved after monitoring.deploy() (YAML)")
+    parser.add_argument(
+        "--model",
+        required=True,
+        help="the monitoring model (YAML), saved after monitoring.deploy() and after each change; when it does not "
+        "exist yet, nador_deploy_monitoring deploys the monitoring and writes it (needs --ifran-model)",
+    )
     parser.add_argument(
         "--ifran-model", help="IFRAN's deployment model file, as ifran-mcp saves it: the network is read from it"
     )
@@ -148,11 +160,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--loki-url", help="reach Loki at this URL instead of an SSH tunnel")
     parser.add_argument("--read-only", action="store_true", help="leave out the tools that change something")
     args = parser.parse_args(argv)
-    monitoring = MonitoringManagement.from_yaml_files(args.metamodel, args.model)
+    if not Path(args.model).is_file() and not args.ifran_model:
+        parser.error(f"{args.model} does not exist: give --ifran-model, the network to deploy monitoring on")
+    deployed = Path(args.model).is_file()
+    monitoring = MonitoringManagement.from_yaml_files(args.metamodel, args.model) if deployed else None
     tools = NadorTools(
         monitoring,
         runs=args.runs,
         ifran_model_file=args.ifran_model,
+        metamodel_file=args.metamodel,
+        model_file=args.model,
         prometheus_url=args.prometheus_url,
         loki_url=args.loki_url,
     )

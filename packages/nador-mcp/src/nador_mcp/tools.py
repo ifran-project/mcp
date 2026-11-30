@@ -39,14 +39,17 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import AbstractContextManager, AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
+from importlib.resources import files
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import yaml
 from ifran.deployment import ProvisioningManagement, RANManagement, UEManagement
 from ifran.deployment.base import BaseManagement
 from ifran.models.deployment import DeploymentModel
 from ifran.utils.utils import ReferenceNotFoundError
 from mcp.server.mcpserver.exceptions import ToolError
+from metamodel_3gpp.models.metamodel import MetaModel
 from nador import analysis
 from nador.artifacts import ExperimentRun, iperf_summary
 from nador.artifacts.loki_export import log_query, query_logs, ran_log_filter
@@ -93,6 +96,11 @@ Window = Annotated[
     ),
 ]
 RAN_METRICS = ("ran_kpis", "csi")  # the metrics that need settings in the RAN, applied before it is deployed
+ProfileYAML = Annotated[str, Field(description="The monitoring profile (YAML), as nador://guide/profiles describes")]
+NO_MONITORING = (
+    "No monitoring deployed yet: read nador://guide/profiles and nador://network, write a profile, check it with "
+    "nador_check_profile, then deploy it with nador_deploy_monitoring"
+)
 
 
 @dataclass
@@ -120,8 +128,10 @@ class Traffic:
 class NadorTools:
     """The tools of the NADOR MCP server, on one deployment.
 
-    ``monitoring`` is the deployed monitoring. With ``ifran_model_file``, IFRAN's deployment model file, the network is
-    read from that file, again each time it changes. Prometheus and Loki are reached through SSH tunnels to the
+    ``monitoring`` is the deployed monitoring, or None before nador_deploy_monitoring, which needs IFRAN's files
+    (``metamodel_file`` and ``ifran_model_file``). With ``ifran_model_file``, IFRAN's deployment model file, the network
+    is read from that file, again each time it changes. The monitoring model is saved in ``model_file`` after each
+    change, when given. Prometheus and Loki are reached through SSH tunnels to the
     Kubernetes control node, or directly at ``prometheus_url`` and ``loki_url``. Experiment runs are written and read
     under ``runs``, with ``run_options`` (``RunOptions`` fields); the actions are recorded in ``nador_actions.jsonl``
     there.
@@ -129,10 +139,12 @@ class NadorTools:
 
     def __init__(  # noqa: PLR0913 - the options of nador-mcp
         self,
-        monitoring: MonitoringManagement,
+        monitoring: MonitoringManagement | None,
         *,
         runs: str | Path = "results",
         ifran_model_file: str | Path | None = None,
+        metamodel_file: str | Path | None = None,
+        model_file: str | Path | None = None,
         prometheus_url: str | None = None,
         loki_url: str | None = None,
         run_options: dict[str, Any] | None = None,
@@ -140,6 +152,9 @@ class NadorTools:
         self._monitoring = monitoring
         self.runs = Path(runs)
         self.ifran_model_file = Path(ifran_model_file) if ifran_model_file else None
+        self.metamodel_file = Path(metamodel_file) if metamodel_file else None
+        self.model_file = Path(model_file) if model_file else None
+        self._deploying = False
         self._ifran_mtime: float | None = None
         self.prometheus_url = prometheus_url
         self.loki_url = loki_url
@@ -156,6 +171,8 @@ class NadorTools:
     @property
     def monitoring(self) -> MonitoringManagement:
         """The monitoring, on the network as IFRAN's deployment model file has it now (when that file is given)."""
+        if self._monitoring is None:
+            raise ToolError(NO_MONITORING)
         if self.ifran_model_file is not None:
             if not self.ifran_model_file.is_file():
                 raise ToolError(f"IFRAN's deployment model file {self.ifran_model_file} does not exist")
@@ -173,11 +190,18 @@ class NadorTools:
 
     def profile(self) -> dict[str, Any]:
         """The monitoring profile as deployed: metrics, targets, images (no chart values)."""
+        if self._monitoring is None:
+            return {"profile": None, "next": NO_MONITORING}
         return self.monitoring.deployment_model.monitoring.model_dump(mode="json", exclude={"components"})
+
+    def guide(self) -> str:
+        """How to write a monitoring profile for nador_check_profile and nador_deploy_monitoring."""
+        return (files("nador_mcp") / "profiles.md").read_text(encoding="utf-8")
 
     def network(self) -> dict[str, Any]:
         """The 5G network NADOR monitors: core and RAN components, nodes and UEs (no credentials or tokens)."""
-        model = self.monitoring.deployment_model
+        manager: BaseManagement = self.monitoring if self._monitoring is not None else self._network()
+        model = manager.deployment_model
 
         def components(group: Any) -> dict[str, dict[str, Any]]:
             return {
@@ -196,7 +220,7 @@ class NadorTools:
             "kubernetes_control_node": model.params.k8s.master_node,
             "core": components(model.core),
             "ran": components(model.ran),
-            "ues": sorted(self.monitoring.metamodel.ues),
+            "ues": sorted(manager.metamodel.ues),
         }
 
     # --- metrics ---------------------------------------------------------------------------------------------------
@@ -489,31 +513,140 @@ class NadorTools:
             config = validate_deployment(data, explicit=True)
         except ValueError as error:
             raise ToolError(f"Invalid options for {metric}: {error}") from error
-        ran = self._ifran()  # a copy of IFRAN's deployment: NADOR's settings are applied to it, never to IFRAN's
-        before = {
-            name: component.model_dump(mode="json") for name, component in ran.deployment_model.ran.components.items()
-        }
-        problems = []
-        try:
-            check_ran_logs(ran, config)
-        except ValueError as error:
-            problems.append(str(error))
-        try:
-            configure_ran_monitoring(ran, config)
-        except ValueError as error:
-            problems.append(str(error))
-        components = {}
-        for name, component in ran.deployment_model.ran.components.items():
-            after = component.model_dump(mode="json")
-            changed = {field: value for field, value in after.items() if value != before[name].get(field)}
-            if changed:
-                components[name] = changed
+        components, problems = _ran_needs(self._ifran(), config)
         return results.RanSettings(
             metric=metric,
             satisfied=not components and not problems,
             ifran_configure={"layer": "ran", "components": components} if components else None,
             problems=problems,
         )
+
+    # --- deploying the monitoring ----------------------------------------------------------------------------------
+
+    def check_profile(self, profile: ProfileYAML) -> results.ProfileCheck:
+        """Check a monitoring profile against the network IFRAN deployed, without deploying anything.
+
+        It parses the profile as NADOR does (every metric written out, every option), finds each target in the
+        network, and says which RAN settings ran_kpis or csi need first (as ifran_configure arguments). It answers
+        with the problems to fix, warnings, and the metrics and targets it would deploy. Read nador://guide/profiles.
+        """
+        return self._check(profile)[0]
+
+    async def deploy_monitoring(self, profile: ProfileYAML) -> Action:
+        """Deploy NADOR's monitoring on the network with this profile, once nador_check_profile finds no problem.
+
+        Only when no monitoring is deployed yet; afterwards nador_set_metric and nador_remove_metric change it. Deploy
+        it after the RAN and before the UEs attach, so the session sniffers see them. It runs in the background (Helm
+        releases, a few minutes): follow it with nador_get_actions(action=..., wait_seconds=300).
+        """
+        if self._monitoring is not None or self._deploying:
+            raise ToolError("Monitoring is deployed already: nador_set_metric and nador_remove_metric change it")
+        result, monitoring = self._check(profile)
+        if not result.ok or monitoring is None:
+            raise ToolError("nador_check_profile finds problems: " + "; ".join(result.problems))
+        self._deploying = True
+
+        async def work() -> dict[str, str]:
+            try:
+                await monitoring.deploy(quiet=True)
+            finally:
+                self._deploying = False
+            self._monitoring = monitoring
+            self._ifran_mtime = self.ifran_model_file.stat().st_mtime if self.ifran_model_file else None
+            output = {"metrics": ", ".join(result.metrics), "targets": ", ".join(result.targets)}
+            if self._save():
+                output["model"] = str(self.model_file)
+            if result.warnings:
+                output["warnings"] = "; ".join(result.warnings)
+            return output
+
+        return self.actions.start("deploy_monitoring", {"metrics": result.metrics}, work)
+
+    def _check(self, profile: str) -> tuple[results.ProfileCheck, MonitoringManagement | None]:
+        """The check of a profile, and the monitoring it would deploy when there is no problem."""
+
+        def refused(*problems: str) -> tuple[results.ProfileCheck, None]:
+            return results.ProfileCheck(ok=False, problems=list(problems), warnings=[], metrics=[], targets=[]), None
+
+        config, parse_problems = self._parsed(profile)
+        if config is None:
+            return refused(*parse_problems)
+        network = self._network()
+        not_installed = sorted(
+            name for name, component in network.deployment_model.ran.components.items() if not component.is_installed
+        )
+        if not_installed:
+            return refused(
+                f"The RAN is not deployed ({', '.join(not_installed)}): ifran_deploy(layer='ran') first; monitoring "
+                "watches deployed components"
+            )
+        try:
+            monitoring = MonitoringManagement(preceding=network, config=config)
+            plan = monitoring.plan()
+        except (ValueError, KeyError, ReferenceNotFoundError) as error:
+            return refused(f"targets: {error}")
+        problems, warnings = [], []
+        components, ran_problems = _ran_needs(self._network(), config)
+        problems += ran_problems
+        if components:
+            problems.append(
+                "ran_kpis or csi need settings in the RAN first. Call ifran_configure with "
+                f"{json.dumps({'layer': 'ran', 'components': components})} (the RAN must not be installed: "
+                "ifran_remove(layer='ran') first), ifran_deploy(layer='ran'), then check the profile again"
+            )
+        attached = sorted(
+            name for name, ue in network.deployment_model.ues.items() if getattr(ue, "is_installed", False)
+        )
+        if attached and config.needs_session_stack:
+            warnings.append(
+                f"UEs already attached ({', '.join(attached)}): the NGAP and PFCP sniffers only see sessions set up "
+                "after monitoring is deployed; ifran_remove(layer='ues') then ifran_deploy(layer='ues') afterwards"
+            )
+        metrics = [name for name in Metrics.model_fields if config.metrics.get(name) is not None]
+        targets = [f"{target.component} ({target.role or 'scraped'})" for target in plan.targets]
+        return (
+            results.ProfileCheck(
+                ok=not problems, problems=problems, warnings=warnings, metrics=metrics, targets=targets
+            ),
+            None if problems else monitoring,
+        )
+
+    def _parsed(self, profile: str) -> tuple[Any, list[str]]:
+        """The profile as NADOR reads it (every metric and option written out), or why it cannot be read."""
+        if self._monitoring is not None:
+            return None, ["Monitoring is deployed already: nador_set_metric and nador_remove_metric change it"]
+        try:
+            data = yaml.safe_load(profile)
+        except yaml.YAMLError as error:
+            return None, [f"profile: not valid YAML: {error}"]
+        if not isinstance(data, dict):
+            return None, ["profile: a mapping, with namespace, metrics and targets (nador://guide/profiles)"]
+        try:
+            return validate_deployment(data, source="Invalid profile", explicit=True), []
+        except ValueError as error:
+            return None, [line.strip(" -") for line in str(error).splitlines()[1:]] or [str(error)]
+
+    def _network(self) -> BaseManagement:
+        """The network as IFRAN's files have it now, before any monitoring."""
+        if self.metamodel_file is None or self.ifran_model_file is None:
+            raise ToolError("nador-mcp needs IFRAN's files (--metamodel and --ifran-model) to deploy monitoring")
+        for path in (self.metamodel_file, self.ifran_model_file):
+            if not path.is_file():
+                raise ToolError(f"{path} does not exist: IFRAN writes it (ifran_new_network)")
+        try:
+            return BaseManagement(
+                metamodel=MetaModel.from_yaml_file(str(self.metamodel_file)),
+                deployment_model=DeploymentModel.from_yaml_file(str(self.ifran_model_file)),
+            )
+        except (ValueError, ReferenceNotFoundError) as error:
+            raise ToolError(f"IFRAN's files do not read as a network: {error}") from error
+
+    def _save(self) -> bool:
+        """Save the monitoring model in model_file, when given: nador-mcp starts from it again."""
+        if self.model_file is None or self._monitoring is None:
+            return False
+        self._monitoring.output(deployment_model_file=str(self.model_file))
+        return True
 
     async def _now(self, tool: str, arguments: dict[str, Any], work: Work) -> Action:
         """Run a short change inline, recorded as an action; what the agent can fix is a tool error."""
@@ -535,6 +668,7 @@ class NadorTools:
                 await change(monitoring)
             finally:
                 self.monitoring.deployment_model.monitoring = monitoring.deployment_model.monitoring
+                self._save()  # what is deployed now, for the next start of nador-mcp
             return {"before": before, "after": _state(monitoring, metric)}
 
         return work
@@ -936,6 +1070,50 @@ class NadorTools:
             command=["kubectl", "--kubeconfig", KUBECONFIG, *args], nodes=[master], become=True, quiet=True
         )
         return str(output)
+
+
+OAI_CHARTS = files("nador") / "assets" / "ran" / "oai"  # NADOR's OAI charts: the metrics-parser sidecar
+OAI_CHART_TYPES = ("gnb", "cu", "cu_cp", "cu_up", "du")
+
+
+def _oai_charts(ran: BaseManagement) -> None:
+    """Point OAI components without a chart of their own at NADOR's OAI charts, as NADOR's notebooks do.
+
+    ran_kpis reads OAI's stats files through the metrics-parser sidecar of these charts; with IFRAN's default chart
+    the parser does not run and the OAI KPIs stay empty. NADOR's configure_ran_monitoring does it only for csi.
+    """
+    for component in ran.deployment_model.ran.components.values():
+        oai = str(component.implementation) == "oai" and str(component.type) in OAI_CHART_TYPES
+        if oai and not component.custom_chart_path:
+            component.custom_chart_path = str(OAI_CHARTS / f"oai-{component.type}")
+            component.custom_rendered_files = [str(OAI_CHARTS / "values.yaml.j2"), str(OAI_CHARTS / "config.yaml.j2")]
+
+
+def _ran_needs(ran: BaseManagement, config: Any) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """What a profile needs in the RAN: the changes NADOR would make to each component (to pass to ifran_configure),
+    and what only the user can fix. ``ran`` is a copy of IFRAN's deployment: NADOR's settings are applied to it.
+    """  # noqa: D205
+    before = {
+        name: component.model_dump(mode="json") for name, component in ran.deployment_model.ran.components.items()
+    }
+    problems = []
+    try:
+        check_ran_logs(ran, config)
+    except ValueError as error:
+        problems.append(str(error))
+    try:
+        configure_ran_monitoring(ran, config)
+    except ValueError as error:
+        problems.append(str(error))
+    if config.metrics.ran_kpis:
+        _oai_charts(ran)
+    components = {}
+    for name, component in ran.deployment_model.ran.components.items():
+        after = component.model_dump(mode="json")
+        changed = {field: value for field, value in after.items() if value != before[name].get(field)}
+        if changed:
+            components[name] = changed
+    return components, problems
 
 
 def _about(about: analysis.About) -> results.SeriesAbout:

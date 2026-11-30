@@ -10,8 +10,10 @@ from mcp.client import Client
 from mcp.server.mcpserver import MCPServer
 from nador.artifacts import collectors
 from nador.artifacts.loki_export import log_query, ran_log_filter
+from nador.deployment import MonitoringManagement
 from nador.handover import HandoverReport
 from nador.handover.report import Step
+from support import TARGETS as PROFILE_TARGETS
 from support import manager, matrix, network, options, profile
 
 from ifran_mcp.serving import PAGE
@@ -22,7 +24,15 @@ from nador_mcp import tools as mcp_tools
 SESSION = {"rtt": options("rtt")}
 WRITE_TOOLS = {
     f"nador_{name}"
-    for name in ("set_metric", "remove_metric", "start_experiment", "run_traffic", "mark_section", "finish_experiment")
+    for name in (
+        "deploy_monitoring",
+        "set_metric",
+        "remove_metric",
+        "start_experiment",
+        "run_traffic",
+        "mark_section",
+        "finish_experiment",
+    )
 }
 TARGETS = {"status": "success", "data": {"activeTargets": []}}
 
@@ -71,7 +81,7 @@ async def test_every_tool_declares_its_title_inputs_and_outputs_in_a_fixed_order
         tools = (await client.list_tools()).tools
     expected = [f"nador_{t.function.__name__}" for t in mcp_server.nador_tools(NadorTools(manager(profile())))]
     assert [tool.name for tool in tools] == expected
-    assert len(tools) == 22
+    assert len(tools) == 24
     assert all(tool.title and tool.description and tool.output_schema for tool in tools)
     minutes = next(tool for tool in tools if tool.name == "nador_query_metric").input_schema["properties"]["minutes"]
     assert (minutes["minimum"], minutes["maximum"]) == (1, 60)  # the model sees the limits before calling
@@ -506,11 +516,13 @@ async def test_a_run_with_iperf_reports_lists_them(tmp_path):
 # Command line
 
 
-def test_the_command_serves_the_saved_deployment_on_stdio(monkeypatch):
+def test_the_command_serves_the_saved_deployment_on_stdio(monkeypatch, tmp_path):
     served = []
+    saved = tmp_path / "d.yaml"
+    saved.write_text("{}")
     monkeypatch.setattr(mcp_server.MonitoringManagement, "from_yaml_files", lambda m, d: manager(profile()))
     monkeypatch.setattr(MCPServer, "run", lambda self, transport: served.append((self, transport)))
-    mcp_server.main(["--metamodel", "m.yaml", "--model", "d.yaml", "--read-only", "--prometheus-url", "http://p"])
+    mcp_server.main(["--metamodel", "m.yaml", "--model", str(saved), "--read-only", "--prometheus-url", "http://p"])
     ((server, transport),) = served
     assert transport == "stdio"
     assert server.name == "nador"
@@ -737,3 +749,84 @@ async def test_an_experiment_can_record_every_metric_of_the_registry(tmp_path, h
     await call(server, "finish_experiment", experiment=experiment)
     summary = json.loads((tmp_path / experiment / "prometheus_export_summary.json").read_text())
     assert {"registry_ran", "registry_core", "registry_user_plane"} <= {query["name"] for query in summary["queries"]}
+
+
+# Deploying the monitoring
+
+
+def ifran_files(directory, *, installed=True):
+    """The two files ifran-mcp keeps: an Open5GS core and an OAI gNB, deployed up to the RAN."""
+    net = network()
+    model = net.deployment_model.model_dump(mode="json")
+    for layer in ("core", "ran"):
+        for index, component in enumerate(model[layer]["components"].values()):
+            component["is_installed"] = installed
+            if installed:
+                component["network_info"] = f"10.244.0.{index + 2}"  # IFRAN records the pod address on install
+    metamodel, deployment = directory / "metamodel.yaml", directory / "deployment_model.yaml"
+    metamodel.write_text(yaml.safe_dump(net.metamodel.model_dump(mode="json")))
+    deployment.write_text(yaml.safe_dump(model))
+    return {"metamodel_file": metamodel, "ifran_model_file": deployment}
+
+
+def undeployed(tmp_path, **kwargs):
+    return NadorTools(None, runs=tmp_path, model_file=tmp_path / "monitoring_model.yaml", **kwargs)
+
+
+async def test_with_no_monitoring_yet_the_tools_say_how_to_deploy_it(tmp_path):
+    server = build_server(undeployed(tmp_path, **ifran_files(tmp_path)))
+    assert "nador_deploy_monitoring" in await error(server, "get_monitoring")
+    assert yaml.safe_load(await resource(server, "nador://profile"))["next"].startswith("No monitoring deployed yet")
+    assert sorted(json.loads(await resource(server, "nador://network"))["ran"]) == ["gnb"]
+    assert "## Targets" in await resource(server, "nador://guide/profiles")
+
+
+async def test_a_profile_is_checked_against_the_network_before_anything_is_deployed(tmp_path):
+    server = build_server(undeployed(tmp_path, **ifran_files(tmp_path)))
+    good = await call(server, "check_profile", profile=yaml.safe_dump(profile(metrics={"rtt": options("rtt")})))
+    assert good["ok"], good["problems"]
+    assert good["metrics"] == ["rtt"]
+    assert "gnb (gnb)" in good["targets"]
+    unwritten = profile(metrics={"ngap": True})
+    del unwritten["metrics"]["host"]["logs"]
+    missing = await call(server, "check_profile", profile=yaml.safe_dump(unwritten))
+    assert any("ngap: list every option" in p for p in missing["problems"])
+    assert any("metrics.host.logs: write true, false or its options" in p for p in missing["problems"])
+    unknown = profile(targets=[{**PROFILE_TARGETS["gnb"], "component": "gnb9"}])
+    assert not (await call(server, "check_profile", profile=yaml.safe_dump(unknown)))["ok"]
+    assert "not valid YAML" in (await call(server, "check_profile", profile="metrics: ["))["problems"][0]
+
+
+async def test_ran_kpis_on_an_oai_ran_asks_for_nador_s_oai_charts_first(tmp_path):
+    server = build_server(undeployed(tmp_path, **ifran_files(tmp_path)))
+    kpis = profile(metrics={"ran_kpis": options("ran_kpis")})
+    (problem,) = (await call(server, "check_profile", profile=yaml.safe_dump(kpis)))["problems"]
+    assert problem.startswith("ran_kpis or csi need settings in the RAN first. Call ifran_configure with")
+    assert "assets/ran/oai/oai-gnb" in problem  # the metrics-parser sidecar
+
+
+async def test_the_ran_must_be_deployed_before_the_monitoring(tmp_path):
+    server = build_server(undeployed(tmp_path, **ifran_files(tmp_path, installed=False)))
+    (problem,) = (await call(server, "check_profile", profile=yaml.safe_dump(profile())))["problems"]
+    assert problem.startswith("The RAN is not deployed (gnb): ifran_deploy(layer='ran') first")
+
+
+async def test_the_monitoring_is_deployed_saved_and_then_changed_by_metric(ansible, tmp_path):
+    files = ifran_files(tmp_path)
+    tools = undeployed(tmp_path, **files)
+    server = build_server(tools)
+
+    def restarted():  # what nador-mcp reads at its next start
+        model = tmp_path / "monitoring_model.yaml"
+        return MonitoringManagement.from_yaml_files(files["metamodel_file"], model).deployment_model.monitoring
+
+    started = await call(server, "deploy_monitoring", profile=yaml.safe_dump(profile(metrics={"rtt": options("rtt")})))
+    deployed = await ended(server, started)
+    assert deployed["state"] == "done", deployed["error"]
+    assert deployed["output"]["metrics"] == "rtt"
+    assert "monitoring-controller" in ansible.releases("install")
+    assert restarted().metrics.available("rtt")
+    assert [m["metric"] for m in (await call(server, "get_monitoring"))["profile"]] == ["rtt"]
+    assert "deployed already" in await error(server, "deploy_monitoring", profile=yaml.safe_dump(profile()))
+    await ended(server, await call(server, "remove_metric", metric="rtt"))
+    assert not restarted().metrics.available("rtt")  # the file follows each change

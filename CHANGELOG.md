@@ -13,6 +13,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Python's scripts folder, where it is installed with IFRAN, first on the PATH.
 
 ### Added
+- `nador-mcp`: an agent can deploy NADOR's monitoring itself, on a network `ifran-mcp` brought up.
+  `nador_check_profile` checks a monitoring profile against the network without deploying anything (every metric
+  and option written out, each target found, the RAN settings `ran_kpis` or `csi` need first, with NADOR's OAI
+  charts for `ran_kpis` on an OAI RAN, UEs already attached), and `nador_deploy_monitoring` deploys it in the
+  background. The `nador://guide/profiles` resource says how to write one. `nador-mcp` starts without a monitoring
+  model (`--model` not existing yet, with `--ifran-model`), and saves it after every change, so it starts again from
+  what is deployed.
 - `nador-mcp`: `nador_start_experiment(all_metrics=True)` records every RAN, core and probe metric of NADOR's metric
   registry in the run, so the analysis tools see them all, not only the named queries.
 - `nador-mcp`: `nador_get_timeline`, `nador_find_shifts`, `nador_get_around`, `nador_summarize` and
