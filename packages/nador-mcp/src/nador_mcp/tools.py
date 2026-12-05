@@ -54,7 +54,7 @@ from nador import analysis
 from nador.artifacts import ExperimentRun, iperf_summary
 from nador.artifacts.loki_export import log_query, query_logs, ran_log_filter
 from nador.artifacts.metrics_check_cli import check_targets, summarize_query
-from nador.artifacts.prometheus_export import http_json, load_queries, query_range
+from nador.artifacts.prometheus_export import http_json, load_queries, query_range, timeseries_path
 from nador.artifacts.ssh_tunnel import loki_connection, prometheus_connection
 from nador.artifacts.timeline import safe_name
 from nador.artifacts.ue_sampler import inventory_record
@@ -1028,7 +1028,7 @@ class NadorTools:
     async def _analysed_run(self, run: str) -> analysis.Run:
         """The run read for analysis, again only when its series file changed."""
         directory = self._run_directory(run)
-        series_file = directory / "prometheus_timeseries.csv"
+        series_file = timeseries_path(directory)  # compressed, or the CSV of a run recorded before
         mtime = series_file.stat().st_mtime if series_file.is_file() else 0.0
         cached = self._analysed.get(run)
         if cached is None or cached[0] != mtime:

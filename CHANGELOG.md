@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- `nador-mcp`, with NADOR's main: the analysis tools read a run again when its samples change, now that NADOR writes
+  them compressed (`prometheus_timeseries.csv.gz`); they watched the uncompressed file, which new runs no longer
+  have. The profile guide's example writes `rtt`'s new `debug` option, which NADOR requires like every option.
 - `nador-mcp`: `nador_run_traffic` in an experiment ends a section `nador_mark_section` left open before opening
   the test's own section, and says so (`ended_section`). Before, the two overlapped: a marked "idle" section went on
   through the traffic test, and the analysis of that window mixed both.
