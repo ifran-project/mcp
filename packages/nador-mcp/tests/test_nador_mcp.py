@@ -1,8 +1,13 @@
 """The NADOR MCP server, called over the protocol as an agent calls it, with stand-ins of Prometheus, Loki, cluster."""
 
 import asyncio
+import csv
+import gzip
 import json
+import os
+import re
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import pytest
 import yaml
@@ -10,6 +15,7 @@ from mcp.client import Client
 from mcp.server.mcpserver import MCPServer
 from nador.artifacts import collectors
 from nador.artifacts.loki_export import log_query, ran_log_filter
+from nador.config import validate_deployment
 from nador.deployment import MonitoringManagement
 from nador.handover import HandoverReport
 from nador.handover.report import Step
@@ -718,6 +724,50 @@ async def test_where_a_run_changed_comes_with_its_evidence(tmp_path):
     assert (shift["offset"], shift["before"], shift["after"]) == (15.0, 9.5, 40.5)
     assert (shift["about"]["unit"], shift["about"]["better"]) == ("ms", "lower")
     assert shift["about"]["query"].startswith("rate(gtp_teid_latency_observed_ns_sum")
+
+
+def compressed_run(runs, rise_at, name="run2"):
+    """A run as NADOR records it now: its samples in prometheus_timeseries.csv.gz, the query text in the summary."""
+    directory = runs / name
+    directory.mkdir(parents=True, exist_ok=True)
+    t0 = 1_700_000_000.0
+    (directory / "experiment_metadata.json").write_text(json.dumps({"name": "iperf", "status": "completed"}))
+    (directory / "timeline_events.jsonl").write_text(
+        "".join(
+            json.dumps({"level": "section", "phase": phase, "name": "run", "epoch": t0 + at, "status": "completed"})
+            + "\n"
+            for phase, at in (("start", 0), ("end", 30))
+        )
+    )
+    query = "rate(gtp_teid_latency_observed_ns_sum[5s]) / rate(gtp_teid_latency_observed_ns_count[5s]) / 1000000"
+    summary = {"queries": [{"name": "direct_mean_ms_5s", "query": query, "rows": 30}]}
+    (directory / "prometheus_export_summary.json").write_text(json.dumps(summary))
+    with gzip.open(directory / "prometheus_timeseries.csv.gz", "wt", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["query_name", "timestamp", "value", "metric_json"])
+        for t in range(30):
+            value = 10 + (0.5 if t % 2 else -0.5) + (30 if t >= rise_at else 0)
+            writer.writerow(["direct_mean_ms_5s", t0 + t, value, json.dumps({"imsi": "001010000000101"})])
+    return name
+
+
+async def test_a_compressed_run_is_analysed_and_read_again_when_it_changes(tmp_path):
+    server = nador(runs=tmp_path)
+    run = compressed_run(tmp_path, rise_at=15)
+    (shift,) = (await call(server, "find_shifts", run=run))["shifts"]
+    assert shift["offset"] == 15.0
+    assert shift["about"]["query"].startswith("rate(gtp_teid_latency_observed_ns_sum")  # from the summary
+    compressed_run(tmp_path, rise_at=20)  # collected again: the cached reading is stale
+    samples = tmp_path / run / "prometheus_timeseries.csv.gz"
+    os.utime(samples, (samples.stat().st_atime, samples.stat().st_mtime + 10))
+    (shift,) = (await call(server, "find_shifts", run=run))["shifts"]
+    assert shift["offset"] == 20.0
+
+
+def test_the_example_profile_of_the_guide_is_one_nador_accepts():
+    guide = (Path(mcp_tools.__file__).parent / "profiles.md").read_text()
+    example = re.search(r"## Example.*?```yaml\n(.*?)```", guide, re.DOTALL).group(1)
+    validate_deployment(yaml.safe_load(example), explicit=True)  # every metric and option written out
 
 
 async def test_windows_are_summarized_and_compared_as_the_agent_chooses(tmp_path):

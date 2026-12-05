@@ -40,7 +40,7 @@ option is a problem, and the check says what to write (`list every option, e.g. 
 | `core` | `upf_transit` | One-way latency through the UPF to a test peer | `{on_demand: false, peer: ..., test_port: ...}` |
 | `core` | `ue_mapper_coverage` | How many UEs the mapper resolved | `true` |
 | `core` | `logs` | Logs of the core's pods | `true` |
-| `e2e` | `rtt` | TCP round-trip time per UE and slice, on N3 | `{on_demand: false, at: [gnb, upf], packet_pairing: false, imsis: [], slices: []}` |
+| `e2e` | `rtt` | TCP round-trip time per UE and slice, on N3 (`debug: true` logs every packet the probes match or miss, to diagnose them) | `{on_demand: false, at: [gnb, upf], packet_pairing: false, debug: false, imsis: [], slices: []}` |
 | `e2e` | `n3_one_way` | One-way gNB-UPF latency | `{on_demand: false, log_samples: false}` |
 | `e2e` | `user_plane_paths` | Packet counters per user-plane path | `{on_demand: false, port: 9403, interval_seconds: 5}` |
 | `host` | `node_metrics` | Node CPU, memory, disk, network | `true` |
@@ -94,7 +94,7 @@ metrics:
     ue_mapper_coverage: false
     logs: true
   e2e:
-    rtt: {on_demand: false, at: [gnb, upf], packet_pairing: false, imsis: [], slices: []}
+    rtt: {on_demand: false, at: [gnb, upf], packet_pairing: false, debug: false, imsis: [], slices: []}
     n3_one_way: false
     user_plane_paths: false
   host:
