@@ -45,8 +45,8 @@ returns an action handle: follow it with nador_get_actions(action=..., wait_seco
 ran_kpis and csi need settings in the RAN, applied before IFRAN deploys the RAN: nador_get_ran_settings gives them as
 the arguments of ifran_configure (nador_set_metric refuses those metrics until they are applied).
 Handover: nador_watch_handover before triggering it, then nador_get_handover_report with the watch it returned.
-Experiments: nador_start_experiment returns a handle; pass it to nador_run_traffic (iperf3 from the UEs, recorded as
-a section) and nador_mark_section (where a part of the experiment, such as a handover, starts), then
+Experiments: nador_start_experiment returns a handle; pass it to nador_run_traffic (iperf3 tests from the UEs, each
+recorded as a section) and nador_mark_section (where a part of the experiment, such as a handover, starts), then
 nador_finish_experiment collects the evidence. nador_read_run reads a run.
 Analysing a recorded run, whatever the experiment: nador_get_timeline (sections, UEs, error bursts, the shifts that
 stand out most), nador_find_shifts (where each series changes level, starts or stops), nador_get_around (what
@@ -84,7 +84,7 @@ def nador_tools(tools: NadorTools) -> list[Tool]:
         Tool(tools.set_metric, "Run or stop a metric", CHANGES),
         Tool(tools.remove_metric, "Remove a metric", REMOVES),
         Tool(tools.start_experiment, "Start an experiment", RECORDS),
-        Tool(tools.run_traffic, "Run an iperf3 test", RECORDS),
+        Tool(tools.run_traffic, "Run iperf3 tests", RECORDS),
         Tool(tools.mark_section, "Mark a section of an experiment", RECORDS),
         Tool(tools.finish_experiment, "Finish an experiment", RECORDS),
     ]
