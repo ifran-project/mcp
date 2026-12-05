@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Python's scripts folder, where it is installed with IFRAN, first on the PATH.
 
 ### Added
+- `nador-mcp`: `nador_run_traffic` runs several tests in one call: for each of its `clients`, each of its
+  `directions` (uplink, downlink or both), one test after the other, each alone. Tests lasting more than 120 s in all
+  run in the background with an action handle, like a deployment; `nador_get_actions` then gives each test's
+  throughput. Ten UEs in both directions take one call instead of twenty. It takes `clients` and `directions`
+  (lists) where it took `client` and `direction`.
 - `ifran-mcp`: `ifran_check_network` checks each gNB's and DU's TDD pattern, which IFRAN passes to OAI and OCUDU as
   written: whole slots in the period at its subcarrier spacing, downlink, special and uplink slots that fit, at most
   14 symbols in the special slot, a downlink slot and some uplink. A pattern written in part takes its other fields'

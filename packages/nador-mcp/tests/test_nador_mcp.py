@@ -586,6 +586,9 @@ class FakeIperf:
         return cls(manager, clients)
 
     async def run(self, client, direction, duration):
+        gate = getattr(type(self), "gate", None)
+        if gate is not None:
+            await gate.wait()
         if direction == "uplink":
             return {"error": "unable to connect to server"}
         received = {"bits_per_second": 98.765e6}
@@ -603,7 +606,7 @@ TEST = {"server": "node1", "interface": "oaitun_ue1"}
 
 
 async def test_a_ran_without_addresses_cannot_run_traffic():
-    answer = await error(nador(), "run_traffic", client="sim_ue", direction="downlink", **TEST)
+    answer = await error(nador(), "run_traffic", clients=["sim_ue"], directions=["downlink"], **TEST)
     assert "reference gNB/DU 'gnb' with unknown address" in answer
 
 
@@ -615,12 +618,14 @@ async def test_traffic_runs_from_the_ues_and_is_recorded_in_the_experiment(tmp_p
     monkeypatch.setattr(collectors, "prometheus_connection", through(http.url))
     server = nador(runs=tmp_path, run_options={"collect_setup": False, "collect_ue_context": False})
     assert "Unknown server node 'node9'" in await error(
-        server, "run_traffic", client="ue1", direction="downlink", server="node9", interface="oaitun_ue1"
+        server, "run_traffic", clients=["ue1"], directions=["downlink"], server="node9", interface="oaitun_ue1"
     )
     assert "less than or equal to 120" in await error(
-        server, "run_traffic", client="ue1", direction="downlink", seconds=600, **TEST
+        server, "run_traffic", clients=["ue1"], directions=["downlink"], seconds=600, **TEST
     )
-    test = await call(server, "run_traffic", client="ue1", direction="downlink", seconds=5, **TEST)
+    answer = await call(server, "run_traffic", clients=["ue1"], directions=["downlink"], seconds=5, **TEST)
+    assert (answer["action"], answer["planned"]) == (None, [])  # 5 s: answered at once
+    (test,) = answer["tests"]
     assert test == {
         "test": "ue1_downlink_1",
         "seconds": 5,
@@ -632,16 +637,23 @@ async def test_traffic_runs_from_the_ues_and_is_recorded_in_the_experiment(tmp_p
         "error": None,
         "ended_section": None,
     }
-    await call(server, "run_traffic", client="ue1", direction="downlink", **TEST)  # set up once, then reused
+    await call(server, "run_traffic", clients=["ue1"], directions=["downlink"], **TEST)  # set up once, then reused
     assert FakeIperf.managers == ["UEManagement"]
-    other = await call(server, "run_traffic", client="ue2", direction="downlink", **TEST)  # set up again, for ue2
+    (other,) = (await call(server, "run_traffic", clients=["ue2"], directions=["downlink"], **TEST))["tests"]  # for ue2
     assert (other["test"], other["address"]) == ("ue2_downlink_3", "10.45.0.3")
     await call(
-        server, "run_traffic", client="ue1", direction="downlink", server="node1", interface="ppp0", physical_ues=True
+        server,
+        "run_traffic",
+        clients=["ue1"],
+        directions=["downlink"],
+        server="node1",
+        interface="ppp0",
+        physical_ues=True,
     )
     assert FakeIperf.managers == ["UEManagement", "UEManagement", "ProvisioningManagement"]
     experiment = (await call(server, "start_experiment", name="load"))["experiment"]
-    failed = await call(server, "run_traffic", client="ue1", direction="uplink", experiment=experiment, **TEST)
+    traffic = {"clients": ["ue1"], "directions": ["uplink"], "experiment": experiment}
+    (failed,) = (await call(server, "run_traffic", **traffic, **TEST))["tests"]
     assert failed["error"] == "unable to connect to server"
     assert failed["saved"].endswith("ue1_uplink_4.json")
     run = await call(server, "finish_experiment", experiment=experiment)
@@ -657,13 +669,49 @@ async def test_a_traffic_test_ends_the_marked_section_so_sections_never_overlap(
     server = nador(runs=tmp_path, run_options={"collect_setup": False, "collect_ue_context": False})
     experiment = (await call(server, "start_experiment", name="load"))["experiment"]
     await call(server, "mark_section", experiment=experiment, name="idle")
-    test = await call(server, "run_traffic", client="ue1", direction="downlink", experiment=experiment, **TEST)
+    traffic = {"clients": ["ue1"], "directions": ["downlink"], "experiment": experiment}
+    (test,) = (await call(server, "run_traffic", **traffic, **TEST))["tests"]
     assert test["ended_section"] == "idle"
     assert "No section is open" in await error(server, "mark_section", experiment=experiment)  # nothing left open
     await call(server, "finish_experiment", experiment=experiment)
     events = [json.loads(line) for line in (tmp_path / experiment / "timeline_events.jsonl").read_text().splitlines()]
     sections = [(e["name"], e["phase"]) for e in events if e.get("level") == "section"]
     assert sections == [("idle", "start"), ("idle", "end"), (test["test"], "start"), (test["test"], "end")]
+
+
+async def test_several_ues_and_both_directions_run_in_one_call_one_test_after_the_other(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_tools, "Iperf", FakeIperf)
+    monkeypatch.setattr(mcp_tools, "UEManagement", UEManagement)
+    FakeIperf.managers.clear()
+    server = nador(runs=tmp_path)
+    answer = await call(server, "run_traffic", clients=["ue1", "ue2", "ue1"], directions=["downlink", "uplink"], **TEST)
+    assert [t["test"] for t in answer["tests"]] == ["ue1_downlink_1", "ue1_uplink_2", "ue2_downlink_3", "ue2_uplink_4"]
+    assert [t["address"] for t in answer["tests"]] == ["10.45.0.2", "10.45.0.2", "10.45.0.3", "10.45.0.3"]
+    assert FakeIperf.managers == ["UEManagement"]  # iperf3 set up once, for both UEs
+
+
+async def test_a_long_batch_runs_in_the_background_and_holds_the_experiment(tmp_path, http, monkeypatch):
+    monkeypatch.setattr(mcp_tools, "Iperf", FakeIperf)
+    monkeypatch.setattr(mcp_tools, "UEManagement", UEManagement)
+    http.routes["/api/v1/query_range"] = lambda q: matrix()
+    monkeypatch.setattr(collectors, "prometheus_connection", through(http.url))
+    gate = asyncio.Event()
+    monkeypatch.setattr(FakeIperf, "gate", gate, raising=False)
+    server = nador(runs=tmp_path, run_options={"collect_setup": False, "collect_ue_context": False})
+    experiment = (await call(server, "start_experiment", name="load"))["experiment"]
+    traffic = {"clients": ["ue1", "ue2"], "directions": ["downlink"], "seconds": 90, "experiment": experiment}
+    started = await call(server, "run_traffic", **traffic, **TEST)  # 2 x 90 s: over 120 s, in the background
+    assert started["tests"] == []
+    assert started["planned"] == ["ue1 downlink", "ue2 downlink"]
+    assert "still running" in await error(server, "finish_experiment", experiment=experiment)
+    gate.set()
+    done = await ended(server, {"action": started["action"]})
+    assert done["output"] == {
+        "ue1_downlink_1": "sent 100.0 Mb/s, received 98.77 Mb/s, retransmits 3",
+        "ue2_downlink_2": "sent 100.0 Mb/s, received 98.77 Mb/s, retransmits 3",
+    }
+    run = await call(server, "finish_experiment", experiment=experiment)
+    assert run["iperf"][0].startswith("ue1_downlink_1")
 
 
 # What the RAN needs, through IFRAN

@@ -115,7 +115,7 @@ class RanSettings(BaseModel):
 
 
 class TrafficTest(BaseModel):
-    """The result of an iperf3 test (run_traffic)."""
+    """The result of one iperf3 test (run_traffic)."""
 
     test: str
     seconds: int
@@ -128,6 +128,18 @@ class TrafficTest(BaseModel):
     received_mbps: float | None = None
     retransmits: int | None = None
     error: str | None = Field(default=None, description="iperf3's error, if the test failed")
+
+
+class TrafficRun(BaseModel):
+    """The iperf3 tests of one nador_run_traffic call."""
+
+    tests: list[TrafficTest] = Field(description="Each test's result, in the order they ran; empty while they run")
+    action: str | None = Field(
+        default=None,
+        description="When the tests run in the background (over 120 s in all): the handle to pass to "
+        "nador_get_actions(action=..., wait_seconds=300), whose output gives each test's throughput",
+    )
+    planned: list[str] = Field(default_factory=list, description="The tests running in the background, in order")
 
 
 # --- handover ------------------------------------------------------------------------------------------------------
