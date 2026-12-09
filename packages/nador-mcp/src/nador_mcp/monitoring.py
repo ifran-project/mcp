@@ -1,0 +1,138 @@
+"""Deploying NADOR's monitoring on a network IFRAN brought up, from a profile checked first."""
+
+import json
+from typing import Annotated, Any
+
+import yaml
+from ifran.utils.utils import ReferenceNotFoundError
+from mcp.server.mcpserver.exceptions import ToolError
+from nador.config import (
+    Metrics,
+    validate_deployment,
+)
+from nador.deployment import MonitoringManagement
+from pydantic import Field
+
+from ifran_mcp.results import Action
+from nador_mcp import results
+from nador_mcp.base import NadorBase, ran_needs
+
+ProfileYAML = Annotated[str, Field(description="The monitoring profile (YAML), as nador://guide/profiles describes")]
+
+
+class MonitoringTools(NadorBase):
+    """Check a monitoring profile against the network, and deploy it."""
+
+    def check_profile(self, profile: ProfileYAML) -> results.ProfileCheck:
+        """Check a monitoring profile against the network IFRAN deployed, without deploying anything.
+
+        It parses the profile as NADOR does (every metric written out, every option), finds each target in the
+        network, and says which RAN settings ran_kpis or csi need first (as ifran_configure arguments). It answers
+        with the problems to fix, warnings, and the metrics and targets it would deploy. Read nador://guide/profiles.
+        """
+        return self._check(profile)[0]
+
+    async def deploy_monitoring(self, profile: ProfileYAML) -> Action:
+        """Deploy NADOR's monitoring on the network with this profile, once nador_check_profile finds no problem.
+
+        Only when no monitoring is deployed yet; afterwards nador_set_metric and nador_remove_metric change it. Deploy
+        it after the RAN and before the UEs attach, so the session sniffers see them. It runs in the background (Helm
+        releases, a few minutes): follow it with nador_get_actions(action=..., wait_seconds=300).
+        """
+        if self._monitoring is not None or self._deploying:
+            raise ToolError("Monitoring is deployed already: nador_set_metric and nador_remove_metric change it")
+        result, monitoring = self._check(profile)
+        if not result.ok or monitoring is None:
+            raise ToolError("nador_check_profile finds problems: " + "; ".join(result.problems))
+        self._deploying = True
+
+        async def work() -> dict[str, str]:
+            try:
+                await monitoring.deploy(quiet=True)
+            finally:
+                self._deploying = False
+            self._monitoring = monitoring
+            self._ifran_mtime = self.ifran_model_file.stat().st_mtime_ns if self.ifran_model_file else None
+            output = {"metrics": ", ".join(result.metrics), "targets": ", ".join(result.targets)}
+            if self._save():
+                output["model"] = str(self.model_file)
+            if result.warnings:
+                output["warnings"] = "; ".join(result.warnings)
+            return output
+
+        return self.actions.start("deploy_monitoring", {"metrics": result.metrics}, work)
+
+    def _check(self, profile: str) -> tuple[results.ProfileCheck, MonitoringManagement | None]:
+        """The check of a profile, and the monitoring it would deploy when there is no problem."""
+
+        def refused(*problems: str) -> tuple[results.ProfileCheck, None]:
+            return results.ProfileCheck(ok=False, problems=list(problems), warnings=[], metrics=[], targets=[]), None
+
+        config, parse_problems = self._parsed(profile)
+        if config is None:
+            return refused(*parse_problems)
+        network = self._network()
+        ran = network.deployment_model.ran.components
+        not_installed = sorted(name for name, component in ran.items() if not component.is_installed)
+        # What the RAN needs, as if it were not deployed yet: the settings to apply before (re)deploying it
+        undeployed = self._network()
+        for component in undeployed.deployment_model.ran.components.values():
+            component.is_installed = False
+        components, problems = ran_needs(undeployed, config)
+        if components:
+            before = (
+                "ifran_deploy(layer='ran')"
+                if len(not_installed) == len(ran)
+                else (
+                    "ifran_remove(layer='ran') first, since the RAN is deployed without them, then "
+                    "ifran_deploy(layer='ran')"
+                )
+            )
+            problems.append(
+                "ran_kpis or csi need settings in the RAN, applied before it is deployed. Call ifran_configure with "
+                f"{json.dumps({'layer': 'ran', 'components': components})}, then {before}, then check the profile "
+                "again"
+            )
+        if not_installed:
+            problems.append(
+                f"The RAN is not deployed ({', '.join(not_installed)}): ifran_deploy(layer='ran') first; monitoring "
+                "watches deployed components"
+            )
+            return refused(*problems)
+        try:
+            monitoring = MonitoringManagement(preceding=network, config=config)
+            plan = monitoring.plan()
+        except (ValueError, KeyError, ReferenceNotFoundError) as error:
+            return refused(*problems, f"targets: {error}")
+        warnings = []
+        attached = sorted(
+            name for name, ue in network.deployment_model.ues.items() if getattr(ue, "is_installed", False)
+        )
+        if attached and config.needs_session_stack:
+            warnings.append(
+                f"UEs already attached ({', '.join(attached)}): the NGAP and PFCP sniffers only see sessions set up "
+                "after monitoring is deployed; ifran_remove(layer='ues') then ifran_deploy(layer='ues') afterwards"
+            )
+        metrics = [name for name in Metrics.model_fields if config.metrics.get(name) is not None]
+        targets = [f"{target.component} ({target.role or 'scraped'})" for target in plan.targets]
+        return (
+            results.ProfileCheck(
+                ok=not problems, problems=problems, warnings=warnings, metrics=metrics, targets=targets
+            ),
+            None if problems else monitoring,
+        )
+
+    def _parsed(self, profile: str) -> tuple[Any, list[str]]:
+        """The profile as NADOR reads it (every metric and option written out), or why it cannot be read."""
+        if self._monitoring is not None:
+            return None, ["Monitoring is deployed already: nador_set_metric and nador_remove_metric change it"]
+        try:
+            data = yaml.safe_load(profile)
+        except yaml.YAMLError as error:
+            return None, [f"profile: not valid YAML: {error}"]
+        if not isinstance(data, dict):
+            return None, ["profile: a mapping, with namespace, metrics and targets (nador://guide/profiles)"]
+        try:
+            return validate_deployment(data, source="Invalid profile", explicit=True), []
+        except ValueError as error:
+            return None, [line.strip(" -") for line in str(error).splitlines()[1:]] or [str(error)]

@@ -7,15 +7,19 @@ its server's (``ifran_deploy``, ``nador_query_metric``), so an agent connected t
 ```python
 server = make_server("nador", tools=[Tool(tools.query_metric, "Query a metric", READS)], instructions="...")
 server.run("stdio")                        # for a client that starts the server
+start(server, parser.parse_args())         # from a command line: stdio, or HTTP with --http
 running = await serve(server)              # or over HTTP, from a notebook
 ```
 """
 
+import argparse
 import asyncio
 import contextlib
 import ipaddress
+import logging
 import os
 import socket
+import sys
 import sysconfig
 import time
 from collections import deque
@@ -130,12 +134,13 @@ def make_server(  # noqa: PLR0913 - the parts of a server
     instructions: str = "",
     read_only: bool = False,
     max_calls_per_minute: int = MAX_CALLS_PER_MINUTE,
+    lifespan: Callable[[MCPServer], contextlib.AbstractAsyncContextManager[None]] | None = None,
 ) -> MCPServer:
     """An MCP server with these tools, listed in this order, and these resources and prompts.
 
     ``name`` is the installed package the server belongs to (it gives the version) and starts each tool's name
     (``ifran`` serves ``get_status`` as ``ifran_get_status``). With ``read_only``, the tools not marked read only are
-    left out. Two tools with one name are refused.
+    left out. Two tools with one name are refused. ``lifespan`` runs from the start of the server to its end.
 
     IFRAN runs ``ansible-playbook`` from the PATH: this Python's scripts folder, where it was installed with IFRAN, is
     put first on it (an MCP client starts the server from its path, without activating its environment).
@@ -147,6 +152,7 @@ def make_server(  # noqa: PLR0913 - the parts of a server
         version=version(name),
         instructions=instructions,
         middleware=[RateLimit(max_calls_per_minute)],
+        lifespan=lifespan,
     )
     for resource in resources:
         server.resource(resource.uri, mime_type=resource.mime_type, description=resource.function.__doc__)(
@@ -166,6 +172,25 @@ def make_server(  # noqa: PLR0913 - the parts of a server
             tool.function, name=tool_name, title=tool.title, annotations=tool.annotations, structured_output=True
         )
     return server
+
+
+def add_options(parser: argparse.ArgumentParser) -> None:
+    """Add the options of every server's command: how it is served and what it logs."""
+    parser.add_argument("--http", type=int, metavar="PORT", help="serve over HTTP on 127.0.0.1:PORT instead of stdio")
+    parser.add_argument(
+        "--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"], help="what is logged on stderr"
+    )
+
+
+def start(server: MCPServer, args: argparse.Namespace) -> None:
+    """Serve ``server`` as the options of ``add_options`` say; the log goes to stderr, as stdout may carry MCP."""
+    logging.basicConfig(
+        level=args.log_level, stream=sys.stderr, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    if args.http is None:
+        server.run("stdio")
+    else:  # no authentication: on this machine only, as serve() does
+        server.run("streamable-http", host="127.0.0.1", port=args.http)
 
 
 class RunningServer:

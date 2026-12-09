@@ -21,7 +21,19 @@ import argparse
 
 from mcp.server.mcpserver import MCPServer
 
-from ifran_mcp.serving import CHANGES, MAX_CALLS_PER_MINUTE, READS, REMOVES, RUNS, Prompt, Resource, Tool, make_server
+from ifran_mcp.serving import (
+    CHANGES,
+    MAX_CALLS_PER_MINUTE,
+    READS,
+    REMOVES,
+    RUNS,
+    Prompt,
+    Resource,
+    Tool,
+    add_options,
+    make_server,
+    start,
+)
 from ifran_mcp.tools import IfranTools
 
 INSTRUCTIONS = """\
@@ -104,10 +116,8 @@ def build_server(
 
 
 def main() -> None:
-    """``ifran-mcp``: serve a deployment to an AI agent over stdio."""
-    parser = argparse.ArgumentParser(
-        prog="ifran-mcp", description="Serve an IFRAN deployment to an AI agent, on stdio."
-    )
+    """``ifran-mcp``: serve a deployment to an AI agent over stdio, or HTTP with ``--http``."""
+    parser = argparse.ArgumentParser(prog="ifran-mcp", description="Serve an IFRAN deployment to an AI agent.")
     parser.add_argument("--metamodel", required=True, help="the metamodel file (YAML); may not exist yet")
     parser.add_argument(
         "--deployment-model",
@@ -118,11 +128,12 @@ def main() -> None:
     parser.add_argument(
         "--allow-commands", action="store_true", help="serve ifran_run_command, which runs any command on the machines"
     )
+    add_options(parser)
     args = parser.parse_args()
     if args.read_only and args.allow_commands:
         parser.error("--read-only and --allow-commands cannot be used together")
     tools = IfranTools.from_files(args.metamodel, args.deployment_model)
-    build_server(tools, read_only=args.read_only, allow_commands=args.allow_commands).run("stdio")
+    start(build_server(tools, read_only=args.read_only, allow_commands=args.allow_commands), args)
 
 
 if __name__ == "__main__":

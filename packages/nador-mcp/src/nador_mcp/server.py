@@ -20,6 +20,8 @@ await mcp.stop()
 """
 
 import argparse
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +30,18 @@ from mcp.server.mcpserver import MCPServer
 from mcp_types import ToolAnnotations
 from nador.deployment import MonitoringManagement
 
-from ifran_mcp.serving import CHANGES, MAX_CALLS_PER_MINUTE, READS, REMOVES, Prompt, Resource, Tool, make_server
+from ifran_mcp.serving import (
+    CHANGES,
+    MAX_CALLS_PER_MINUTE,
+    READS,
+    REMOVES,
+    Prompt,
+    Resource,
+    Tool,
+    add_options,
+    make_server,
+    start,
+)
 from nador_mcp.tools import NadorTools
 
 INSTRUCTIONS = """\
@@ -110,9 +123,24 @@ Do not state a cause the evidence does not show. Say when the data is missing or
 
 
 def build_server(
-    tools: NadorTools, *, read_only: bool = False, max_calls_per_minute: int = MAX_CALLS_PER_MINUTE
+    tools: NadorTools,
+    *,
+    read_only: bool = False,
+    max_calls_per_minute: int = MAX_CALLS_PER_MINUTE,
+    finish_on_exit: bool = False,
 ) -> MCPServer:
-    """NADOR's MCP server on ``tools``; ``read_only`` leaves out every tool that changes something."""
+    """NADOR's MCP server on ``tools``; ``read_only`` leaves out every tool that changes something.
+
+    With ``finish_on_exit``, experiments still recording are finished when the server stops, so their evidence is
+    collected: for a server that runs alone (``nador-mcp``), not one whose tools outlive it (a notebook's).
+    """
+
+    @asynccontextmanager
+    async def finish_experiments(_: MCPServer) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await tools.finish_open_experiments()
 
     def network() -> dict[str, Any]:
         """The 5G network NADOR monitors: core and RAN components, nodes and UEs (no credentials or tokens)."""
@@ -139,12 +167,13 @@ def build_server(
         instructions=INSTRUCTIONS,
         read_only=read_only,
         max_calls_per_minute=max_calls_per_minute,
+        lifespan=finish_experiments if finish_on_exit else None,
     )
 
 
 def main(argv: list[str] | None = None) -> None:
-    """``nador-mcp``: serve NADOR's tools on stdio for an MCP client (Claude Desktop, Claude Code, an agent)."""
-    parser = argparse.ArgumentParser(prog="nador-mcp", description="Serve NADOR's tools to an MCP client, on stdio.")
+    """``nador-mcp``: serve NADOR's tools to an MCP client over stdio, or HTTP with ``--http``."""
+    parser = argparse.ArgumentParser(prog="nador-mcp", description="Serve NADOR's tools to an MCP client.")
     parser.add_argument("--metamodel", required=True, help="IFRAN meta model (YAML) of the network")
     parser.add_argument(
         "--model",
@@ -159,6 +188,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--prometheus-url", help="reach Prometheus at this URL instead of an SSH tunnel")
     parser.add_argument("--loki-url", help="reach Loki at this URL instead of an SSH tunnel")
     parser.add_argument("--read-only", action="store_true", help="leave out the tools that change something")
+    add_options(parser)
     args = parser.parse_args(argv)
     if not Path(args.model).is_file() and not args.ifran_model:
         parser.error(f"{args.model} does not exist: give --ifran-model, the network to deploy monitoring on")
@@ -173,4 +203,4 @@ def main(argv: list[str] | None = None) -> None:
         prometheus_url=args.prometheus_url,
         loki_url=args.loki_url,
     )
-    build_server(tools, read_only=args.read_only).run("stdio")
+    start(build_server(tools, read_only=args.read_only, finish_on_exit=True), args)

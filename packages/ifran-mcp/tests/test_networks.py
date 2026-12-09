@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 from ifran.deployment import BaseManagement
+from ifran.models.k8s import K8SStatus
 from mcp.client import Client
 
 from ifran_mcp import IfranTools, build_server
@@ -236,7 +237,7 @@ async def test_a_new_network_waits_until_the_current_one_is_down_and_keeps_its_f
     assert refused.is_error
     assert "The current network is still up (node1 is provisioned; node2 is provisioned" in refused.content[0].text
     for node in deployed.deployment_model.nodes.values():
-        node.k8s_status = "not_configured"
+        node.k8s_status = K8SStatus.NOT_CONFIGURED
         node.provisioner = None  # existing machines: nothing to unprovision
     for layer in ("core", "ran"):
         for component in getattr(deployed.deployment_model, layer).components.values():

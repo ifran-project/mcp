@@ -10,13 +10,14 @@ from pathlib import Path
 import pytest
 from ifran.deployment import BaseManagement
 from ifran.models.deployment import DeploymentModel
+from ifran.models.k8s import K8SStatus
 from mcp.client import Client
 from pydantic import BaseModel
 
 from ifran_mcp import IfranTools, build_server, serving
 from ifran_mcp import server as mcp_server
 from ifran_mcp import tools as mcp_tools
-from ifran_mcp.actions import ActionRunner
+from ifran_mcp.actions import ActionRunner, write_atomically
 from ifran_mcp.results import Action
 
 HERE = Path(__file__).parent
@@ -131,6 +132,14 @@ async def test_an_action_runs_in_the_background_and_updates_the_saved_model(tool
     assert "is_installed: true" in saved
     lines = [json.loads(line) for line in tools.actions.record_file.read_text().splitlines()]
     assert [(line["action"], line["state"]) for line in lines] == [(handle, "running"), (handle, "done")]
+
+
+def test_a_model_file_is_written_whole_or_not_at_all(tmp_path):
+    path = tmp_path / "deployment_model.yaml"
+    path.write_text("old")
+    write_atomically(path, "new")
+    assert path.read_text() == "new"
+    assert [p.name for p in tmp_path.iterdir()] == ["deployment_model.yaml"]
 
 
 async def test_a_failed_action_says_why_and_keeps_what_it_changed(tools):
@@ -450,6 +459,19 @@ async def test_a_short_change_runs_inline_and_is_recorded_like_an_action(tmp_pat
     assert len(runner.record_file.read_text().splitlines()) == 4
 
 
+async def test_a_failed_action_logs_its_traceback(tmp_path, caplog):
+    runner = ActionRunner("ifran", tmp_path / "actions.jsonl")
+
+    async def broken():
+        raise RuntimeError("helm failed")
+
+    with pytest.raises(RuntimeError):
+        await runner.run("deploy", {"layer": "core"}, broken)
+    (failure,) = [record for record in caplog.records if record.levelname == "ERROR"]
+    assert failure.exc_info is not None
+    assert "ifran_deploy" in failure.getMessage()
+
+
 async def test_actions_are_listed_newest_first_in_pages(tmp_path):
     runner = ActionRunner("nador", tmp_path / "actions.jsonl")
 
@@ -520,7 +542,7 @@ def remover(layer):
             CALLS.append(f"remove {layer}")
             if layer == "kubernetes":
                 for node in self.deployment_model.nodes.values():
-                    node.k8s_status = "configured"
+                    node.k8s_status = K8SStatus.CONFIGURED
             else:
                 for component in components_of(self.deployment_model, layer):
                     component.is_installed = False

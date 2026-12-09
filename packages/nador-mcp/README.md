@@ -106,7 +106,7 @@ Tools that change something, marked as such for the client and left out by `--re
 | `nador_deploy_monitoring` | deploys NADOR's monitoring with a profile `nador_check_profile` accepts, on a network with no monitoring yet (after the RAN, before the UEs attach), in the background, with an `action` handle for `nador_get_actions`; then saves the monitoring model |
 | `nador_set_metric` | make a metric run, with its scope (UEs, slices, gNB/UPF), or stop it: a deployed probe metric is switched without reinstalling; a metric not deployed yet, or given `options`, is deployed on the running monitoring (Helm releases), in the background, with an `action` handle for `nador_get_actions` |
 | `nador_remove_metric` | undeploy a metric (Helm releases nothing else needs are uninstalled), in the background |
-| `nador_start_experiment`, `nador_finish_experiment` | record an experiment run and collect its evidence ([Experiments](https://nador.readthedocs.io/en/latest/guide/experiments.html)); `nador_start_experiment` returns an `experiment` handle, one experiment at a time; with `all_metrics`, the run also records every RAN, core and probe metric of NADOR's metric registry |
+| `nador_start_experiment`, `nador_finish_experiment` | record an experiment run and collect its evidence ([Experiments](https://nador.readthedocs.io/en/latest/guide/experiments.html)); `nador_start_experiment` returns an `experiment` handle, one experiment at a time; with `all_metrics`, the run also records every RAN, core and probe metric of NADOR's metric registry; with `max_minutes`, a run left recording is finished then, with a warning. When `nador-mcp` stops, it finishes the run still recording, so its evidence is collected |
 | `nador_run_traffic` | run iperf3 tests from UEs to a server node: for each UE, uplink, downlink or both, one test after the other (each at most 120 s); iperf3 is installed and the UEs' addresses found the first time, then reused. Tests lasting at most 120 s in all answer with their throughput; longer ones run in the background, with an `action` handle for `nador_get_actions`, whose output gives each test's throughput. With an `experiment`, each test is a section of the run and its report is saved there |
 | `nador_mark_section` | mark where a named part of an experiment starts (a handover, a load level); it ends at the next mark, or when the experiment ends |
 
@@ -134,8 +134,9 @@ Tools that change something, marked as such for the client and left out by `--re
 - **Calls are rate-limited**: at most 60 tool calls a minute; a call over the limit is refused with the time to wait.
 - **The tools are listed in a fixed order** (`nador_tools` in `nador_mcp/server.py`).
 
-The code is in three files: `tools.py` (what each tool does), `results.py` (what each tool returns) and `server.py`
-(the list of tools and the `nador-mcp` command). The rest (tool declarations, rate limit, actions, serving on stdio
+The code: `tools.py` gathers what each tool does from one module per concern (`metrics.py`, `monitoring.py`,
+`traffic.py`, `handover.py`, `experiments.py`, `run_analysis.py`) on the state they share (`base.py`); `results.py` is
+what each tool returns and `server.py` the list of tools and the `nador-mcp` command. The rest (tool declarations, rate limit, actions, serving on stdio
 and HTTP) is IFRAN's (`ifran_mcp`), shared by both servers, so they follow the same conventions.
 
 ## Seeing what the agent changed
@@ -198,7 +199,7 @@ In a notebook, `configure_ran_monitoring` does steps 1 and 2 at once, before `ra
 - For `csi`, the settings point to chart and template files of NADOR's installed package: IFRAN's server must run on
   the same machine, which `ifran_configure` checks.
 - The server has no authentication: `serve` only listens on a loopback address, and `nador-mcp` talks only to the
-  client that started it (stdio).
+  client that started it (stdio) or, with `--http PORT`, over HTTP on 127.0.0.1. It logs on stderr (`--log-level`).
 
 These analyses assume nothing about what a run's sections mean: no section is a baseline. They are NADOR's
 (`nador.analysis`), so they need a NADOR with it. The `analyze_run` prompt asks the agent to work out what the

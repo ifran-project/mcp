@@ -1,23 +1,9 @@
-"""What each MCP tool does, on top of IFRAN's managers.
-
-How to read a tool:
-
-- its parameters, with their types and limits, are the tool's input schema;
-- its return model (see ``results.py``) is the tool's output schema;
-- its docstring is the description the agent reads;
-- raising ``ToolError`` returns an error the agent can read and correct.
+"""IFRAN's tools: each public method of ``IfranTools`` is one tool (CONTRIBUTING.md says how to read one).
 
 The server keeps one metamodel and one deployment model. An action builds an IFRAN manager from them, as a notebook
-does, runs in the background (see ``actions.py``) and returns at once an ``action`` handle; when it ends, its updated
-deployment model is kept for the next action and written back to the deployment model file.
-
-The server may also start with no network: the agent then writes one, checks it with ``check_network`` and makes it
-the server's with ``new_network`` (see ``networks.py`` and the guide ``networks.md``).
-
-The tools are served with the server's name first (``get_status`` as ``ifran_get_status``), and their messages name
-them so.
-
-IFRAN owns the deployment model: only this server writes it. Another server, such as NADOR's, reads that file.
+does, runs in the background and returns an ``action`` handle at once (see ``actions.py``); when it ends, its deployment
+model is kept and written back to its file, which only this server writes. With no network yet, the agent writes one,
+checks it with ``check_network`` and makes it the server's with ``new_network`` (see ``networks.py``).
 """
 
 import re
@@ -25,7 +11,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypeVar, cast
 
 from ifran.deployment import (
     BaseManagement,
@@ -37,6 +23,7 @@ from ifran.deployment import (
     UEManagement,
 )
 from ifran.models.deployment import DeploymentModel
+from ifran.models.k8s import K8SStatus
 from ifran.models.provisioning import ProvisionableUE
 from ifran.utils.utils import deep_merge
 from mcp.server.mcpserver.exceptions import ToolError
@@ -45,7 +32,7 @@ from metamodel_3gpp.models.ue import UEType
 from pydantic import Field
 
 from ifran_mcp import networks
-from ifran_mcp.actions import ActionRunner
+from ifran_mcp.actions import ActionRunner, write_atomically
 from ifran_mcp.results import Action, ActionList, Component, Logs, NetworkCheck, Node, Status
 from ifran_mcp.serving import Cursor, WaitSeconds, next_cursor, page_start
 
@@ -69,6 +56,7 @@ MAX_OUTPUT = 20_000  # characters of a command's output kept for each machine
 UENames = Annotated[list[str] | None, Field(default=None, description="The UEs to act on; all of them when not given")]
 MetamodelYAML = Annotated[str, Field(description="The metamodel (YAML): what the network is")]
 DeploymentModelYAML = Annotated[str, Field(description="The deployment model (YAML): how and where it is deployed")]
+Manager = TypeVar("Manager", bound=BaseManagement)
 NO_NETWORK = (
     "No network yet: read ifran://guide/networks, write a metamodel and a deployment model, check them with "
     "ifran_check_network, then make them the network with ifran_new_network"
@@ -168,7 +156,7 @@ class IfranTools:
         components = [
             Component(name=name, layer=layer, type=str(component.type), state=_installed(component.is_installed))
             for layer in ("core", "ric", "ran")
-            for name, component in getattr(model, layer).components.items()
+            for name, component in networks.components(model, layer).items()
         ]
         for name, ue in model.ues.items():
             state = str(ue.connection_status) if isinstance(ue, ProvisionableUE) else _installed(ue.is_installed)
@@ -270,7 +258,7 @@ class IfranTools:
         result, parsed_metamodel, parsed_deployment = networks.check_yaml(metamodel, deployment_model)
         if not result.ok or parsed_metamodel is None or parsed_deployment is None:
             raise ToolError("ifran_check_network finds problems: " + "; ".join(result.problems))
-        entries = [*(getattr(parsed_deployment, layer).components.items() for layer in ("core", "ric", "ran"))]
+        entries = [networks.components(parsed_deployment, layer).items() for layer in ("core", "ric", "ran")]
         entries.append(
             {n: ue for n, ue in parsed_deployment.ues.items() if not isinstance(ue, ProvisionableUE)}.items()
         )
@@ -282,7 +270,8 @@ class IfranTools:
             kept = _keep_previous([self.metamodel_file, self.deployment_model_file])
             # As a notebook's first manager does: every component of the metamodel gets its deployment entry.
             base = BaseManagement(metamodel=parsed_metamodel, deployment_model=parsed_deployment)
-            base.output(metamodel_file=str(self.metamodel_file), deployment_model_file=str(self.deployment_model_file))
+            write_atomically(self.metamodel_file, base.metamodel.to_yaml())
+            write_atomically(self.deployment_model_file, base.deployment_model.to_yaml())
             self._metamodel, self._deployment_model = base.metamodel, base.deployment_model
             output = {"metamodel": str(self.metamodel_file), "deployment_model": str(self.deployment_model_file)}
             if kept:
@@ -326,8 +315,9 @@ class IfranTools:
             raise ToolError("No COTS UEs here: containerized UEs are deployed with ifran_deploy(layer='ues')")
         _check_names(ues, cots, "COTS UE")
 
-        async def run(manager: Any) -> None:
-            await getattr(manager, operation)(ues=ues, quiet=True)
+        async def run(manager: UEManagement) -> None:
+            steps = {"configure": manager.configure, "connect": manager.connect, "disconnect": manager.disconnect}
+            await steps[operation](ues=ues, quiet=True)
 
         return self._start("manage_ues", {"operation": operation, "ues": ues}, UEManagement, run)
 
@@ -342,8 +332,9 @@ class IfranTools:
         """
         _check_names(ues, list(self.metamodel.ues), "UE")
 
-        async def run(manager: Any) -> None:
-            await getattr(manager, f"{operation}_ues")(ues=ues, quiet=True)
+        async def run(manager: CoreManagement) -> None:
+            step = manager.register_ues if operation == "register" else manager.unregister_ues
+            await step(ues=ues, quiet=True)
 
         return self._start("manage_subscribers", {"operation": operation, "ues": ues}, CoreManagement, run)
 
@@ -384,7 +375,7 @@ class IfranTools:
             if missing:
                 raise ToolError(f"{name}: these files do not exist on this machine: {missing}")
 
-        async def run(manager: Any) -> None:
+        async def run(manager: BaseManagement) -> None:
             target = self._deployed(layer, manager.deployment_model)
             for name, component in updated.items():
                 target[name] = component
@@ -408,8 +399,9 @@ class IfranTools:
         """
         _check_names(resources, self._provisionable(), "provisionable resource")
 
-        async def run(manager: Any) -> None:
-            await getattr(manager, operation)(resources=resources, quiet=True)
+        async def run(manager: ProvisioningManagement) -> None:
+            step = manager.reserve if operation == "reserve" else manager.provision
+            await step(resources=resources, quiet=True)
 
         return self._start("provision", {"operation": operation, "resources": resources}, ProvisioningManagement, run)
 
@@ -423,7 +415,7 @@ class IfranTools:
         """
         _check_names(resources, self._provisionable(), "provisionable resource")
 
-        async def run(manager: Any) -> None:
+        async def run(manager: ProvisioningManagement) -> None:
             await manager.unprovision(resources=resources, quiet=True)
 
         return self._start("unprovision", {"resources": resources}, ProvisioningManagement, run)
@@ -441,15 +433,17 @@ class IfranTools:
 
         A command can change anything on these machines: this tool is only served with --allow-commands.
         """
-        machines = getattr(self.deployment_model, target)
+        model = self.deployment_model
+        machines: dict[str, Any] = {"nodes": model.nodes, "ues": model.ues, "rus": model.rus}[target]
         known = [name for name, machine in machines.items() if target != "ues" or isinstance(machine, ProvisionableUE)]
         _check_names(names, known, {"nodes": "node", "ues": "COTS UE", "rus": "RU"}[target])
 
-        async def run(manager: Any) -> dict[str, str]:
+        async def run(manager: ProvisioningManagement) -> dict[str, str]:
             output = await manager.run_command(
                 command=command, resources=names, become=sudo, quiet=True, retries=1, flatten=False
             )
-            return {name: text[-MAX_OUTPUT:] for name, text in output.items()}
+            by_machine = cast("dict[str, str]", output)  # flatten=False: what each machine printed
+            return {name: text[-MAX_OUTPUT:] for name, text in by_machine.items()}
 
         arguments = {"target": target, "names": names, "command": command, "sudo": sudo}
         return self._start("run_command", arguments, ProvisioningManagement, run)
@@ -463,14 +457,14 @@ class IfranTools:
             done = "deployed" if operation == "deploy" else "removed"
             raise ToolError(f"Every layer is {done} already: ifran_get_status gives the state of each")
 
-        async def run(carrier: Any) -> dict[str, str]:
+        async def run(carrier: BaseManagement) -> dict[str, str]:
             for name in layers:  # each layer's manager starts from the model the previous one left
                 if name == "provision":
                     manager: Any = ProvisioningManagement(preceding=carrier)
                     step = manager.provision
                 else:
                     manager = MANAGERS[name](preceding=carrier)
-                    step = getattr(manager, operation)
+                    step = manager.deploy if operation == "deploy" else manager.remove
                 try:
                     await step(quiet=True)
                 finally:
@@ -485,12 +479,12 @@ class IfranTools:
             model = self.deployment_model
             return any(not model_entry.is_provisioned for model_entry in self._provisionable_entries(model).values())
         if layer == "kubernetes":
-            in_cluster = [str(node.k8s_status) == "in_cluster" for node in self.deployment_model.nodes.values()]
+            in_cluster = [node.k8s_status is K8SStatus.IN_CLUSTER for node in self.deployment_model.nodes.values()]
             return not all(in_cluster) if operation == "deploy" else any(in_cluster)
         installed = [component.is_installed for component in self._deployed(layer).values()]  # type: ignore[arg-type]
         return bool(installed) and (not all(installed) if operation == "deploy" else any(installed))
 
-    def _manager(self, kind: type[BaseManagement]) -> BaseManagement:
+    def _manager(self, kind: type[Manager]) -> Manager:
         """An IFRAN manager built from the current models, as a notebook builds one."""
         try:
             return kind(metamodel=self.metamodel, deployment_model=self.deployment_model)
@@ -502,13 +496,13 @@ class IfranTools:
         model = model or self.deployment_model
         if layer == "ues":
             return {name: ue for name, ue in model.ues.items() if not isinstance(ue, ProvisionableUE)}
-        return getattr(model, layer).components
+        return networks.components(model, layer)
 
     def _components(self, layer: HelmLayer) -> list[str]:
         """The components of a layer deployed with Helm."""
         if layer == "ues":
             return [name for name, ue in self.metamodel.ues.items() if ue.type is UEType.CONTAINERIZED]
-        return list(getattr(self.deployment_model, layer).components)
+        return list(networks.components(self.deployment_model, layer))
 
     def _provisionable(self) -> list[str]:
         """The machines IFRAN provisions: the nodes, the RUs and the COTS UEs."""
@@ -532,7 +526,7 @@ class IfranTools:
         up += [
             f"{name} is in the cluster"
             for name, node in model.nodes.items()
-            if str(node.k8s_status) != "not_configured"
+            if node.k8s_status is not K8SStatus.NOT_CONFIGURED
         ]
         up += [f"{layer} is deployed" for layer in LAYERS[1:] if self._applies("remove", layer)]
         return up
@@ -541,8 +535,8 @@ class IfranTools:
         self,
         tool: str,
         arguments: dict[str, Any],
-        kind: type[BaseManagement],
-        run: Callable[[Any], Awaitable[dict[str, str] | None]],
+        kind: type[Manager],
+        run: Callable[[Manager], Awaitable[dict[str, str] | None]],
     ) -> Action:
         """Start ``run(manager)`` as an action, with a manager of this ``kind`` built from the current models.
 
@@ -552,7 +546,7 @@ class IfranTools:
 
         def keep() -> None:
             self.deployment_model = manager.deployment_model
-            manager.output(deployment_model_file=str(self.deployment_model_file))
+            write_atomically(self.deployment_model_file, manager.deployment_model.to_yaml())
 
         return self.actions.start(tool, arguments, lambda: run(manager), when_done=keep)
 

@@ -40,6 +40,11 @@ CELLS = (RANComponentType.GNB, RANComponentType.DU)
 MAX_PARSE_ERRORS = 20
 
 
+def components(model: MetaModel | DeploymentModel, layer: str) -> dict[str, Any]:
+    """The components of the core, the RIC or the RAN, in a metamodel or a deployment model."""
+    return {"core": model.core, "ric": model.ric, "ran": model.ran}[layer].components
+
+
 def check_yaml(metamodel: str, deployment_model: str) -> tuple[NetworkCheck, MetaModel | None, DeploymentModel | None]:
     """Parse the two models (YAML) with IFRAN, then check them as ``check`` does."""
     parsed_metamodel, metamodel_problems = _parse(MetaModel, metamodel, "metamodel")
@@ -99,7 +104,7 @@ def _rehearse(base: BaseManagement) -> tuple[list[str], list[str]]:
             later = [f"{', '.join(skipped)} not checked yet: fix {layer} first"] if skipped else []
             return [f"{layer}: {_error(exc)}"], later
         if layer in HELM_LAYERS:
-            _mark_installed(getattr(carrier.deployment_model, layer).components)
+            _mark_installed(components(carrier.deployment_model, layer))
     return [], []
 
 
@@ -164,7 +169,7 @@ def _idle(nodes: list[PlannedNode]) -> list[str]:
 
 def _shorten(nodes: list[PlannedNode], metamodel: MetaModel) -> None:
     """Name a whole layer a node can run, such as "every core component (10)", rather than each of its components."""
-    layers = {layer: list(getattr(metamodel, layer).components) for layer in HELM_LAYERS}
+    layers = {layer: list(components(metamodel, layer)) for layer in HELM_LAYERS}
     for node in nodes:
         for layer, names in layers.items():
             if len(names) > 3 and set(names) <= set(node.can_run):  # noqa: PLR2004 - a few names read well
@@ -174,8 +179,8 @@ def _shorten(nodes: list[PlannedNode], metamodel: MetaModel) -> None:
 def scheduled(metamodel: MetaModel, model: DeploymentModel) -> Iterable[tuple[str, str, str, Any]]:
     """The components Kubernetes schedules: (layer, name, type, deployment entry)."""
     for layer in HELM_LAYERS:
-        deployed = getattr(model, layer).components
-        for name, component in getattr(metamodel, layer).components.items():
+        deployed = components(model, layer)
+        for name, component in components(metamodel, layer).items():
             yield layer, name, str(component.type), deployed[name]
     for name, ue in metamodel.ues.items():
         if ue.type is UEType.CONTAINERIZED:
@@ -369,8 +374,8 @@ def _components(metamodel: MetaModel, model: DeploymentModel) -> list[PlannedCom
     """Each component, its implementation and what it references."""
     listed = []
     for layer in HELM_LAYERS:
-        deployed = getattr(model, layer).components
-        for name, component in getattr(metamodel, layer).components.items():
+        deployed = components(model, layer)
+        for name, component in components(metamodel, layer).items():
             listed.append(
                 PlannedComponent(
                     name=name,

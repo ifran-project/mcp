@@ -1,0 +1,338 @@
+"""Metrics, logs and UEs: reading them, and running or stopping what is monitored."""
+
+import asyncio
+import json
+import math
+import re
+import time
+from collections.abc import Callable
+from typing import Annotated, Any, Literal
+
+from mcp.server.mcpserver.exceptions import ToolError
+from nador.artifacts.loki_export import log_query, query_logs, ran_log_filter
+from nador.artifacts.metrics_check_cli import check_targets, summarize_query
+from nador.artifacts.prometheus_export import http_json, query_range
+from nador.artifacts.ue_sampler import inventory_record
+from nador.config import (
+    CONTROLLER_METRICS,
+    GROUP_OF,
+    METRIC_GROUPS,
+    Metrics,
+    metric_path,
+    profile_key,
+    validate_deployment,
+)
+from nador.deployment import MonitoringManagement
+from nador.probes import HOST_PROBES
+from pydantic import Field
+
+from ifran_mcp.results import Action
+from ifran_mcp.serving import Cursor, page_start
+from nador_mcp import results
+from nador_mcp.base import NadorBase, ran_needs
+
+MAX_POINTS = 120  # per series
+MAX_LINE_CHARS = 500  # per log line
+
+# The parameters these tools share, with their limits
+Minutes = Annotated[int, Field(ge=1, le=60, description="How many minutes back, up to now")]
+Metric = Annotated[str, Field(description="A metric of the profile, as nador_get_monitoring lists them (rtt...)")]
+RAN_METRICS = ("ran_kpis", "csi")  # the metrics that need settings in the RAN, applied before it is deployed
+
+
+class MetricTools(NadorBase):
+    """Read metrics, logs and UEs; run, stop or remove metrics."""
+
+    async def query_metric(
+        self,
+        name: Annotated[str, Field(description="A catalog metric, as nador_get_monitoring lists them")],
+        minutes: Minutes = 5,
+        labels: Annotated[dict[str, str] | None, Field(description="Keep the series with these labels")] = None,
+        max_series: Annotated[int, Field(ge=1, le=50, description="At most this many series")] = 20,
+    ) -> results.MetricValues:
+        """Read the last minutes of a catalog metric, at most 120 points per series."""
+        if name not in self.catalog:
+            raise ToolError(f"Unknown metric {name!r}: nador_get_monitoring(contains=...) lists the catalog metrics")
+        end = time.time()
+        start = end - minutes * 60
+        step = max(1, minutes * 60 // MAX_POINTS)
+        query = self.catalog[name]
+        async with self._prometheus() as url:
+            payload = await _prometheus_read(query_range, url, query, start, end, f"{step}s")
+        if payload.get("status") != "success":
+            raise ToolError(f"Prometheus: {payload.get('error', payload)}")
+        wanted = labels or {}
+        matching = [
+            item for item in payload["data"]["result"] if all(item["metric"].get(k) == v for k, v in wanted.items())
+        ]
+        series = [
+            results.Series(
+                labels=item["metric"],
+                points=[(float(t), _number(v)) for t, v in item["values"]],
+                last=_number(item["values"][-1][1]) if item["values"] else None,
+            )
+            for item in matching[:max_series]
+        ]
+        return results.MetricValues(
+            metric=name,
+            query=query,
+            start=start,
+            end=end,
+            step_s=step,
+            series_total=len(matching),
+            truncated=len(matching) > max_series,
+            series=series,
+        )
+
+    def get_monitoring(
+        self, contains: Annotated[str, Field(description="Keep the catalog metrics whose name contains this")] = ""
+    ) -> results.Monitoring:
+        """What is monitored and what can be read, at once and without querying anything.
+
+        The profile's metrics (what nador_set_metric switches): whether each runs and can be stopped and started
+        without reinstalling. The catalog metrics: the names nador_query_metric reads.
+        """
+        metrics = self.monitoring.deployment_model.monitoring.metrics
+        profile = [
+            results.ProbeState(
+                metric=name,
+                profile_path=metric_path(name),
+                running=metrics.running(name),
+                switchable=name in CONTROLLER_METRICS or name in HOST_PROBES,
+            )
+            for group in METRIC_GROUPS.values()
+            for name in group
+            if metrics.available(name)
+        ]
+        catalog = [name for name in self.catalog if contains.lower() in name.lower()]
+        return results.Monitoring(profile=profile, catalog=catalog, catalog_total=len(self.catalog))
+
+    async def check_monitoring(
+        self,
+        names: Annotated[
+            list[str] | None,
+            Field(description="Only these catalog metrics; all of them when not given, one Prometheus query each"),
+        ] = None,
+        minutes: Minutes = 5,
+    ) -> results.MonitoringCheck:
+        """Check that the monitoring works: the failing scrape targets, and which catalog metrics have data."""
+        unknown = sorted(set(names or []) - self.catalog.keys())
+        if unknown:
+            raise ToolError(f"Unknown catalog metrics: {unknown}; nador_get_monitoring lists them")
+        end = time.time()
+        start = end - minutes * 60
+        status: dict[str, list[str]] = {}
+        errors: dict[str, str] = {}
+        async with self._prometheus() as url:
+            targets = await _prometheus_read(check_targets, url)
+            for name in names or list(self.catalog):
+                try:
+                    payload = await _prometheus_read(query_range, url, self.catalog[name], start, end, "15s")
+                except ToolError as error:
+                    errors[name] = str(error)
+                    continue
+                summary = summarize_query(payload)
+                if summary["status"] == "error":
+                    errors[name] = summary["error"]
+                else:
+                    status.setdefault(summary["status"], []).append(name)
+        unhealthy = [target for target in targets["targets"] if target["health"] != "up"]
+        return results.MonitoringCheck(
+            minutes=minutes,
+            scrape_targets=results.ScrapeTargets(count=targets["count"], unhealthy=unhealthy),
+            catalog=status,
+            errors=errors,
+        )
+
+    async def search_logs(
+        self,
+        *,
+        namespace: Annotated[str | None, Field(description="Kubernetes namespace (core, ran...)")] = None,
+        pod: Annotated[str | None, Field(description="Beginning of the pod names")] = None,
+        container: Annotated[str | None, Field(description="Container name")] = None,
+        contains: Annotated[str | None, Field(description="Keep the lines that contain this text")] = None,
+        quiet_layers: Annotated[
+            list[str] | None,
+            Field(description="gNB/CU/DU log layers to quiet (PHY, MAC, RLC, PDCP, RRC, NGAP, F1AP...)"),
+        ] = None,
+        keep_from: Annotated[
+            Literal["info", "warning", "error", "none"],
+            Field(description="Lowest level kept of the quiet layers; none leaves them out entirely"),
+        ] = "warning",
+        minutes: Minutes = 10,
+        limit: Annotated[int, Field(ge=1, le=500, description="Lines in a page")] = 100,
+        cursor: Cursor = None,
+    ) -> results.LogLines:
+        """Read the last log lines of the pods, oldest first; next_cursor gives the page of older lines.
+
+        It searches Loki: across pods and containers, and back in time, even for pods that restarted since. For the
+        current log of one component, without monitoring, IFRAN's ifran_get_logs reads it from Kubernetes.
+
+        quiet_layers leaves out the gNB/CU/DU lines of these layers below keep_from, in OCUDU and OAI logs, as an
+        experiment run's loki_drop does; use it to see past chatty layers (OCUDU's PHY at info writes a line per slot).
+        """
+        matchers = [f"namespace={_quote(namespace)}" if namespace else 'namespace=~".+"']
+        if pod:
+            matchers.append(f"pod=~{_quote(re.escape(pod) + '.*')}")
+        if container:
+            matchers.append(f"container={_quote(container)}")
+        try:
+            dropped = ran_log_filter(quiet_layers, keep_from) if quiet_layers else []
+        except ValueError as error:
+            raise ToolError(str(error)) from error
+        selector = log_query("{" + ", ".join(matchers) + "}" + (f" |= {_quote(contains)}" if contains else ""), dropped)
+        now = time.time_ns()
+        start_ns = now - minutes * 60 * 1_000_000_000
+        end_ns = page_start(cursor) or now  # a cursor is the time of the oldest line read so far
+        async with self._loki() as url:
+            try:
+                records = await asyncio.to_thread(
+                    query_logs, url, selector, start_ns, end_ns, limit, direction="backward"
+                )
+            except (OSError, ValueError, RuntimeError) as error:
+                raise ToolError(f"Loki: {error}") from error
+        lines = [
+            results.LogLine(
+                time_ns=int(record["timestamp_ns"]),
+                pod=record["labels"].get("pod"),
+                container=record["labels"].get("container"),
+                line=record["line"][:MAX_LINE_CHARS],
+            )
+            for record in records
+        ]
+        return results.LogLines(
+            selector=selector,
+            dropped_lines_matching=dropped,
+            minutes=minutes,
+            lines=lines,
+            next_cursor=str(min(line.time_ns for line in lines)) if len(records) >= limit else None,
+        )
+
+    async def get_ue_context(
+        self, limit: Annotated[int, Field(ge=1, le=500, description="At most this many UEs")] = 100
+    ) -> results.UeContext:
+        """Get the UEs the UE mapper knows (IMSI, IP, slice, tunnels...) and the RNTI of each in the RAN."""
+        model = self.monitoring.deployment_model
+        if not model.monitoring.needs_session_stack:
+            raise ToolError("The UE mapper is not deployed: set a session metric (rtt, throughput...) running first")
+        path = (
+            f"/api/v1/namespaces/{model.monitoring.namespace}/services/http:ue-mapper-api:8080/proxy/"
+            f"inventory/ues?limit={limit}"
+        )
+        inventory = inventory_record(json.loads(await self._kubectl("get", "--raw", path)), limit)
+        rntis = []
+        if model.monitoring.metrics.ran_kpis or model.monitoring.metrics.csi:
+            async with self._prometheus() as url:
+                payload = await _prometheus_read(http_json, f"{url.rstrip('/')}/api/v1/query", {"query": "ran_ue_info"})
+            rntis = [item["metric"] for item in payload.get("data", {}).get("result", [])]
+        return results.UeContext(inventory=inventory, rntis=rntis)
+
+    async def set_metric(  # noqa: PLR0913 - the scope of a metric
+        self,
+        metric: Metric,
+        *,
+        running: Annotated[bool, Field(description="false stops it; true deploys or starts it")] = True,
+        options: Annotated[
+            dict[str, Any] | bool | None,
+            Field(
+                description="Deploy (or redeploy) it with every option of the metric, as in monitoring.yaml; true for "
+                "a metric without options. Not needed to start a deployed metric again"
+            ),
+        ] = None,
+        imsis: Annotated[list[str] | None, Field(description="Only these UEs (IMSIs)")] = None,
+        slices: Annotated[list[str] | None, Field(description="Only these slices (SST-SD)")] = None,
+        at: Annotated[list[str] | None, Field(description="Only at these RAN or UPF components")] = None,
+    ) -> Action:
+        """Make a metric run, with this scope (UEs, slices, gNB/UPF), or stop it.
+
+        A deployed metric is started, rescoped or stopped at once, without reinstalling it. A metric not deployed yet,
+        or given options, is deployed in the background (Helm releases): nador_get_actions tells when it is done.
+        ran_kpis and csi need settings in the RAN first: set_metric refuses them with the settings to apply with
+        ifran_configure (layer ran) before IFRAN deploys the RAN; nador_get_ran_settings gives them without trying.
+        """
+        if metric not in Metrics.model_fields:
+            raise ToolError(f"Unknown metric {metric!r}: nador_get_monitoring lists the metrics of the profile")
+        deployed = self.monitoring.deployment_model.monitoring.metrics.get(metric) is not None
+        scope = {"imsis": imsis, "slices": slices, "at": at}
+        arguments = {"metric": metric, "running": running, "options": options, **scope}
+        if not running:
+            if not deployed:
+                raise ToolError(f"{metric} is not deployed: there is nothing to stop")
+            change = self._changing(metric, lambda m: m.stop(metric, quiet=True))
+            return await self._now("set_metric", arguments, change)
+        if deployed and options is None:
+            change = self._changing(metric, lambda m: m.start(metric, imsis=imsis, slices=slices, at=at, quiet=True))
+            return await self._now("set_metric", arguments, change)
+        options = True if options is None else options
+        if metric in RAN_METRICS:
+            needed = self._ran_settings(metric, options)
+            if needed.problems:
+                raise ToolError(f"{metric} needs what only you can fix in the RAN: " + "; ".join(needed.problems))
+            if needed.ifran_configure:
+                raise ToolError(
+                    f"{metric} needs settings in the RAN first. Call ifran_configure with "
+                    f"{json.dumps(needed.ifran_configure)} (the RAN must not be installed: ifran_remove(layer='ran') "
+                    "first if it is), deploy it with ifran_deploy(layer='ran'), then call nador_set_metric again"
+                )
+
+        async def deploy(monitoring: MonitoringManagement) -> None:
+            await monitoring.deploy_probe(metric, options, quiet=True)
+            if any(scope.values()):
+                await monitoring.start(metric, imsis=imsis, slices=slices, at=at, quiet=True)
+
+        return self.actions.start("set_metric", arguments, self._changing(metric, deploy))
+
+    async def remove_metric(self, metric: Metric) -> Action:
+        """Remove a metric: uninstall the Helm releases nothing else needs, in the background; its data stops."""
+        if not self.monitoring.deployment_model.monitoring.metrics.available(metric):
+            raise ToolError(f"{metric} is not deployed: nador_get_monitoring lists the deployed metrics")
+        work = self._changing(metric, lambda m: m.remove_probe(metric, quiet=True))
+        return self.actions.start("remove_metric", {"metric": metric}, work)
+
+    def get_ran_settings(
+        self,
+        metric: Annotated[Literal["ran_kpis", "csi"], Field(description="The metric that needs settings in the RAN")],
+        options: Annotated[
+            dict[str, Any] | bool, Field(description="Every option of the metric, as in monitoring.yaml")
+        ] = True,
+    ) -> results.RanSettings:
+        """The settings the RAN needs for ran_kpis or csi, as ifran_configure arguments, and what only you can fix.
+
+        NADOR never changes the RAN: apply them with ifran_configure before IFRAN deploys the RAN, then
+        nador_set_metric deploys the metric. satisfied says whether IFRAN's deployment model has them already.
+        """
+        return self._ran_settings(metric, options)
+
+    def _ran_settings(self, metric: str, options: dict[str, Any] | bool) -> results.RanSettings:
+        data = self.monitoring.deployment_model.monitoring.model_dump(mode="python")
+        data["metrics"][GROUP_OF[metric]][profile_key(metric)] = options
+        try:
+            config = validate_deployment(data, explicit=True)
+        except ValueError as error:
+            raise ToolError(f"Invalid options for {metric}: {error}") from error
+        components, problems = ran_needs(self._ifran(), config)
+        return results.RanSettings(
+            metric=metric,
+            satisfied=not components and not problems,
+            ifran_configure={"layer": "ran", "components": components} if components else None,
+            problems=problems,
+        )
+
+
+async def _prometheus_read[T](function: Callable[..., T], *args: object) -> T:
+    """A read of Prometheus, in a thread; a failure is a tool error, not a crash."""
+    try:
+        return await asyncio.to_thread(function, *args)
+    except (OSError, ValueError) as error:
+        raise ToolError(f"Prometheus: {error}") from error
+
+
+def _number(value: str) -> float | None:
+    """A Prometheus value; None for NaN or infinity, which JSON cannot carry."""
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _quote(value: str) -> str:
+    """A LogQL string literal."""
+    return json.dumps(value)

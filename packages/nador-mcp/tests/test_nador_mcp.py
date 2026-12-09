@@ -23,9 +23,10 @@ from support import TARGETS as PROFILE_TARGETS
 from support import manager, matrix, network, options, profile
 
 from ifran_mcp.serving import PAGE
-from nador_mcp import NadorTools, build_server
+from nador_mcp import NadorTools, base, build_server, experiments, handover
 from nador_mcp import server as mcp_server
 from nador_mcp import tools as mcp_tools
+from nador_mcp import traffic as traffic_tools
 
 SESSION = {"rtt": options("rtt")}
 WRITE_TOOLS = {
@@ -190,7 +191,7 @@ async def test_a_prometheus_that_cannot_be_tunnelled_to_is_explained():
         yield  # pragma: no cover
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(mcp_tools, "prometheus_connection", refused)
+        patch.setattr(base, "prometheus_connection", refused)
         answer = await error(tools, "query_metric", name="n3_throughput_bps")
     assert "Prometheus is not reachable: Prometheus SSH tunnel failed: Permission denied" in answer
 
@@ -308,7 +309,7 @@ async def test_the_inventory_is_read_on_the_control_node(monkeypatch):
         commands.append((nodes, command))
         return "{}"
 
-    monkeypatch.setattr(mcp_tools.ProvisioningManagement, "run_node_command", run_node_command)
+    monkeypatch.setattr(base.ProvisioningManagement, "run_node_command", run_node_command)
     assert await NadorTools(manager(profile()))._kubectl("version") == "{}"
     assert commands == [(["node1"], ["kubectl", "--kubeconfig", "/etc/kubernetes/admin.conf", "version"])]
 
@@ -392,8 +393,8 @@ class Watch:
 
 
 async def test_a_handover_is_watched_then_reported(monkeypatch):
-    monkeypatch.setattr(mcp_tools, "HandoverWatch", Watch)
-    monkeypatch.setattr(mcp_tools, "RANManagement", lambda preceding: preceding)
+    monkeypatch.setattr(handover, "HandoverWatch", Watch)
+    monkeypatch.setattr(handover, "RANManagement", lambda preceding: preceding)
     server = nador()
     assert "call nador_watch_handover before" in await error(server, "get_handover_report", watch="watch-0", ue="1")
     watching = await call(server, "watch_handover", source="du1", target="du2")
@@ -461,6 +462,30 @@ async def test_an_experiment_is_recorded_then_read_as_a_run(tmp_path, http, monk
     assert await call(server, "read_run", run=run["run"]) == run
 
 
+async def test_a_server_running_alone_finishes_the_open_experiment_when_it_stops(tmp_path, http, monkeypatch):
+    http.routes["/api/v1/query_range"] = lambda q: matrix(({}, [(float(q["start"]), "1")]))
+    monkeypatch.setattr(collectors, "prometheus_connection", through(http.url))
+    options = {"collect_setup": False, "collect_ue_context": False}
+    tools = NadorTools(manager(profile()), runs=tmp_path, run_options=options)
+    server = build_server(tools, finish_on_exit=True)
+    experiment = (await call(server, "start_experiment", name="left open"))["experiment"]  # the client then leaves
+    metadata = json.loads((tmp_path / experiment / "experiment_metadata.json").read_text())
+    assert metadata["status"] == "completed"
+    assert metadata["warnings"] == ["nador-mcp: finished when nador-mcp stopped"]
+
+
+async def test_an_experiment_left_recording_is_finished_after_max_minutes(tmp_path, http, monkeypatch):
+    http.routes["/api/v1/query_range"] = lambda q: matrix(({}, [(float(q["start"]), "1")]))
+    monkeypatch.setattr(collectors, "prometheus_connection", through(http.url))
+    monkeypatch.setattr(experiments, "MINUTE", 0.01)
+    server = nador(runs=tmp_path, run_options={"collect_setup": False, "collect_ue_context": False})
+    experiment = (await call(server, "start_experiment", name="forgotten", max_minutes=1))["experiment"]
+    await asyncio.sleep(0.5)
+    assert "No experiment" in await error(server, "finish_experiment", experiment=experiment)
+    run = await call(server, "read_run", run=experiment)
+    assert run["metadata"]["warnings"] == ["nador-mcp: finished after max_minutes (1)"]
+
+
 async def test_runs_are_listed_newest_first_in_pages(tmp_path):
     for number in range(PAGE + 2):
         (tmp_path / f"run{number:02}").mkdir()
@@ -522,16 +547,18 @@ async def test_a_run_with_iperf_reports_lists_them(tmp_path):
 # Command line
 
 
-def test_the_command_serves_the_saved_deployment_on_stdio(monkeypatch, tmp_path):
+def test_the_command_serves_the_saved_deployment_on_stdio_or_http(monkeypatch, tmp_path):
     served = []
     saved = tmp_path / "d.yaml"
     saved.write_text("{}")
     monkeypatch.setattr(mcp_server.MonitoringManagement, "from_yaml_files", lambda m, d: manager(profile()))
-    monkeypatch.setattr(MCPServer, "run", lambda self, transport: served.append((self, transport)))
+    monkeypatch.setattr(MCPServer, "run", lambda self, transport, **where: served.append((self, transport, where)))
     mcp_server.main(["--metamodel", "m.yaml", "--model", str(saved), "--read-only", "--prometheus-url", "http://p"])
-    ((server, transport),) = served
+    mcp_server.main(["--metamodel", "m.yaml", "--model", str(saved), "--http", "8123"])
+    (server, transport, _), (_, http, where) = served
     assert transport == "stdio"
     assert server.name == "nador"
+    assert (http, where) == ("streamable-http", {"host": "127.0.0.1", "port": 8123})
 
 
 # Changing what is monitored
@@ -611,8 +638,8 @@ async def test_a_ran_without_addresses_cannot_run_traffic():
 
 
 async def test_traffic_runs_from_the_ues_and_is_recorded_in_the_experiment(tmp_path, http, monkeypatch):
-    monkeypatch.setattr(mcp_tools, "Iperf", FakeIperf)
-    monkeypatch.setattr(mcp_tools, "UEManagement", UEManagement)
+    monkeypatch.setattr(traffic_tools, "Iperf", FakeIperf)
+    monkeypatch.setattr(traffic_tools, "UEManagement", UEManagement)
     FakeIperf.managers.clear()
     http.routes["/api/v1/query_range"] = lambda q: matrix()
     monkeypatch.setattr(collectors, "prometheus_connection", through(http.url))
@@ -662,8 +689,8 @@ async def test_traffic_runs_from_the_ues_and_is_recorded_in_the_experiment(tmp_p
 
 
 async def test_a_traffic_test_ends_the_marked_section_so_sections_never_overlap(tmp_path, http, monkeypatch):
-    monkeypatch.setattr(mcp_tools, "Iperf", FakeIperf)
-    monkeypatch.setattr(mcp_tools, "UEManagement", UEManagement)
+    monkeypatch.setattr(traffic_tools, "Iperf", FakeIperf)
+    monkeypatch.setattr(traffic_tools, "UEManagement", UEManagement)
     http.routes["/api/v1/query_range"] = lambda q: matrix()
     monkeypatch.setattr(collectors, "prometheus_connection", through(http.url))
     server = nador(runs=tmp_path, run_options={"collect_setup": False, "collect_ue_context": False})
@@ -680,8 +707,8 @@ async def test_a_traffic_test_ends_the_marked_section_so_sections_never_overlap(
 
 
 async def test_several_ues_and_both_directions_run_in_one_call_one_test_after_the_other(tmp_path, monkeypatch):
-    monkeypatch.setattr(mcp_tools, "Iperf", FakeIperf)
-    monkeypatch.setattr(mcp_tools, "UEManagement", UEManagement)
+    monkeypatch.setattr(traffic_tools, "Iperf", FakeIperf)
+    monkeypatch.setattr(traffic_tools, "UEManagement", UEManagement)
     FakeIperf.managers.clear()
     server = nador(runs=tmp_path)
     answer = await call(server, "run_traffic", clients=["ue1", "ue2", "ue1"], directions=["downlink", "uplink"], **TEST)
@@ -691,8 +718,8 @@ async def test_several_ues_and_both_directions_run_in_one_call_one_test_after_th
 
 
 async def test_a_long_batch_runs_in_the_background_and_holds_the_experiment(tmp_path, http, monkeypatch):
-    monkeypatch.setattr(mcp_tools, "Iperf", FakeIperf)
-    monkeypatch.setattr(mcp_tools, "UEManagement", UEManagement)
+    monkeypatch.setattr(traffic_tools, "Iperf", FakeIperf)
+    monkeypatch.setattr(traffic_tools, "UEManagement", UEManagement)
     http.routes["/api/v1/query_range"] = lambda q: matrix()
     monkeypatch.setattr(collectors, "prometheus_connection", through(http.url))
     gate = asyncio.Event()
@@ -810,6 +837,15 @@ async def test_a_compressed_run_is_analysed_and_read_again_when_it_changes(tmp_p
     os.utime(samples, (samples.stat().st_atime, samples.stat().st_mtime + 10))
     (shift,) = (await call(server, "find_shifts", run=run))["shifts"]
     assert shift["offset"] == 20.0
+
+
+async def test_only_the_last_run_read_is_kept_in_memory(tmp_path):
+    tools = NadorTools(manager(profile()), runs=tmp_path)
+    server = build_server(tools)
+    first, second = recorded_run(tmp_path, "run1"), recorded_run(tmp_path, "run2")
+    await call(server, "find_shifts", run=first)
+    await call(server, "find_shifts", run=second)
+    assert list(tools._analysed) == list(tools._shifts_found) == [second]
 
 
 def test_the_example_profile_of_the_guide_is_one_nador_accepts():

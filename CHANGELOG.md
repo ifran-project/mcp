@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- Both servers: the deployment model and monitoring model files are written whole or not at all (a temporary file, then
+  a rename). `nador-mcp` reloads IFRAN's file when it changes, and could read it half written.
+- `nador-mcp`: an experiment still recording when `nador-mcp` stops is finished, so its metrics and logs are collected;
+  before, the run kept only its setup snapshot. Only the analysis of the last run read is kept in memory.
 - `nador-mcp`, with NADOR's main: the analysis tools read a run again when its samples change, now that NADOR writes
   them compressed (`prometheus_timeseries.csv.gz`); they watched the uncompressed file, which new runs no longer
   have. The profile guide's example writes `rtt`'s new `debug` option, which NADOR requires like every option.
@@ -19,6 +23,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Python's scripts folder, where it is installed with IFRAN, first on the PATH.
 
 ### Added
+- Both servers: `--http PORT` serves over HTTP on 127.0.0.1, and both log on stderr (`--log-level`), with the
+  traceback of a failed action.
+- `nador-mcp`: `nador_start_experiment(max_minutes=...)` finishes a run left recording, with a warning in the run.
 - `nador-mcp`: `nador_run_traffic` runs several tests in one call: for each of its `clients`, each of its
   `directions` (uplink, downlink or both), one test after the other, each alone. Tests lasting more than 120 s in all
   run in the background with an action handle, like a deployment; `nador_get_actions` then gives each test's

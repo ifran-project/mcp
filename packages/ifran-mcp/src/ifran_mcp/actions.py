@@ -10,9 +10,11 @@ in a JSON-lines file (one line when it starts, one when it ends), so a person ca
 
 import asyncio
 import json
+import logging
 import secrets
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from ifran_mcp.results import Action, ActionList
 from ifran_mcp.serving import PAGE, next_cursor, page_start
+
+log = logging.getLogger(__name__)
 
 # What an action runs: it may return what it reports, such as what a command printed on each machine.
 Work = Callable[[], Awaitable[dict[str, str] | None]]
@@ -58,17 +62,7 @@ class ActionRunner:
         """Run ``work`` now, for a short change, recorded as an action; a failure is recorded, then raised again."""
         self._refuse_if_running()
         action = self._new(tool, arguments)
-        start = time.monotonic()
-        try:
-            action.output = await work()
-            action.state = "done"
-        except BaseException as exc:
-            action.state = "failed"
-            action.error = str(exc) or type(exc).__name__
-            raise
-        finally:
-            action.seconds = round(time.monotonic() - start, 1)
-            self._record(action)
+        await self._execute(action, work)
         return action
 
     def get(self, handle: str) -> Action:
@@ -117,27 +111,43 @@ class ActionRunner:
         )
         self.actions[action.action] = action
         self._record(action)
+        log.info("%s (%s) started", action.action, action.tool)
         return action
 
     async def _run(self, action: Action, work: Work, when_done: Callable[[], None] | None) -> None:
+        with suppress(Exception):  # the failure is the action's outcome, read with get_actions
+            await self._execute(action, work, when_done)
+
+    async def _execute(self, action: Action, work: Work, when_done: Callable[[], None] | None = None) -> None:
+        """Run ``work`` for ``action`` and record how it ended; a failure is raised again."""
         start = time.monotonic()
         try:
             action.output = await work()
             action.state = "done"
-        except Exception as exc:  # the failure is the action's outcome, read with get_actions
+        except BaseException as exc:
             action.state = "failed"
-            action.error = str(exc) or type(exc).__name__
-        except asyncio.CancelledError:
-            action.state = "failed"
-            action.error = "The server stopped during the action"
+            if isinstance(exc, asyncio.CancelledError):
+                action.error = "The server stopped during the action"
+            else:
+                action.error = str(exc) or type(exc).__name__
+            if isinstance(exc, Exception) and not isinstance(exc, ToolError):
+                log.exception("%s (%s) failed", action.action, action.tool)
             raise
         finally:
             action.seconds = round(time.monotonic() - start, 1)
             if when_done:
                 when_done()
             self._record(action)
+            log.info("%s (%s) %s in %s s", action.action, action.tool, action.state, action.seconds)
 
     def _record(self, action: Action) -> None:
         self.record_file.parent.mkdir(parents=True, exist_ok=True)
         with self.record_file.open("a", encoding="utf-8") as f:
             f.write(json.dumps(action.model_dump(mode="json")) + "\n")
+
+
+def write_atomically(path: Path, text: str) -> None:
+    """Write ``path`` whole or not at all: a reader sees the old file or the new one, never half of it."""
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(path)

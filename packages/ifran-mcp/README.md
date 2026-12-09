@@ -44,7 +44,8 @@ write a network.
 - `--read-only` leaves out the tools that act on the network. `ifran_run_command` can change anything on the
   machines, so it is only served with `--allow-commands`. `ifran_unprovision`, `ifran_remove` and `ifran_run_command`
   are marked destructive, so clients ask before each call. Tool calls are limited to 60 a minute.
-- The server has no authentication: `ifran-mcp` only talks over stdio to the client that started it.
+- The server has no authentication: `ifran-mcp` talks over stdio to the client that started it or, with
+  `--http PORT`, over HTTP on 127.0.0.1 only. It logs on stderr (`--log-level`, `INFO` by default).
 
 ## A new network
 
