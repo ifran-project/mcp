@@ -1,5 +1,6 @@
 """iperf3 tests between UEs and a server, recorded as sections of the experiment."""
 
+import time
 from typing import Annotated, Any, Literal
 
 from ifran.deployment import ProvisioningManagement, UEManagement
@@ -95,19 +96,18 @@ class TrafficTools(NadorBase):
         seconds: int,
         ended: str | None,
     ) -> results.TrafficTest:
-        """One iperf3 test, as its own section of the experiment when there is one: the traffic only, after the
-        server has started.
+        """One iperf3 test, as its own section of the experiment when there is one: the traffic only, as iperf3's
+        report times it, or the client's call when the test left no report.
         """  # noqa: D205
         self._tests += 1
         name = f"{client}_{direction}_{self._tests}"
         port = next(PORTS)
         await iperf.serve(port)
-        if recording is None:
-            report = await iperf.client(client, direction, seconds, port)
-            saved = None
-        else:
-            with recording.run.section(name):
-                report = await iperf.client(client, direction, seconds, port)
+        called = time.time()
+        report = await iperf.client(client, direction, seconds, port)
+        saved = None
+        if recording is not None:
+            recording.run.add_section(name, *(_traffic_window(report) or (called, time.time())))
             saved = str(recording.run.save_json(f"{name}.json", report))
         return results.TrafficTest(
             test=name,
@@ -136,3 +136,12 @@ def _throughput(report: dict[str, Any]) -> dict[str, Any]:
         "received_mbps": round(received["bits_per_second"] / 1e6, 2) if "bits_per_second" in received else None,
         "retransmits": sent.get("retransmits"),
     }
+
+
+def _traffic_window(report: dict[str, Any]) -> tuple[float, float] | None:
+    """When the traffic ran, from an iperf3 report: its start (to the second) and its length; None without one."""
+    try:
+        start = float(report["start"]["timestamp"]["timesecs"])
+        return start, start + float(report["end"]["sum_sent"]["end"])
+    except (KeyError, TypeError, ValueError):
+        return None
