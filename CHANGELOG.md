@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- `nador-mcp`: an iperf3 test's section is the traffic as iperf3's report times it. It also held the seconds spent
+  starting iperf3 and reading its report on the UE: a 20 s test's section lasted about 30 s. Needs NADOR's
+  `ExperimentRun.add_section`.
+- `nador-mcp`: `nador_search_logs` leaves blank lines out in Loki itself, so a page's limit counts lines with text.
+  Before an OAI UE attached, pages of blank lines came back empty.
 - `nador-mcp`: `nador_run_traffic` sets iperf3 up again when IFRAN's network changes. A UE deployed again has a new
   tunnel address, and the tests ran against the old one ("iperf3 left no report").
 - `nador-mcp`: in an experiment, each test's section holds its traffic only. The iperf3 setup ran inside the section

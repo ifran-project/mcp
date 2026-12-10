@@ -33,6 +33,7 @@ from nador_mcp.base import NadorBase, ran_needs
 
 MAX_POINTS = 120  # per series
 MAX_LINE_CHARS = 500  # per log line
+BLANK_LINE = r"^\s*$"  # dropped in Loki, so that a page's limit counts lines with text (OAI writes blank ones)
 
 # The parameters these tools share, with their limits
 Minutes = Annotated[int, Field(ge=1, le=60, description="How many minutes back, up to now")]
@@ -178,7 +179,7 @@ class MetricTools(NadorBase):
         if container:
             matchers.append(f"container={_quote(container)}")
         try:
-            dropped = ran_log_filter(quiet_layers, keep_from) if quiet_layers else []
+            dropped = [BLANK_LINE, *(ran_log_filter(quiet_layers, keep_from) if quiet_layers else [])]
         except ValueError as error:
             raise ToolError(str(error)) from error
         selector = log_query("{" + ", ".join(matchers) + "}" + (f" |= {_quote(contains)}" if contains else ""), dropped)

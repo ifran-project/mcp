@@ -235,7 +235,8 @@ async def test_logs_are_searched_by_pod_and_text_and_cut(http):
     server = nador({"ran_logs": True}, loki_url=http.url)
     answer = await call(server, "search_logs", namespace="ran", pod="oai-gnb", contains='RRC "complete"', limit=5)
     ((_, query),) = http.requests
-    assert query["query"] == answer["selector"] == '{namespace="ran", pod=~"oai\\\\-gnb.*"} |= "RRC \\"complete\\""'
+    selector = '{namespace="ran", pod=~"oai\\\\-gnb.*"} |= "RRC \\"complete\\"" !~ `^\\s*$`'  # blank lines left out
+    assert query["query"] == answer["selector"] == selector
     assert (query["direction"], query["limit"]) == ("backward", "5")
     assert answer["lines"] == [
         {"time_ns": 1700000000000000000, "pod": "oai-gnb-0", "container": "gnb", "line": line[:500]}
@@ -277,8 +278,9 @@ async def test_chatty_ran_layers_can_be_left_out_of_a_search(http):
     server = nador({"ran_logs": True}, loki_url=http.url)
     answer = await call(server, "search_logs", namespace="ran", quiet_layers=["PHY"], keep_from="warning")
     ((_, query),) = http.requests
-    assert answer["dropped_lines_matching"] == ran_log_filter(["PHY"], "warning")
-    assert query["query"] == answer["selector"] == log_query('{namespace="ran"}', ran_log_filter(["PHY"], "warning"))
+    dropped = [r"^\s*$", *ran_log_filter(["PHY"], "warning")]
+    assert answer["dropped_lines_matching"] == dropped
+    assert query["query"] == answer["selector"] == log_query('{namespace="ran"}', dropped)
     assert "Unknown RAN log layer 'RADIO'" in await error(server, "search_logs", quiet_layers=["RADIO"])
     answer = await error(server, "search_logs", quiet_layers=["MAC"], keep_from="loud")
     assert "Input should be 'info', 'warning', 'error' or 'none'" in answer
@@ -740,6 +742,31 @@ async def test_a_test_section_holds_the_traffic_only_not_the_iperf3_setup(tmp_pa
     when = {(e["name"], e["phase"]): e["epoch"] for e in events if e.get("level") == "section"}
     assert when[test["test"], "start"] - when["idle", "end"] >= 0.6  # the setup and the server start: no section
     assert when[test["test"], "end"] - when[test["test"], "start"] < 0.3  # the traffic only
+
+
+class TimedIperf(FakeIperf):
+    """iperf3 with a report that times the test: it started at T0 and lasted 20 s."""
+
+    async def client(self, client, direction, duration, port):
+        report = await super().client(client, direction, duration, port)
+        report["start"] = {"timestamp": {"timesecs": 1_700_000_005}}
+        report["end"]["sum_sent"]["end"] = 20.0
+        return report
+
+
+async def test_a_test_section_is_the_traffic_as_iperf3_times_it(tmp_path, http, monkeypatch):
+    monkeypatch.setattr(traffic_tools, "Iperf", TimedIperf)
+    monkeypatch.setattr(traffic_tools, "UEManagement", UEManagement)
+    http.routes["/api/v1/query_range"] = lambda q: matrix()
+    monkeypatch.setattr(collectors, "prometheus_connection", through(http.url))
+    server = nador(runs=tmp_path, run_options={"collect_setup": False, "collect_ue_context": False})
+    experiment = (await call(server, "start_experiment", name="load"))["experiment"]
+    traffic = {"clients": ["ue1"], "directions": ["downlink"], "experiment": experiment}
+    (test,) = (await call(server, "run_traffic", **traffic, **TEST))["tests"]
+    await call(server, "finish_experiment", experiment=experiment)
+    events = [json.loads(line) for line in (tmp_path / experiment / "timeline_events.jsonl").read_text().splitlines()]
+    when = {e["phase"]: e["epoch"] for e in events if e["name"] == test["test"]}
+    assert when == {"start": 1_700_000_005.0, "end": 1_700_000_025.0}
 
 
 async def test_iperf3_is_set_up_again_when_ifran_changes_the_network(tmp_path, monkeypatch):
