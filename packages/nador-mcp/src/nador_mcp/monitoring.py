@@ -113,6 +113,7 @@ class MonitoringTools(NadorBase):
                 f"UEs already attached ({', '.join(attached)}): the NGAP and PFCP sniffers only see sessions set up "
                 "after monitoring is deployed; ifran_remove(layer='ues') then ifran_deploy(layer='ues') afterwards"
             )
+        warnings += _unserved_ports(config, ran)
         metrics = [name for name in Metrics.model_fields if config.metrics.get(name) is not None]
         targets = [f"{target.component} ({target.role or 'scraped'})" for target in plan.targets]
         return (
@@ -136,3 +137,20 @@ class MonitoringTools(NadorBase):
             return validate_deployment(data, source="Invalid profile", explicit=True), []
         except ValueError as error:
             return None, [line.strip(" -") for line in str(error).splitlines()[1:]] or [str(error)]
+
+
+def _unserved_ports(config: Any, ran: dict[str, Any]) -> list[str]:
+    """The RAN targets whose metrics_port nothing serves: an OAI component serves metrics only with NADOR's OAI
+    charts, which ran_kpis sets.
+    """  # noqa: D205
+    return [
+        f"{target.component}: nothing serves metrics_port {target.metrics_port} before ran_kpis is on (NADOR's OAI "
+        "charts): its scrape target is down until then"
+        for target in config.targets
+        if target.category == "ran"
+        and target.metrics_port is not None
+        and not config.metrics.ran_kpis
+        and target.component in ran
+        and str(ran[target.component].implementation) == "oai"
+        and not ran[target.component].custom_chart_path
+    ]

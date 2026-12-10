@@ -34,7 +34,7 @@ from pydantic import Field
 from ifran_mcp import networks
 from ifran_mcp.actions import ActionRunner, write_atomically
 from ifran_mcp.results import Action, ActionList, Component, Logs, NetworkCheck, Node, Status
-from ifran_mcp.serving import Cursor, WaitSeconds, next_cursor, page_start
+from ifran_mcp.serving import Cursor, WaitSeconds, log_lines, next_cursor, page_start
 
 LAYERS = ("kubernetes", "core", "ric", "ran", "ues")  # in the order they are deployed
 Layer = Literal["network", "kubernetes", "core", "ric", "ran", "ues"]
@@ -185,8 +185,8 @@ class IfranTools:
     ) -> Logs:
         """The last log lines of one installed component, for each of its containers; next_cursor gives older ones.
 
-        It reads the current pods from Kubernetes. To search across pods or back in time, NADOR's nador_search_logs
-        reads Loki, when NADOR monitors the network.
+        It reads the current pods from Kubernetes, and leaves out terminal colors and blank lines. To search across
+        pods or back in time, NADOR's nador_search_logs reads Loki, when NADOR monitors the network.
         """
         known = self._components(layer)
         if component not in known:
@@ -202,7 +202,7 @@ class IfranTools:
         skipped = page_start(cursor)  # lines already read, from the end
         page, longest = {}, 0
         for container, log in containers.items():
-            every = log.splitlines()
+            every = log_lines(log)
             longest = max(longest, len(every))
             page[container] = "\n".join(every[max(0, len(every) - skipped - lines) : max(0, len(every) - skipped)])
         return Logs(

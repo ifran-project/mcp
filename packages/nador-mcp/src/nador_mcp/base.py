@@ -23,7 +23,6 @@ from nador.artifacts.prometheus_export import load_queries
 from nador.artifacts.ssh_tunnel import loki_connection, prometheus_connection
 from nador.deployment import MonitoringManagement
 from nador.ran_setup import check_ran_logs, configure_ran_monitoring
-from nador.traffic import Iperf
 from pydantic import Field
 
 from ifran_mcp.actions import ActionRunner, Work, write_atomically
@@ -33,6 +32,7 @@ from ifran_mcp.serving import Cursor, WaitSeconds
 if TYPE_CHECKING:
     from nador import analysis
     from nador.handover import HandoverWatch
+    from nador.traffic import Iperf
 
 log = logging.getLogger(__name__)
 
@@ -78,14 +78,6 @@ class Experiment:
             await self.stack.aclose()
 
 
-@dataclass
-class IperfSetup:
-    """An iperf3 setup: the server and the client UEs it can run tests from."""
-
-    iperf: Iperf
-    tests: int = 0
-
-
 class NadorBase:
     """What the tools of the NADOR MCP server share, on one deployment.
 
@@ -125,7 +117,8 @@ class NadorBase:
         # The state kept between calls: by handle, and the iperf3 setups by (server, interface, physical UEs)
         self._experiments: dict[str, Experiment] = {}
         self._watches: dict[str, HandoverWatch] = {}
-        self._traffic: dict[tuple[str, str, bool], IperfSetup] = {}
+        self._traffic: dict[tuple[str, str, bool], Iperf] = {}  # dropped when IFRAN's network changes
+        self._tests = 0  # iperf3 tests run so far, which number them
         self._analysed: dict[str, tuple[float, analysis.Run]] = {}  # runs read for analysis, by run, with their mtime
         self._shifts_found: dict[str, tuple[analysis.Run, list[analysis.Shift]]] = {}
 
@@ -145,6 +138,7 @@ class NadorBase:
                     preceding=base, config=self._monitoring.deployment_model.monitoring
                 )
                 self._ifran_mtime = mtime
+                self._traffic.clear()  # a UE deployed again has a new address: set iperf3 up again
         return self._monitoring
 
     def profile(self) -> dict[str, Any]:

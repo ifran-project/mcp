@@ -256,6 +256,19 @@ async def test_older_log_lines_come_in_pages_before_the_oldest_line_read(http):
     assert http.requests[1][1]["end"] == "1700000000000000001"
 
 
+async def test_log_lines_come_without_terminal_colors_or_blank_lines(http):
+    values = [["1700000000000000003", "\x1b[0m[NR_MAC]   I Frame.Slot 128.0"], ["1700000000000000002", ""]]
+    values.append(["1700000000000000001", "\x1b[0m"])  # OAI ends a stats block with a color reset alone
+    stream = {"stream": {"pod": "oai-gnb-0", "container": "gnb"}, "values": values}
+    http.routes["/loki/api/v1/query_range"] = lambda q: {
+        "status": "success",
+        "data": {"resultType": "streams", "result": [stream]},
+    }
+    answer = await call(nador({"ran_logs": True}, loki_url=http.url), "search_logs", limit=3)
+    assert [line["line"] for line in answer["lines"]] == ["[NR_MAC]   I Frame.Slot 128.0"]
+    assert answer["next_cursor"] == "1700000000000000001"  # the oldest line read, even when left out
+
+
 async def test_chatty_ran_layers_can_be_left_out_of_a_search(http):
     http.routes["/loki/api/v1/query_range"] = lambda q: {
         "status": "success",
@@ -601,6 +614,7 @@ async def test_a_metric_is_deployed_and_removed_on_the_running_monitoring(ansibl
 
 class FakeIperf:
     managers = []
+    pause = 0.0  # seconds the setup and each server start take
 
     def __init__(self, manager, clients):
         self.ue_ips = {client: f"10.45.0.{i + 2}" for i, client in enumerate(clients)}
@@ -610,9 +624,13 @@ class FakeIperf:
         if server == "node9":
             raise ValueError("Unknown server node 'node9'; nodes: ['node1']")
         cls.managers.append(type(manager).__name__)
+        await asyncio.sleep(cls.pause)
         return cls(manager, clients)
 
-    async def run(self, client, direction, duration):
+    async def serve(self, port):
+        await asyncio.sleep(self.pause)
+
+    async def client(self, client, direction, duration, port):
         gate = getattr(type(self), "gate", None)
         if gate is not None:
             await gate.wait()
@@ -682,10 +700,10 @@ async def test_traffic_runs_from_the_ues_and_is_recorded_in_the_experiment(tmp_p
     traffic = {"clients": ["ue1"], "directions": ["uplink"], "experiment": experiment}
     (failed,) = (await call(server, "run_traffic", **traffic, **TEST))["tests"]
     assert failed["error"] == "unable to connect to server"
-    assert failed["saved"].endswith("ue1_uplink_4.json")
+    assert failed["saved"].endswith("ue1_uplink_5.json")
     run = await call(server, "finish_experiment", experiment=experiment)
-    assert run["iperf"] == ["ue1_uplink_4  ERROR unable to connect to server"]
-    assert [line for line in run["timeline"] if "ue1_uplink_4" in line]  # the test is a section of the run
+    assert run["iperf"] == ["ue1_uplink_5  ERROR unable to connect to server"]
+    assert [line for line in run["timeline"] if "ue1_uplink_5" in line]  # the test is a section of the run
 
 
 async def test_a_traffic_test_ends_the_marked_section_so_sections_never_overlap(tmp_path, http, monkeypatch):
@@ -704,6 +722,40 @@ async def test_a_traffic_test_ends_the_marked_section_so_sections_never_overlap(
     events = [json.loads(line) for line in (tmp_path / experiment / "timeline_events.jsonl").read_text().splitlines()]
     sections = [(e["name"], e["phase"]) for e in events if e.get("level") == "section"]
     assert sections == [("idle", "start"), ("idle", "end"), (test["test"], "start"), (test["test"], "end")]
+
+
+async def test_a_test_section_holds_the_traffic_only_not_the_iperf3_setup(tmp_path, http, monkeypatch):
+    monkeypatch.setattr(traffic_tools, "Iperf", FakeIperf)
+    monkeypatch.setattr(traffic_tools, "UEManagement", UEManagement)
+    monkeypatch.setattr(FakeIperf, "pause", 0.3)
+    http.routes["/api/v1/query_range"] = lambda q: matrix()
+    monkeypatch.setattr(collectors, "prometheus_connection", through(http.url))
+    server = nador(runs=tmp_path, run_options={"collect_setup": False, "collect_ue_context": False})
+    experiment = (await call(server, "start_experiment", name="load"))["experiment"]
+    await call(server, "mark_section", experiment=experiment, name="idle")
+    traffic = {"clients": ["ue1"], "directions": ["downlink"], "experiment": experiment}
+    (test,) = (await call(server, "run_traffic", **traffic, **TEST))["tests"]
+    await call(server, "finish_experiment", experiment=experiment)
+    events = [json.loads(line) for line in (tmp_path / experiment / "timeline_events.jsonl").read_text().splitlines()]
+    when = {(e["name"], e["phase"]): e["epoch"] for e in events if e.get("level") == "section"}
+    assert when[test["test"], "start"] - when["idle", "end"] >= 0.6  # the setup and the server start: no section
+    assert when[test["test"], "end"] - when[test["test"], "start"] < 0.3  # the traffic only
+
+
+async def test_iperf3_is_set_up_again_when_ifran_changes_the_network(tmp_path, monkeypatch):
+    monkeypatch.setattr(traffic_tools, "Iperf", FakeIperf)
+    monkeypatch.setattr(traffic_tools, "UEManagement", UEManagement)
+    FakeIperf.managers.clear()
+    files = ifran_files(tmp_path)
+    server = build_server(NadorTools(manager(profile()), runs=tmp_path, ifran_model_file=files["ifran_model_file"]))
+    traffic = {"clients": ["ue1"], "directions": ["downlink"], **TEST}
+    await call(server, "run_traffic", **traffic)
+    await call(server, "run_traffic", **traffic)
+    assert FakeIperf.managers == ["UEManagement"]  # reused
+    later = files["ifran_model_file"].stat().st_mtime + 10
+    os.utime(files["ifran_model_file"], (later, later))  # IFRAN deployed the UEs again: they may have new addresses
+    await call(server, "run_traffic", **traffic)
+    assert FakeIperf.managers == ["UEManagement", "UEManagement"]
 
 
 async def test_several_ues_and_both_directions_run_in_one_call_one_test_after_the_other(tmp_path, monkeypatch):
@@ -956,6 +1008,19 @@ async def test_ran_kpis_on_an_oai_ran_deployed_without_nador_s_charts_asks_to_de
     assert problem.startswith("ran_kpis or csi need settings in the RAN, applied before it is deployed. Call ifran_co")
     assert "assets/ran/oai/oai-gnb" in problem  # NADOR's OAI charts: the metrics-parser sidecar
     assert "ifran_remove(layer='ran') first, since the RAN is deployed without them" in problem
+
+
+async def test_a_metrics_port_an_oai_gnb_does_not_serve_yet_is_a_warning(tmp_path):
+    server = build_server(undeployed(tmp_path, **ifran_files(tmp_path)))
+    scraped = profile(targets=[{**PROFILE_TARGETS["gnb"], "metrics_port": 9090}])
+    checked = await call(server, "check_profile", profile=yaml.safe_dump(scraped))
+    assert checked["ok"], checked["problems"]
+    assert checked["warnings"] == [
+        (
+            "gnb: nothing serves metrics_port 9090 before ran_kpis is on (NADOR's OAI charts): its scrape target is "
+            "down until then"
+        )
+    ]
 
 
 async def test_before_the_ran_is_deployed_the_check_says_what_it_needs(tmp_path):
