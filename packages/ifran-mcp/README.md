@@ -6,13 +6,14 @@ actions on it:
 
 ```sh
 pip install ifran-mcp
-ifran-mcp --metamodel metamodel.yaml --deployment-model deployment_model.yaml
+ifran-mcp
 ```
 
-For example, with Claude Code: `claude mcp add ifran -- ifran-mcp --metamodel metamodel.yaml --deployment-model deployment_model.yaml`.
+For example, with Claude Code: `claude mcp add ifran -- ifran-mcp`.
 
-When neither file exists yet, the server starts with no network, and the agent writes one (see "A new network"
-below).
+The network is two files, `metamodel.yaml` and `deployment_model.yaml`, in `~/.ifran-mcp` (or the folder
+`IFRAN_MCP_FILES` names), shared with `nador-mcp`; `--metamodel` and `--deployment-model` name other files. When
+neither file exists yet, the server starts with no network, and the agent writes one (see "A new network" below).
 
 | Tool | What it does |
 | --- | --- |

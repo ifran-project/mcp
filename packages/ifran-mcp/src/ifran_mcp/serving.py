@@ -27,6 +27,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from importlib.metadata import version
+from pathlib import Path
 from typing import Annotated, Any
 
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
@@ -182,6 +183,17 @@ def make_server(  # noqa: PLR0913 - the parts of a server
             tool.function, name=tool_name, title=tool.title, annotations=tool.annotations, structured_output=True
         )
     return server
+
+
+FILES_VARIABLE = "IFRAN_MCP_FILES"  # moves the folder of the network's files, which both servers share
+FILES_FOLDER = "~/.ifran-mcp"
+
+
+def in_files_folder(name: str) -> Path:
+    """A file of the folder both servers keep the network in: $IFRAN_MCP_FILES, or ~/.ifran-mcp; made if missing."""
+    folder = Path(os.environ.get(FILES_VARIABLE) or FILES_FOLDER).expanduser()
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / name
 
 
 def add_options(parser: argparse.ArgumentParser) -> None:

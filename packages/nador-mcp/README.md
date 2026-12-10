@@ -26,7 +26,7 @@ returns it.
 Then register the server with your MCP client. With Claude Code:
 
 ```bash
-claude mcp add nador -- nador-mcp --metamodel metamodel.yaml --model monitoring_model.yaml --runs results
+claude mcp add nador -- nador-mcp --metamodel metamodel.yaml --model monitoring_model.yaml
 ```
 
 It installs `ifran-mcp` too: NADOR's server is built with its parts.
@@ -46,11 +46,14 @@ With Claude Desktop or another client, add it to the client's `mcpServers` confi
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `--metamodel`, `--model` | required | The network, and the monitoring model: saved after each change; when it does not exist yet, `nador_deploy_monitoring` deploys the monitoring and writes it (needs `--ifran-model`) |
-| `--ifran-model` | none | IFRAN's deployment model file, as `ifran-mcp` saves it: the network is read from it, again each time it changes |
-| `--runs` | `results` | Folder where experiment runs are written and read |
+| `--metamodel`, `--model` | `metamodel.yaml`, `monitoring_model.yaml` | The network, and the monitoring model: saved after each change; when it does not exist yet, `nador_deploy_monitoring` deploys the monitoring and writes it |
+| `--ifran-model` | `deployment_model.yaml` | IFRAN's deployment model file, as `ifran-mcp` saves it: the network is read from it, again each time it changes. Without the option and without that file, a saved monitoring keeps the network saved with it |
+| `--runs` | `runs` | Folder where experiment runs are written and read |
 | `--prometheus-url`, `--loki-url` | SSH tunnel | Reach Prometheus or Loki directly instead of through the control node |
 | `--read-only` | off | Leave out every tool that changes something |
+
+The default files are in `~/.ifran-mcp`, next to `ifran-mcp`'s, or in the folder the environment variable
+`IFRAN_MCP_FILES` names.
 
 ### From a notebook
 
@@ -162,12 +165,12 @@ server only monitors it. Register both with the same client and the agent uses b
 (handles, actions, errors, annotations):
 
 ```bash
-claude mcp add ifran -- ifran-mcp --metamodel metamodel.yaml --deployment-model deployment_model.yaml
-claude mcp add nador -- nador-mcp --metamodel metamodel.yaml --model monitoring_model.yaml \
-    --ifran-model deployment_model.yaml
+claude mcp add ifran -- ifran-mcp
+claude mcp add nador -- nador-mcp
 ```
 
-The servers never call each other: the agent does. What connects them is IFRAN's deployment model file. IFRAN's server
+The servers never call each other: the agent does. What connects them is IFRAN's deployment model file, in the folder
+both use by default. IFRAN's server
 writes it after each action; NADOR's reads it (`--ifran-model`), again each time it changes, so NADOR always sees the
 network as IFRAN left it. NADOR never writes it.
 

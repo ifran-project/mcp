@@ -565,3 +565,19 @@ async def test_the_network_is_removed_in_the_reverse_order(tools, monkeypatch):
     assert ended["output"] == {"remove": "ues, ran, kubernetes"}  # the core and the RIC are not installed
     assert CALLS == ["remove ues", "remove ran", "remove kubernetes"]
     assert "Every layer is removed already" in again.content[0].text
+
+
+def test_the_files_default_to_one_folder_and_options_name_others(monkeypatch, tmp_path):
+    opened = []
+    monkeypatch.setenv("IFRAN_MCP_FILES", str(tmp_path / "files"))
+    monkeypatch.setattr(mcp_server.IfranTools, "from_files", lambda *files: opened.append(files))
+    monkeypatch.setattr(mcp_server, "build_server", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mcp_server, "start", lambda server, args: None)
+    mcp_server.main([])
+    mcp_server.main(["--deployment-model", str(tmp_path / "other.yaml")])
+    folder = tmp_path / "files"
+    assert folder.is_dir()  # made on first start
+    assert opened == [
+        (folder / "metamodel.yaml", folder / "deployment_model.yaml"),
+        (folder / "metamodel.yaml", str(tmp_path / "other.yaml")),
+    ]

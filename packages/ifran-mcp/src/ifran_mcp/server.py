@@ -31,6 +31,7 @@ from ifran_mcp.serving import (
     Resource,
     Tool,
     add_options,
+    in_files_folder,
     make_server,
     start,
 )
@@ -115,24 +116,31 @@ def build_server(
     )
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     """``ifran-mcp``: serve a deployment to an AI agent over stdio, or HTTP with ``--http``."""
-    parser = argparse.ArgumentParser(prog="ifran-mcp", description="Serve an IFRAN deployment to an AI agent.")
-    parser.add_argument("--metamodel", required=True, help="the metamodel file (YAML); may not exist yet")
+    parser = argparse.ArgumentParser(
+        prog="ifran-mcp",
+        description="Serve an IFRAN deployment to an AI agent. Its files are in ~/.ifran-mcp, or the folder "
+        "$IFRAN_MCP_FILES names, unless options name them.",
+    )
+    parser.add_argument("--metamodel", help="the metamodel file (YAML); may not exist yet (default: metamodel.yaml)")
     parser.add_argument(
         "--deployment-model",
-        required=True,
-        help="the deployment model file (YAML), updated after each action; when neither file exists, no network yet",
+        help="the deployment model file (YAML), updated after each action; when neither file exists, no network yet "
+        "(default: deployment_model.yaml)",
     )
     parser.add_argument("--read-only", action="store_true", help="leave out the tools that act on the network")
     parser.add_argument(
         "--allow-commands", action="store_true", help="serve ifran_run_command, which runs any command on the machines"
     )
     add_options(parser)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.read_only and args.allow_commands:
         parser.error("--read-only and --allow-commands cannot be used together")
-    tools = IfranTools.from_files(args.metamodel, args.deployment_model)
+    tools = IfranTools.from_files(
+        args.metamodel or in_files_folder("metamodel.yaml"),
+        args.deployment_model or in_files_folder("deployment_model.yaml"),
+    )
     start(build_server(tools, read_only=args.read_only, allow_commands=args.allow_commands), args)
 
 

@@ -39,6 +39,7 @@ from ifran_mcp.serving import (
     Resource,
     Tool,
     add_options,
+    in_files_folder,
     make_server,
     start,
 )
@@ -173,33 +174,40 @@ def build_server(
 
 def main(argv: list[str] | None = None) -> None:
     """``nador-mcp``: serve NADOR's tools to an MCP client over stdio, or HTTP with ``--http``."""
-    parser = argparse.ArgumentParser(prog="nador-mcp", description="Serve NADOR's tools to an MCP client.")
-    parser.add_argument("--metamodel", required=True, help="IFRAN meta model (YAML) of the network")
+    parser = argparse.ArgumentParser(
+        prog="nador-mcp",
+        description="Serve NADOR's tools to an MCP client. Its files are next to ifran-mcp's, in ~/.ifran-mcp or "
+        "the folder $IFRAN_MCP_FILES names, unless options name them.",
+    )
+    parser.add_argument("--metamodel", help="IFRAN meta model (YAML) of the network (default: metamodel.yaml)")
     parser.add_argument(
         "--model",
-        required=True,
         help="the monitoring model (YAML), saved after monitoring.deploy() and after each change; when it does not "
-        "exist yet, nador_deploy_monitoring deploys the monitoring and writes it (needs --ifran-model)",
+        "exist yet, nador_deploy_monitoring deploys the monitoring and writes it (default: monitoring_model.yaml)",
     )
     parser.add_argument(
-        "--ifran-model", help="IFRAN's deployment model file, as ifran-mcp saves it: the network is read from it"
+        "--ifran-model",
+        help="IFRAN's deployment model file, as ifran-mcp saves it: the network is read from it "
+        "(default: deployment_model.yaml)",
     )
-    parser.add_argument("--runs", default="results", help="folder of the experiment runs (default: results)")
+    parser.add_argument("--runs", help="folder of the experiment runs (default: runs)")
     parser.add_argument("--prometheus-url", help="reach Prometheus at this URL instead of an SSH tunnel")
     parser.add_argument("--loki-url", help="reach Loki at this URL instead of an SSH tunnel")
     parser.add_argument("--read-only", action="store_true", help="leave out the tools that change something")
     add_options(parser)
     args = parser.parse_args(argv)
-    if not Path(args.model).is_file() and not args.ifran_model:
-        parser.error(f"{args.model} does not exist: give --ifran-model, the network to deploy monitoring on")
-    deployed = Path(args.model).is_file()
-    monitoring = MonitoringManagement.from_yaml_files(args.metamodel, args.model) if deployed else None
+    metamodel = args.metamodel or in_files_folder("metamodel.yaml")
+    model = Path(args.model or in_files_folder("monitoring_model.yaml"))
+    monitoring = MonitoringManagement.from_yaml_files(metamodel, model) if model.is_file() else None
+    ifran_model = args.ifran_model or in_files_folder("deployment_model.yaml")
+    if not args.ifran_model and monitoring is not None and not ifran_model.is_file():
+        ifran_model = None  # saved monitoring and no IFRAN file: the network is the one saved with the monitoring
     tools = NadorTools(
         monitoring,
-        runs=args.runs,
-        ifran_model_file=args.ifran_model,
-        metamodel_file=args.metamodel,
-        model_file=args.model,
+        runs=args.runs or in_files_folder("runs"),
+        ifran_model_file=ifran_model,
+        metamodel_file=metamodel,
+        model_file=model,
         prometheus_url=args.prometheus_url,
         loki_url=args.loki_url,
     )

@@ -5,6 +5,12 @@ from nador import deployment
 from support import Ansible, HttpStub
 
 
+@pytest.fixture(autouse=True)
+def files_folder(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    """The servers' default folder, in the test's own folder rather than the home folder."""
+    monkeypatch.setenv("IFRAN_MCP_FILES", str(tmp_path / "files"))
+
+
 @pytest.fixture
 def ansible(monkeypatch: pytest.MonkeyPatch) -> Ansible:
     """Record every Ansible role NADOR runs instead of reaching a cluster."""

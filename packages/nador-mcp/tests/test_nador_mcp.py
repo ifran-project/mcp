@@ -576,6 +576,25 @@ def test_the_command_serves_the_saved_deployment_on_stdio_or_http(monkeypatch, t
     assert (http, where) == ("streamable-http", {"host": "127.0.0.1", "port": 8123})
 
 
+def test_the_files_default_to_the_folder_of_ifran_mcps_and_options_name_others(monkeypatch, tmp_path):
+    made = []
+    monkeypatch.setattr(mcp_server, "NadorTools", lambda monitoring, **files: made.append((monitoring, files)))
+    monkeypatch.setattr(mcp_server, "build_server", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mcp_server, "start", lambda server, args: None)
+    mcp_server.main([])
+    mcp_server.main(["--runs", str(tmp_path / "elsewhere")])
+    (monitoring, files), (_, moved) = made
+    folder = tmp_path / "files"
+    assert monitoring is None  # nothing deployed yet
+    assert {name: files[name] for name in ("metamodel_file", "model_file", "ifran_model_file", "runs")} == {
+        "metamodel_file": folder / "metamodel.yaml",
+        "model_file": folder / "monitoring_model.yaml",
+        "ifran_model_file": folder / "deployment_model.yaml",  # IFRAN's, which it may write later
+        "runs": folder / "runs",
+    }
+    assert moved["runs"] == str(tmp_path / "elsewhere")
+
+
 # Changing what is monitored
 
 

@@ -20,7 +20,8 @@ async def test_the_command_serves_a_saved_deployment_on_stdio(tmp_path):
     model.write_text(yaml.safe_dump(monitoring.deployment_model.model_dump(mode="json")))
     command = "from nador_mcp.server import main; main()"
     arguments = ["-c", command, "--metamodel", str(metamodel), "--model", str(model), "--runs", str(tmp_path)]
-    async with Client(StdioServerParameters(command=sys.executable, args=arguments)) as client:
+    files = {"IFRAN_MCP_FILES": str(tmp_path / "files")}  # its default folder, not the home folder
+    async with Client(StdioServerParameters(command=sys.executable, args=arguments, env=files)) as client:
         tools = {tool.name for tool in (await client.list_tools()).tools}
         deployed = yaml.safe_load((await client.read_resource("nador://profile")).contents[0].text)
     assert {"nador_query_metric", "nador_get_handover_report", "nador_start_experiment"} <= tools

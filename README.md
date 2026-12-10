@@ -11,13 +11,26 @@
 
 IFRAN runs alone, and NADOR builds on IFRAN; the servers follow the same direction. `pip install ifran-mcp` installs
 IFRAN's server only; `pip install nador-mcp` installs NADOR's, and IFRAN's parts it is built with. An agent only sees
-the tools of the servers registered with its client:
+the tools of the servers registered with its client. Most clients (Claude Code, Claude Desktop, Cursor...) read
+this configuration:
 
-```sh
-claude mcp add ifran -- ifran-mcp --metamodel metamodel.yaml --deployment-model deployment_model.yaml
-claude mcp add nador -- nador-mcp --metamodel metamodel.yaml --model monitoring_model.yaml \
-    --ifran-model deployment_model.yaml
+```json
+{
+  "mcpServers": {
+    "ifran": {"command": "ifran-mcp"},
+    "nador": {"command": "nador-mcp"}
+  }
+}
 ```
+
+With Claude Code, start `claude --mcp-config` with that file, or register each server once with `claude mcp add ifran
+-- ifran-mcp`. VS Code reads the same entries under `"servers"` in `.vscode/mcp.json`. A client started from the
+desktop may not have the commands on its `PATH`: give their full path, from `which ifran-mcp`.
+
+Both servers keep the network's files in one folder, `~/.ifran-mcp`, made on first start: IFRAN's metamodel and
+deployment model, NADOR's monitoring model and experiment runs. The environment variable `IFRAN_MCP_FILES` moves the
+folder (one per testbed, say), and each server's options name single files instead. The deployment model holds the
+cluster's join token: keep the folder private.
 
 ## How the two servers work together
 

@@ -34,6 +34,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Python's scripts folder, where it is installed with IFRAN, first on the PATH.
 
 ### Added
+- Both servers: their files default to one folder, `~/.ifran-mcp`, made on first start (IFRAN's metamodel and
+  deployment model, NADOR's monitoring model and runs), so a client needs only `ifran-mcp` and `nador-mcp` as
+  commands. `IFRAN_MCP_FILES` moves the folder; the options still name single files.
 - `nador-mcp`: `nador_check_profile` warns when an OAI RAN target has a `metrics_port` that nothing serves before
   `ran_kpis` is on (NADOR's OAI charts): its scrape target is down until then.
 - Both servers: `--http PORT` serves over HTTP on 127.0.0.1, and both log on stderr (`--log-level`), with the
