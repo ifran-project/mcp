@@ -3,11 +3,11 @@
 from typing import Annotated, Any, Literal
 
 from ifran.deployment import ProvisioningManagement, UEManagement
-from nador.traffic import Iperf
+from nador.traffic import PORTS, Iperf
 from pydantic import Field
 
 from nador_mcp import results
-from nador_mcp.base import Experiment, IperfSetup, NadorBase
+from nador_mcp.base import Experiment, NadorBase
 
 MAX_TRAFFIC_UES = 50  # UEs in one nador_run_traffic call
 MAX_INLINE_TRAFFIC_SECONDS = 120  # longer batches of iperf3 tests run in the background
@@ -37,11 +37,12 @@ class TrafficTools(NadorBase):
         """Run iperf3 tests from UEs to a server node: for each UE, each direction, one test after the other.
 
         Each test runs alone, so it measures the most the network gives that UE in that direction. iperf3 is
-        installed and the UEs' tunnel addresses found the first time, then reused. Tests lasting at most 120 s in all
-        run now and the answer has their throughput; longer, they run in the background and the answer has an action
-        handle: nador_get_actions(action=..., wait_seconds=300) gives each test's throughput when they end. In an
-        experiment, each test is its own section: a section nador_mark_section opened and left open is ended first,
-        so sections never overlap (mark a new one after the tests if the experiment goes on).
+        installed and the UEs' tunnel addresses found the first time, then reused until IFRAN's network changes. Tests
+        lasting at most 120 s in all run now and the answer has their throughput; longer, they run in the background
+        and the answer has an action handle: nador_get_actions(action=..., wait_seconds=300) gives each test's
+        throughput when they end. In an experiment, each test is its own section, holding its traffic only: a section
+        nador_mark_section opened and left open is ended first, before the iperf3 setup, so sections never overlap
+        (mark a new one after the tests if the experiment goes on).
         """
         recording = self._experiment(experiment) if experiment else None
         ues = list(dict.fromkeys(clients))  # each UE once, in the order given
@@ -50,10 +51,16 @@ class TrafficTools(NadorBase):
         tests: list[results.TrafficTest] = []
 
         async def work() -> dict[str, str]:
-            setup = await self._traffic_setup(ues, server, interface, physical_ues)
+            ended = recording.section[0] if recording and recording.section else None
+            if recording is not None:
+                recording.end_section()  # before the iperf3 setup, which belongs to no section
+            iperf = await self._traffic_setup(ues, server, interface, physical_ues)
             output = {}
             for client, direction in plan:
-                test = await self._traffic_test(setup, recording, client, direction, seconds)
+                test = await self._traffic_test(
+                    iperf, recording, client=client, direction=direction, seconds=seconds, ended=ended
+                )
+                ended = None
                 tests.append(test)
                 output[test.test] = _test_line(test)
             return output
@@ -66,45 +73,46 @@ class TrafficTools(NadorBase):
         action = self.actions.start("run_traffic", arguments, work)
         return results.TrafficRun(tests=[], action=action.action, planned=[f"{c} {d}" for c, d in plan])
 
-    async def _traffic_setup(self, clients: list[str], server: str, interface: str, physical_ues: bool) -> IperfSetup:
+    async def _traffic_setup(self, clients: list[str], server: str, interface: str, physical_ues: bool) -> Iperf:
         """The iperf3 setup of this server and interface, extended to the UEs it does not know yet."""
+        base = self._ifran()  # reads IFRAN's file again if it changed, which drops the setups
         key = (server, interface, physical_ues)
-        setup = self._traffic.get(key)
-        if setup is None or any(client not in setup.iperf.ue_ips for client in clients):
-            every: list[str] = sorted({*clients, *(setup.iperf.ue_ips if setup else [])})
-            base = self._ifran()
+        iperf = self._traffic.get(key)
+        if iperf is None or any(client not in iperf.ue_ips for client in clients):
+            every: list[str] = sorted({*clients, *(iperf.ue_ips if iperf else [])})
             manager = ProvisioningManagement(preceding=base) if physical_ues else UEManagement(preceding=base)
             iperf = await Iperf.setup(manager, server=server, interface=interface, clients=every)
-            setup = IperfSetup(iperf, tests=setup.tests if setup else 0)  # the tests keep their numbers
-            self._traffic[key] = setup
-        return setup
+            self._traffic[key] = iperf
+        return iperf
 
-    @staticmethod
-    async def _traffic_test(
-        setup: IperfSetup,
+    async def _traffic_test(  # noqa: PLR0913 - one test and where it is recorded
+        self,
+        iperf: Iperf,
         recording: "Experiment | None",
+        *,
         client: str,
         direction: Literal["uplink", "downlink"],
         seconds: int,
+        ended: str | None,
     ) -> results.TrafficTest:
-        """One iperf3 test, as its own section of the experiment when there is one."""
-        setup.tests += 1
-        name = f"{client}_{direction}_{setup.tests}"
-        ended = None
+        """One iperf3 test, as its own section of the experiment when there is one: the traffic only, after the
+        server has started.
+        """  # noqa: D205
+        self._tests += 1
+        name = f"{client}_{direction}_{self._tests}"
+        port = next(PORTS)
+        await iperf.serve(port)
         if recording is None:
-            report = await setup.iperf.run(client, direction, seconds)
+            report = await iperf.client(client, direction, seconds, port)
             saved = None
         else:
-            if recording.section is not None:
-                ended = recording.section[0]
-                recording.end_section()
             with recording.run.section(name):
-                report = await setup.iperf.run(client, direction, seconds)
+                report = await iperf.client(client, direction, seconds, port)
             saved = str(recording.run.save_json(f"{name}.json", report))
         return results.TrafficTest(
             test=name,
             seconds=seconds,
-            address=setup.iperf.ue_ips[client],
+            address=iperf.ue_ips[client],
             saved=saved,
             ended_section=ended,
             **_throughput(report),

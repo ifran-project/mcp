@@ -27,7 +27,7 @@ from nador.probes import HOST_PROBES
 from pydantic import Field
 
 from ifran_mcp.results import Action
-from ifran_mcp.serving import Cursor, page_start
+from ifran_mcp.serving import Cursor, log_lines, page_start
 from nador_mcp import results
 from nador_mcp.base import NadorBase, ran_needs
 
@@ -165,8 +165,9 @@ class MetricTools(NadorBase):
     ) -> results.LogLines:
         """Read the last log lines of the pods, oldest first; next_cursor gives the page of older lines.
 
-        It searches Loki: across pods and containers, and back in time, even for pods that restarted since. For the
-        current log of one component, without monitoring, IFRAN's ifran_get_logs reads it from Kubernetes.
+        It searches Loki: across pods and containers, and back in time, even for pods that restarted since; terminal
+        colors and blank lines are left out. For the current log of one component, without monitoring, IFRAN's
+        ifran_get_logs reads it from Kubernetes.
 
         quiet_layers leaves out the gNB/CU/DU lines of these layers below keep_from, in OCUDU and OAI logs, as an
         experiment run's loki_drop does; use it to see past chatty layers (OCUDU's PHY at info writes a line per slot).
@@ -196,16 +197,18 @@ class MetricTools(NadorBase):
                 time_ns=int(record["timestamp_ns"]),
                 pod=record["labels"].get("pod"),
                 container=record["labels"].get("container"),
-                line=record["line"][:MAX_LINE_CHARS],
+                line=line[:MAX_LINE_CHARS],
             )
             for record in records
+            for line in log_lines(record["line"])
         ]
+        oldest = min((int(record["timestamp_ns"]) for record in records), default=None)
         return results.LogLines(
             selector=selector,
             dropped_lines_matching=dropped,
             minutes=minutes,
             lines=lines,
-            next_cursor=str(min(line.time_ns for line in lines)) if len(records) >= limit else None,
+            next_cursor=str(oldest) if len(records) >= limit else None,
         )
 
     async def get_ue_context(

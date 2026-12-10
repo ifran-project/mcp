@@ -18,6 +18,7 @@ import contextlib
 import ipaddress
 import logging
 import os
+import re
 import socket
 import sys
 import sysconfig
@@ -50,6 +51,15 @@ MAX_WAIT = 300  # seconds <server>_get_actions may wait for an action to end
 WaitSeconds = Annotated[
     int, Field(ge=0, le=MAX_WAIT, description="With action: answer when it ends, or after these seconds")
 ]
+
+
+# Terminal colors in log lines (ESC [ ... m), as OAI writes them: noise to an agent
+COLORS = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def log_lines(text: str) -> list[str]:
+    """The lines of a log as an agent reads them: without terminal colors, and without blank lines."""
+    return [line for line in COLORS.sub("", text).splitlines() if line.strip()]
 
 
 def page_start(cursor: str | None) -> int:

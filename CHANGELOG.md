@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- `nador-mcp`: `nador_run_traffic` sets iperf3 up again when IFRAN's network changes. A UE deployed again has a new
+  tunnel address, and the tests ran against the old one ("iperf3 left no report").
+- `nador-mcp`: in an experiment, each test's section holds its traffic only. The iperf3 setup ran inside the section
+  left open before it and inside the test's own section, which then lasted about 10 s longer than the test.
+- Both servers: log lines come without terminal colors and blank lines (`ifran_get_logs`, `nador_search_logs`).
+  `nador_search_logs` gives the next page even when every line of a page is left out.
 - Both servers: the deployment model and monitoring model files are written whole or not at all (a temporary file, then
   a rename). `nador-mcp` reloads IFRAN's file when it changes, and could read it half written.
 - `nador-mcp`: an experiment still recording when `nador-mcp` stops is finished, so its metrics and logs are collected;
@@ -23,6 +29,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Python's scripts folder, where it is installed with IFRAN, first on the PATH.
 
 ### Added
+- `nador-mcp`: `nador_check_profile` warns when an OAI RAN target has a `metrics_port` that nothing serves before
+  `ran_kpis` is on (NADOR's OAI charts): its scrape target is down until then.
 - Both servers: `--http PORT` serves over HTTP on 127.0.0.1, and both log on stderr (`--log-level`), with the
   traceback of a failed action.
 - `nador-mcp`: `nador_start_experiment(max_minutes=...)` finishes a run left recording, with a warning in the run.

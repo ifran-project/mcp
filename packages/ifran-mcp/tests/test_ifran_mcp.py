@@ -53,7 +53,8 @@ class FakeRAN(BaseManagement):
 
     async def get_logs(self, components, since_seconds, flatten, **kwargs):
         CALLS.append(("get_logs", components, since_seconds, flatten))
-        return {components[0]: {"gnb": "\n".join(f"line {i}" for i in range(500)), "tcpdump": "one"}}
+        gnb = "\n".join(f"\x1b[0mline {i}\n" for i in range(500))  # OAI's colors, and a blank line after each
+        return {components[0]: {"gnb": gnb, "tcpdump": "one"}}
 
 
 @pytest.fixture
@@ -162,7 +163,7 @@ async def test_inputs_outside_the_schema_are_refused(tools):
     assert "less than or equal to 1000" in lines.content[0].text
 
 
-async def test_logs_come_in_pages_from_the_last_lines_of_each_container(tools):
+async def test_logs_come_in_pages_from_the_last_lines_of_each_container_without_colors_or_blank_lines(tools):
     gnb = {"layer": "ran", "component": "gnb", "lines": 3}
     async with Client(build_server(tools)) as client:
         last = (await client.call_tool("ifran_get_logs", gnb)).structured_content
