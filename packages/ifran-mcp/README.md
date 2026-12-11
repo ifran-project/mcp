@@ -17,17 +17,18 @@ neither file exists yet, the server starts with no network, and the agent writes
 
 | Tool | What it does |
 | --- | --- |
-| `ifran_get_status` | the nodes, Kubernetes, and the state of each core, RIC and RAN component, UE and RU |
-| `ifran_get_logs` | the last log lines of one component, in pages of at most 1000 lines per container |
+| `ifran_get_status` | the nodes (with their address), Kubernetes, and the state of each core, RIC and RAN component, UE and RU |
+| `ifran_get_logs` | the last log lines of one component, in pages of at most 1000 lines per container; `contains` keeps the lines with a text |
 | `ifran_get_actions` | the state of an action started by the tools below, or the actions, newest first; with `wait_seconds`, it answers when the action ends |
 | `ifran_check_network` | check a metamodel and a deployment model (YAML) as IFRAN would, without creating anything: the problems, warnings, and a summary of the network |
 | `ifran_new_network` | make a checked network the server's, while nothing of the current one is up |
+| `ifran_update_network` | change the network's metamodel, keeping its machines and what is installed: new components are accepted, changes to installed ones name the layers to remove first |
 | `ifran_provision`, `ifran_unprovision` | reserve or provision machines (nodes, RUs, COTS UEs), or release them |
 | `ifran_configure` | set deployment-model fields of components before they are deployed, checked against IFRAN's models |
 | `ifran_deploy`, `ifran_remove` | deploy or remove the whole `network`, in order (deploying it provisions its machines first), or one layer: `kubernetes`, `core`, `ric`, `ran` or `ues` (containerized UEs) |
 | `ifran_manage_ues` | configure, connect or disconnect COTS UEs |
 | `ifran_manage_subscribers` | register or unregister UEs in the core |
-| `ifran_run_command` | run a command on nodes, COTS UEs or RUs; only with `--allow-commands` |
+| `ifran_run_command` | run a command on nodes, COTS UEs or RUs over SSH, or in the pods of installed components; only with `--allow-commands` |
 
 Each tool's name starts with `ifran_`, so an agent connected to other servers (such as `nador-mcp`) tells them apart.
 
@@ -36,9 +37,12 @@ tokens, the Kubernetes join command, SIM keys) hidden. The `ifran://guide/networ
 write a network.
 
 - Actions take minutes, so the tools that act on the network start one in the background and return an `action`
-  handle; `ifran_get_actions(action=..., wait_seconds=300)` answers when it is done or failed, and why, or after five
-  minutes. One action runs at a time. `ifran_deploy(layer="network")` provisions the machines that are not yet, then
-  deploys, in one action, every layer not deployed yet, and stops at the first that fails.
+  handle; `ifran_get_actions(action=..., wait_seconds=100)` answers when it is done or failed, and why, or after
+  100 s (at most 110 s, so the call stays under the clients' 120 s limit): call it again while it runs. One action
+  runs at a time. `ifran_deploy(layer="network")` provisions the machines that are not yet, then deploys, in one
+  action, every layer not deployed yet, and stops at the first that fails.
+- The server reads its two files again when they change on disk (a notebook, a hand edit), except while an action
+  runs.
 - Long answers (log lines, actions) come in pages: an answer's `next_cursor`, passed back as `cursor`, gives the next.
 - After each action, the updated deployment model is written back to its file, and the action is recorded in
   `ifran_actions.jsonl` next to it (when, which tool, which arguments, the outcome).

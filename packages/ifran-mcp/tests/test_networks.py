@@ -353,3 +353,130 @@ async def test_tdd_patterns_must_fit_whole_slots_and_14_symbols_and_carry_both_d
         assert ": DDDSU (" in components["du1"]["radio"]
         flexible = await check(client, tdd("du1", shorter + "nrofUplinkSlots: 0}"))
         assert any("1 of the 5 slots are neither downlink nor uplink" in w for w in flexible["warnings"])
+
+
+# Two slices, as in the agent trial: the UE on the new slice is not served while the slice lists keep their defaults.
+SLICED = """
+ric: {components: {}}
+slices:
+  internet: {sst: 1, sd: 0xFFFFFF, dnns: {internet: {}}}
+  mcp: {sst: 1, sd: 0x000001, dnns: {mcp: {}}}
+ues:
+  sim_ue: {config: {supi: '001010000000101', subscriptions: [{snssai: mcp, dnn: mcp}]}}
+"""
+SERVED = """
+core:
+  components:
+    amf: {type: amf, config: {plmnList: [{snssaiList: [internet, mcp]}]}}
+    amf2:
+      type: amf
+      config: {plmnList: [{snssaiList: [internet, mcp]}], guamiList: [{amfRegionId: 3}]}
+    ausf: {type: ausf}
+    bsf: {type: bsf}
+    nssf: {type: nssf, config: {nsiInfoList: [{snssai: internet}, {snssai: mcp}]}}
+    nrf: {type: nrf}
+    pcf: {type: pcf}
+    smf: {type: smf, config: {snssaiList: [internet, mcp]}}
+    upf: {type: upf, config: {snssaiList: [internet, mcp]}}
+    udm: {type: udm}
+    udr: {type: udr}
+ran:
+  components:
+    gnb: {type: gnb, config: {plmnList: [{snssaiList: [internet, mcp]}]}}
+"""
+ONE_NODE = "nodes:\n  vm: {roles: [core, ran, ue]}\n"
+
+
+async def test_a_ue_slice_not_served_along_its_path_and_shared_identities_are_warned_about(empty):
+    async with Client(build_server(empty)) as client:
+        unserved = await check(client, SLICED, ONE_NODE)
+        served = await check(
+            client, SLICED.replace("dnns: {mcp: {}}", "dnns: {mcp: {ipv4Network: 11.1.2.0/24}}") + SERVED, ONE_NODE
+        )
+        no_upf = await check(
+            client,
+            SLICED + SERVED.replace("upf: {type: upf, config: {snssaiList: [internet, mcp]}}", "upf: {type: upf}"),
+            ONE_NODE,
+        )
+        shared = await check(client, SLICED + SERVED.replace(", guamiList: [{amfRegionId: 3}]", ""), ONE_NODE)
+        oai_core = await check(  # OAI CN has no BSF
+            client, SLICED + SERVED.replace("    bsf: {type: bsf}\n", ""), ONE_NODE + "core: {implementation: oai}\n"
+        )
+    assert unserved["ok"]  # a warning: a rejection can be tested on purpose
+    (slice_warning,) = [w for w in unserved["warnings"] if "slice" in w]
+    assert slice_warning.startswith(
+        "UE sim_ue subscribes to slice 'mcp', which these do not serve, so it cannot register or get a session: "
+        "gnb (plmnList.snssaiList), amf (plmnList.snssaiList), nssf (nsiInfoList.snssai), every SMF (smf: snssaiList)"
+    )
+    assert any("DNNs internet/internet and mcp/mcp share UE addresses" in w for w in unserved["warnings"])
+    assert served["warnings"] == []
+    assert no_upf["warnings"][0].endswith(
+        "the UPFs of smf (snssaiList). Every slice list defaults to [internet]: add mcp to each"
+    )
+    assert any(w.startswith("AMFs amf, amf2 share the GUAMI") for w in shared["warnings"])
+    (oai_warning,) = [w for w in oai_core["warnings"] if "slice" in w]  # OAI's NSSF reads more fields
+    assert (
+        "nssf (taInfoList.snssaiList), nssf (amfInfoList.amfList.supportedNssaiAvailabilityData.snssaiList)"
+        in oai_warning
+    )
+
+
+async def test_the_summary_shows_provisioner_settings_with_defaults_and_unknown_ones_are_warned_about(empty):
+    deployment = (
+        DEPLOYMENT_MODEL + "provisioners:\n  bi: {type: bi, params: {extra_path: /opt/slices/bin, flavour: xl}}\n"
+    )
+    async with Client(build_server(empty)) as client:
+        result = await check(client, deployment_model=deployment)
+    settings = result["summary"]["nodes"][0]["provisioning"]
+    assert settings["project"] == "post5g-beta"  # BI's default, which the saved model leaves out
+    assert settings["extra_path"] == "/opt/slices/bin"
+    assert any(w.startswith("provisioner bi: IFRAN ignores the parameters ['flavour']") for w in result["warnings"])
+
+
+async def test_a_deployed_network_takes_new_components_but_not_changes_to_installed_ones(deployed, tmp_path):
+    current = deployed.metamodel_file.read_text()
+    new_ue = "  sim_ue3:\n    config:\n      supi: '001010000000103'\n"
+    async with Client(build_server(deployed)) as client:
+        added = await client.call_tool("ifran_update_network", {"metamodel": current + new_ue})
+        status = (await client.call_tool("ifran_get_status", {})).structured_content
+        changed_gnb = await client.call_tool(
+            "ifran_update_network",
+            {
+                "metamodel": current
+                + new_ue
+                + "ran:\n  components:\n    gnb: {type: gnb, config: {physicalCellId: 7}}\n"
+            },
+        )
+        new_slice = await client.call_tool(
+            "ifran_update_network",
+            {"metamodel": current + new_ue + "slices:\n  internet: {}\n  mcp: {sd: 0x000001, dnns: {mcp: {}}}\n"},
+        )
+    assert added.structured_content["state"] == "done", added.structured_content
+    assert kept(added.structured_content["output"]["previous"], tmp_path) == ["metamodel", "deployment_model"]
+    states = {c["name"]: c["state"] for c in status["components"]}
+    assert states["sim_ue3"] == "not_installed"
+    assert states["sim_ue"] == states["gnb"] == "installed"  # what runs is kept
+    assert all(node["provisioned"] for node in status["nodes"])
+    assert "Installed components would change (gnb would change): ifran_remove(layer='ran') first" in (
+        changed_gnb.content[0].text
+    )
+    assert "ifran_remove(layer='ues'), then ifran_remove(layer='ran'), then ifran_remove(layer='core') first" in (
+        new_slice.content[0].text
+    )
+
+
+async def test_the_network_is_read_again_when_its_files_change_on_disk(deployed):
+    async with Client(build_server(deployed)) as client:
+        await client.call_tool("ifran_get_status", {})
+        deployed.metamodel_file.write_text(
+            deployed.metamodel_file.read_text() + "  sim_ue3:\n    config:\n      supi: '001010000000103'\n"
+        )
+        deployment = yaml.safe_load(deployed.deployment_model_file.read_text())
+        deployment["ues"]["sim_ue3"] = {"type": "containerized"}
+        deployed.deployment_model_file.write_text(yaml.safe_dump(deployment))
+        status = (await client.call_tool("ifran_get_status", {})).structured_content
+        deployed.metamodel_file.write_text("ues: [")
+        broken = await client.call_tool("ifran_get_status", {})
+    assert "sim_ue3" in {c["name"] for c in status["components"]}
+    assert broken.is_error
+    assert "The network's files changed on disk and do not read" in broken.content[0].text

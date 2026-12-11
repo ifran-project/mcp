@@ -56,6 +56,10 @@ class FakeRAN(BaseManagement):
         gnb = "\n".join(f"\x1b[0mline {i}\n" for i in range(500))  # OAI's colors, and a blank line after each
         return {components[0]: {"gnb": gnb, "tcpdump": "one"}}
 
+    async def run_command(self, command, components, flatten, **kwargs):
+        CALLS.append(("run_command ran", command, components, flatten))
+        return dict.fromkeys(components, "PING 11.1.1.1: 0% packet loss")
+
 
 @pytest.fixture
 def tools(tmp_path, monkeypatch):
@@ -86,7 +90,7 @@ async def test_tools_are_listed_in_order_with_titles_schemas_and_annotations(too
         listed = (await client.list_tools()).tools
     expected = [f"ifran_{tool.function.__name__}" for tool in mcp_server.ifran_tools(tools, allow_commands=True)]
     assert [tool.name for tool in listed] == expected
-    assert len(listed) == 13
+    assert len(listed) == 14
     assert all(tool.title and tool.description and tool.output_schema for tool in listed)
     remove = next(tool for tool in listed if tool.name == "ifran_remove")
     assert remove.annotations.destructive_hint is True
@@ -581,3 +585,28 @@ def test_the_files_default_to_one_folder_and_options_name_others(monkeypatch, tm
         (folder / "metamodel.yaml", folder / "deployment_model.yaml"),
         (folder / "metamodel.yaml", str(tmp_path / "other.yaml")),
     ]
+
+
+async def test_logs_keep_only_the_lines_that_contain_a_text(tools):
+    async with Client(build_server(tools)) as client:
+        found = await client.call_tool("ifran_get_logs", {"layer": "ran", "component": "gnb", "contains": "LINE 49"})
+    lines = ["line 49", *(f"line {i}" for i in range(490, 500))]  # case ignored
+    assert found.structured_content["containers"] == {"gnb": "\n".join(lines), "tcpdump": ""}
+
+
+async def test_run_command_runs_in_the_pods_of_installed_components(tools):
+    async with Client(build_server(tools, allow_commands=True)) as client:
+        unknown = await client.call_tool(
+            "ifran_run_command", {"target": "components", "names": ["gnb9"], "command": ["ls"]}
+        )
+        not_installed = await client.call_tool(
+            "ifran_run_command", {"target": "components", "names": ["amf"], "command": ["ls"]}
+        )
+        started = await client.call_tool(
+            "ifran_run_command", {"target": "components", "names": ["gnb"], "command": ["ping", "-c", "1", "11.1.1.1"]}
+        )
+        ended = await until_ended(client, started.structured_content["action"])
+    assert "Unknown components: ['gnb9']" in unknown.content[0].text
+    assert "Not installed: ['amf']" in not_installed.content[0].text  # the fixture's core is not installed
+    assert CALLS == [("run_command ran", ["ping", "-c", "1", "11.1.1.1"], ["gnb"], False)]
+    assert ended["output"] == {"gnb": "PING 11.1.1.1: 0% packet loss"}

@@ -185,7 +185,7 @@ class NadorBase:
         """An action's state, or what the tools changed (metrics, iperf3 tests, experiments), newest first.
 
         An action's state says whether it runs, is done or failed, how long it took, why it failed, what it reports.
-        To follow a running action, pass its handle and wait_seconds (such as 300) rather than calling again and again.
+        To follow a running action, pass its handle and wait_seconds (such as 100) rather than calling again and again.
         """
         if wait_seconds and action is None:
             raise ToolError("wait_seconds needs an action: the handle of the action to wait for")

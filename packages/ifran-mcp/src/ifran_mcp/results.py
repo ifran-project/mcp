@@ -1,6 +1,6 @@
 """What each MCP tool returns: these models are the tools' output schemas."""
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -15,6 +15,7 @@ class Node(BaseModel):
     provisioned: bool
     provisioner: str | None = Field(description="The provisioner that reserves and provisions it, if any")
     kubernetes: str = Field(description="Kubernetes state of the node, such as not_configured or in_cluster")
+    address: str | None = Field(default=None, description="Its address, once provisioned (such as an iperf3 peer)")
 
 
 class Component(BaseModel):
@@ -72,6 +73,9 @@ class PlannedNode(BaseModel):
     roles: list[str]
     provisioner: str | None = Field(description="None for a machine that already exists")
     flavor: str | None = Field(description="Its VM flavor, with a BI provisioner")
+    provisioning: dict[str, Any] | None = Field(
+        default=None, description="What its provisioner will use, defaults included (the saved model leaves them out)"
+    )
     can_run: list[str] = Field(description="The components that its roles let Kubernetes schedule on it")
 
 
