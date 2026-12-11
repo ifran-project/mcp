@@ -47,9 +47,7 @@ PAGE = 20  # items of a page of a list (actions, runs)
 
 # A page's cursor, as the previous page gave it (``next_cursor``).
 Cursor = Annotated[str | None, Field(description="next_cursor of the previous page; the first page when not given")]
-MAX_WAIT = (
-    110  # seconds <server>_get_actions may wait: clients such as Claude Code move calls past 120 s to the background
-)
+MAX_WAIT = 110  # seconds <server>_get_actions may wait: MCP clients move calls past 120 s to the background
 # How long <server>_get_actions waits for the action it is given to end, so an agent asks once rather than every second.
 WaitSeconds = Annotated[
     int, Field(ge=0, le=MAX_WAIT, description="With action: answer when it ends, or after these seconds")

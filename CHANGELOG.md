@@ -8,8 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
-- Both servers: `<server>_get_actions` waits at most 110 s (`wait_seconds`), and the guides say 100. Claude Code moves
-  calls past 120 s to the background, so a 300 s wait never answered.
+- Both servers: `<server>_get_actions` waits at most 110 s (`wait_seconds`), and the guides say 100. MCP clients
+  move calls past 120 s to the background, so a 300 s wait never answered.
 - `ifran-mcp`: the guide and the instructions say how to add a slice end to end, that `extra_path` is a parameter of
   every provisioner, how to change a deployed network, and to deploy layer by layer when NADOR monitors it (monitoring
   before the UEs), asking which metrics first. The `new_network` prompt asks about monitoring.
