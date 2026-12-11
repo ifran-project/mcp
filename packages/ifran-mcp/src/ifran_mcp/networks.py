@@ -12,6 +12,7 @@ at all (identities that must differ, OCUDU ZMQ's single UE per DU).
 """
 
 import ipaddress
+import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from typing import Any
@@ -19,7 +20,7 @@ from typing import Any
 import yaml
 from ifran.deployment import BaseManagement, CoreManagement, RANManagement, RICManagement, UEManagement
 from ifran.models.deployment import DeploymentModel
-from ifran.models.provisioning import ProvisionableUE, ProvisioningType
+from ifran.models.provisioning import ProvisionableUE
 from ifran.utils.provisioning import resolve_provisioner
 from ifran.utils.utils import ReferenceNotFoundError
 from metamodel_3gpp.models.metamodel import MetaModel
@@ -38,6 +39,7 @@ ROLE = {"core": "core", "ric": "ric", "ran": "ran", "ues": "ue"}  # the node rol
 N2 = (RANComponentType.GNB, RANComponentType.CU, RANComponentType.CU_CP)  # what connects to the AMF
 CELLS = (RANComponentType.GNB, RANComponentType.DU)
 MAX_PARSE_ERRORS = 20
+SECRET = re.compile(r"password|token|secret|passphrase|key", re.IGNORECASE)  # provisioner settings not shown
 
 
 def components(model: MetaModel | DeploymentModel, layer: str) -> dict[str, Any]:
@@ -54,7 +56,9 @@ def check_yaml(metamodel: str, deployment_model: str) -> tuple[NetworkCheck, Met
         return NetworkCheck(ok=False, problems=problems, warnings=[], summary=None), None, None
     assert isinstance(parsed_metamodel, MetaModel)
     assert isinstance(parsed_deployment, DeploymentModel)
-    return check(parsed_metamodel, parsed_deployment), parsed_metamodel, parsed_deployment
+    result = check(parsed_metamodel, parsed_deployment)
+    result.warnings += _unknown_params(parsed_deployment, yaml.safe_load(deployment_model) or {})
+    return result, parsed_metamodel, parsed_deployment
 
 
 def check(metamodel: MetaModel, deployment_model: DeploymentModel) -> NetworkCheck:
@@ -150,6 +154,7 @@ def _placement(metamodel: MetaModel, model: DeploymentModel) -> tuple[list[Plann
             roles=sorted(roles[name]),
             provisioner=node.provisioner,
             flavor=_flavor(model, name),
+            provisioning=_settings(model, name),
             can_run=can_run[name],
         )
         for name, node in model.nodes.items()
@@ -193,20 +198,62 @@ def _flavor(model: DeploymentModel, node: str) -> str | None:
     return getattr(params, "flavor", None) if params is not None else None
 
 
-def _provisioning_params(model: DeploymentModel, node: str) -> Any:
-    """A node's provisioner parameters, from the global ones, its provisioner's and its own, as IFRAN merges them."""
+def _merged_params(model: DeploymentModel, node: str) -> tuple[type[BaseModel], dict[str, Any]] | None:
+    """A node's provisioner parameter model, and its parameters merged as IFRAN merges them: the global ones, its
+    provisioner's, then its own; None for a machine that already exists.
+    """  # noqa: D205
     resource = model.nodes[node]
     provisioner = model.provisioners.get(resource.provisioner or "")
-    if provisioner is None or provisioner.type is not ProvisioningType.BI:
+    if provisioner is None:
+        return None
+    merged = (
+        model.params.provisioning
+        | provisioner.params.model_dump(mode="json", exclude_unset=True)
+        | resource.provisioning_params
+    )
+    return type(provisioner.params), merged
+
+
+def _provisioning_params(model: DeploymentModel, node: str) -> Any:
+    """A node's provisioner parameters, as IFRAN resolves them, defaults included."""
+    found = _merged_params(model, node)
+    if found is None:
         return None
     try:
-        return type(provisioner.params).model_validate(
-            model.params.provisioning
-            | provisioner.params.model_dump(mode="json", exclude_unset=True)
-            | resource.provisioning_params
-        )
+        return found[0].model_validate(found[1])
     except ValidationError:
         return None  # reported by _own_checks
+
+
+def _settings(model: DeploymentModel, node: str) -> dict[str, Any] | None:
+    """What a node's provisioner will use, defaults included (IFRAN's saved model leaves defaults out)."""
+    params = _provisioning_params(model, node)
+    if params is None:
+        return None
+    return {
+        key: "<hidden>" if SECRET.search(key) and value is not None else value
+        for key, value in params.model_dump(mode="json").items()
+    }
+
+
+def _unknown_params(model: DeploymentModel, raw: dict[str, Any]) -> list[str]:
+    """Provisioner parameters, as written, that IFRAN does not know: it drops or ignores them without a word."""
+    written: dict[str | None, set[str]] = defaultdict(set)  # by provisioner
+    for name, provisioner in (raw.get("provisioners") or {}).items():
+        written[name] |= set((provisioner or {}).get("params") or {})
+    for node in (raw.get("nodes") or {}).values():
+        written[(node or {}).get("provisioner")] |= set((node or {}).get("provisioning_params") or {})
+    shared = set(((raw.get("params") or {}).get("provisioning")) or {})
+    warnings, every = [], set()
+    for name, provisioner in model.provisioners.items():
+        known = type(provisioner.params).model_fields
+        every |= set(known)
+        unknown = sorted(written[name] - set(known))
+        if unknown:
+            warnings.append(f"provisioner {name}: IFRAN ignores the parameters {unknown}; it reads {', '.join(known)}")
+    if shared - every:
+        warnings.append(f"params.provisioning: no provisioner reads {sorted(shared - every)}")
+    return warnings
 
 
 def _own_checks(metamodel: MetaModel, model: DeploymentModel, nodes: list[PlannedNode]) -> tuple[list[str], list[str]]:
@@ -237,7 +284,108 @@ def _own_checks(metamodel: MetaModel, model: DeploymentModel, nodes: list[Planne
     zmq_problems, zmq_warnings = _ocudu_zmq(metamodel, model, nodes)
     problems += zmq_problems
     warnings += zmq_warnings + _unused_ric(metamodel)
+    warnings += _unserved_slices(metamodel, model) + _overlapping_dnns(metamodel) + _shared_guamis(metamodel)
     return problems, warnings
+
+
+def _served(config: Any, only: tuple[str, ...] = ()) -> dict[str, set[str]]:
+    """The slices a component's config lists, by field (``plmnList.snssaiList``...), restricted slices left out.
+
+    A field repeated in a list (one entry per PLMN or tracking area) serves the slices of any of its entries. With
+    ``only``, just the fields under these top-level keys.
+    """
+    served: dict[str, set[str]] = defaultdict(set)
+
+    def walk(value: Any, path: str) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key == "restrictedSnssaiList" or (not path and only and key not in only):
+                    continue
+                field = f"{path}.{key}" if path else key
+                if key == "snssaiList" and isinstance(item, list):
+                    served[field].update(item)
+                elif key == "snssai" and isinstance(item, str):
+                    served[field].add(item)
+                else:
+                    walk(item, field)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item, path)
+
+    walk(config.model_dump(mode="json"), "")
+    return served
+
+
+def _unserved_slices(metamodel: MetaModel, model: DeploymentModel) -> list[str]:
+    """Each UE slice that a component on its path does not list: the UE is then rejected when it registers.
+
+    Every slice list of IFRAN's models defaults to ["internet"], so a new slice must be added to the gNB (and the
+    CU-CP of a DU), every AMF, an SMF and one of its UPFs, and the NSSF fields the core reads.
+    """
+    core = components(metamodel, "core")
+    ran = metamodel.ran.components
+    by_type: dict[str, dict[str, Any]] = defaultdict(dict)
+    for name, component in core.items():
+        by_type[str(component.type)][name] = component.config
+    # Open5GS's NSSF reads nsiInfoList only; OAI's and free5GC's also read taInfoList and amfInfoList.
+    nssf_fields = ("nsiInfoList",) if str(model.core.implementation) == "open5gs" else ()
+    warnings = []
+    for ue_name, ue in metamodel.ues.items():
+        cells = list(ue.config.gnbs)
+        cells += [str(cu) for c in cells if c in ran and (cu := getattr(ran[c].config, "cu_cp", None))]
+        for slice_name in dict.fromkeys(s.snssai for s in ue.config.subscriptions):
+            gaps = [
+                f"{name} ({field})"
+                for name, config in [*((c, ran[c].config) for c in cells if c in ran), *by_type["amf"].items()]
+                for field, names in _served(config).items()
+                if slice_name not in names
+            ]
+            gaps += [
+                f"{name} ({field})"
+                for name, config in by_type["nssf"].items()
+                for field, names in _served(config, nssf_fields).items()
+                if slice_name not in names
+            ]
+            smfs = {name: config for name, config in by_type["smf"].items() if slice_name in config.snssaiList}
+            if not smfs:
+                gaps.append(f"every SMF ({', '.join(by_type['smf'])}: snssaiList)")
+            elif not any(
+                slice_name in core[upf].config.snssaiList for c in smfs.values() for upf in c.upfs if upf in core
+            ):
+                gaps.append(f"the UPFs of {', '.join(smfs)} (snssaiList)")
+            if gaps:
+                warnings.append(
+                    f"UE {ue_name} subscribes to slice {slice_name!r}, which these do not serve, so it cannot "
+                    f"register or get a session: {', '.join(gaps)}. Every slice list defaults to [internet]: add "
+                    f"{slice_name} to each"
+                )
+    return warnings
+
+
+def _overlapping_dnns(metamodel: MetaModel) -> list[str]:
+    """DNNs whose UE address pools overlap: every DNN's ipv4Network defaults to 11.1.1.0/24."""
+    pools = [(f"{s}/{d}", dnn.ipv4Network) for s, sl in metamodel.slices.items() for d, dnn in sl.dnns.items()]
+    return [
+        f"DNNs {a} and {b} share UE addresses ({net_a}, {net_b}): give each its own ipv4Network, such as 11.1.2.0/24"
+        for i, (a, net_a) in enumerate(pools)
+        for b, net_b in pools[i + 1 :]
+        if net_a.overlaps(net_b)
+    ]
+
+
+def _shared_guamis(metamodel: MetaModel) -> list[str]:
+    """AMFs with the same identity (GUAMI): each AMF gets IFRAN's default one unless guamiList says otherwise."""
+    guamis: dict[tuple[Any, ...], list[str]] = defaultdict(list)
+    for name, component in components(metamodel, "core").items():
+        for guami in getattr(component.config, "guamiList", None) or []:
+            key = (str(guami.plmnId.plmnId), guami.amfRegionId, guami.amfSetId, guami.amfPointer)
+            guamis[key].append(name)
+    return [
+        f"AMFs {', '.join(names)} share the GUAMI (region {key[1]}, set {key[2]}, pointer {key[3]}): give each its own "
+        "config.guamiList"
+        for key, names in guamis.items()
+        if len(names) > 1
+    ]
 
 
 SLOT_SYMBOLS = 14  # OFDM symbols in a slot (normal cyclic prefix)
@@ -416,3 +564,28 @@ def _error(exc: BaseException) -> str:
             f"{'.'.join(str(part) for part in e['loc']) or '(top)'}: {e['msg']}" for e in exc.errors(include_url=False)
         )
     return str(exc) or type(exc).__name__
+
+
+def blocked_changes(old: MetaModel, new: MetaModel, model: DeploymentModel) -> dict[str, list[str]]:
+    """What a new metamodel would change in installed components, by layer: IFRAN cannot update an installed
+    component, so its layer must be removed first. New components, and changes to components not installed, are free.
+    """  # noqa: D205
+    installed: dict[str, set[str]] = {
+        layer: {name for name, entry in components(model, layer).items() if entry.is_installed} for layer in HELM_LAYERS
+    }
+    installed["ues"] = {name for name, ue in model.ues.items() if getattr(ue, "is_installed", False)}
+    blocked: dict[str, list[str]] = defaultdict(list)
+    for layer in (*HELM_LAYERS, "ues"):
+        before = old.ues if layer == "ues" else components(old, layer)
+        after = new.ues if layer == "ues" else components(new, layer)
+        for name in sorted(installed[layer]):
+            if name not in after:
+                blocked[layer].append(f"{name} would be removed")
+            elif name in before and before[name] != after[name]:
+                blocked[layer].append(f"{name} would change")
+    for part, layers in (("slices", ("core", "ran", "ues")), ("rus", ("ran", "ues"))):
+        if getattr(old, part) != getattr(new, part):
+            for layer in layers:
+                if installed[layer]:
+                    blocked[layer].append(f"{part} change, and {layer} runs with the current ones")
+    return dict(blocked)

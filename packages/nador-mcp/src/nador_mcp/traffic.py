@@ -11,7 +11,7 @@ from nador_mcp import results
 from nador_mcp.base import Experiment, NadorBase
 
 MAX_TRAFFIC_UES = 50  # UEs in one nador_run_traffic call
-MAX_INLINE_TRAFFIC_SECONDS = 120  # longer batches of iperf3 tests run in the background
+MAX_INLINE_TRAFFIC_SECONDS = 60  # longer batches run in the background: with setup, a call must end within 120 s
 
 
 class TrafficTools(NadorBase):
@@ -39,8 +39,8 @@ class TrafficTools(NadorBase):
 
         Each test runs alone, so it measures the most the network gives that UE in that direction. iperf3 is
         installed and the UEs' tunnel addresses found the first time, then reused until IFRAN's network changes. Tests
-        lasting at most 120 s in all run now and the answer has their throughput; longer, they run in the background
-        and the answer has an action handle: nador_get_actions(action=..., wait_seconds=300) gives each test's
+        lasting at most 60 s in all run now and the answer has their throughput; longer, they run in the background
+        and the answer has an action handle: nador_get_actions(action=..., wait_seconds=100) gives each test's
         throughput when they end. In an experiment, each test is its own section, holding its traffic only: a section
         nador_mark_section opened and left open is ended first, before the iperf3 setup, so sections never overlap
         (mark a new one after the tests if the experiment goes on).

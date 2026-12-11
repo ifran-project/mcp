@@ -33,6 +33,7 @@ WRITE_TOOLS = {
     f"nador_{name}"
     for name in (
         "deploy_monitoring",
+        "remove_monitoring",
         "set_metric",
         "remove_metric",
         "start_experiment",
@@ -88,7 +89,7 @@ async def test_every_tool_declares_its_title_inputs_and_outputs_in_a_fixed_order
         tools = (await client.list_tools()).tools
     expected = [f"nador_{t.function.__name__}" for t in mcp_server.nador_tools(NadorTools(manager(profile())))]
     assert [tool.name for tool in tools] == expected
-    assert len(tools) == 24
+    assert len(tools) == 25
     assert all(tool.title and tool.description and tool.output_schema for tool in tools)
     minutes = next(tool for tool in tools if tool.name == "nador_query_metric").input_schema["properties"]["minutes"]
     assert (minutes["minimum"], minutes["maximum"]) == (1, 60)  # the model sees the limits before calling
@@ -125,7 +126,7 @@ async def test_the_network_resource_has_no_credentials():
         "node": "node1",
         "installed": False,
     }
-    assert network["nodes"] == ["node1"]
+    assert network["nodes"] == {"node1": None}
     text = json.dumps(network)
     assert "ssh" not in text
     assert "token" not in text
@@ -842,17 +843,18 @@ async def test_a_long_batch_runs_in_the_background_and_holds_the_experiment(tmp_
 # What the RAN needs, through IFRAN
 
 
-async def test_settings_only_you_can_fix_are_problems_not_values(tmp_path):
+async def test_a_deployed_ran_gets_the_steps_to_deploy_it_again_with_the_settings(tmp_path):
     net = network(ran="ocudu")
     gnb = net.deployment_model.ran.components["gnb"]
     gnb.is_installed, gnb.network_info = True, "10.244.0.9"  # deployed without the settings
     server = build_server(NadorTools(manager(profile(), net), runs=tmp_path))
     refused = await error(server, "set_metric", metric="ran_kpis", options=options("ran_kpis"))
-    assert "ran_kpis needs what only you can fix in the RAN" in refused
-    assert "configure RAN KPIs before deploying the RAN" in refused
-    needed = await call(server, "get_ran_settings", metric="ran_kpis", options=options("ran_kpis"))
-    assert (needed["satisfied"], needed["ifran_configure"]) == (False, None)
-    assert any("configure RAN KPIs before deploying the RAN" in problem for problem in needed["problems"])
+    assert "ran_kpis needs settings in the RAN first: ifran_remove(layer='ues'), ifran_remove(layer='ran')" in refused
+    needed = await call(server, "get_ran_settings", metric="ran_kpis")  # true: the options' defaults
+    assert (needed["satisfied"], needed["problems"]) == (False, [])
+    assert needed["steps"].endswith("then nador_set_metric('ran_kpis'), then ifran_deploy(layer='ues')")
+    assert needed["ifran_configure"]["layer"] == "ran"
+    assert gnb.is_installed  # IFRAN's model is left as it is
 
 
 async def test_without_ifran_s_file_nador_runs_alone_on_its_saved_model(tmp_path):
@@ -986,7 +988,7 @@ async def test_an_unknown_run_or_window_is_a_tool_error_that_says_what_exists(tm
     assert "Unknown run" in unknown.content[0].text
     assert window.is_error
     assert "['baseline', 'traffic']" in window.content[0].text
-    assert [p.name for p in prompts] == ["analyze_run"]
+    assert [p.name for p in prompts] == ["new_monitoring", "analyze_run"]
     assert "do not assume a baseline" in prompt.messages[0].content.text
 
 
@@ -1103,3 +1105,70 @@ async def test_the_monitoring_is_deployed_saved_and_then_changed_by_metric(ansib
     assert "deployed already" in await error(server, "deploy_monitoring", profile=yaml.safe_dump(profile()))
     await ended(server, await call(server, "remove_metric", metric="rtt"))
     assert not restarted().metrics.available("rtt")  # the file follows each change
+
+
+async def test_a_profile_with_every_metric_off_deploys_the_base_only(ansible, tmp_path):
+    server = build_server(undeployed(tmp_path, **ifran_files(tmp_path)))
+    deployed = await ended(server, await call(server, "deploy_monitoring", profile=yaml.safe_dump(profile())))
+    assert deployed["state"] == "done", deployed["error"]
+    assert deployed["output"]["metrics"] == ""
+    assert "monitoring-controller" not in ansible.releases("install")
+
+
+async def test_options_left_out_take_their_defaults_and_wrong_ones_are_refused_before_anything_starts(
+    ansible, tmp_path
+):
+    net = network()
+    net.deployment_model.nodes["node1"].ssh_info.hostname = "192.0.2.7"
+    tools = NadorTools(manager(profile(), net), runs=tmp_path)
+    await tools.monitoring.deploy(quiet=True)
+    server = build_server(tools)
+    refused = await error(server, "set_metric", metric="upf_transit", options={"peer": "node1"})
+    assert "Invalid options for upf_transit" in refused  # test_port has no default
+    assert not (await call(server, "get_actions"))["actions"]  # refused in the call: no action started
+    started = await call(server, "set_metric", metric="upf_transit", options={"peer": "node1", "test_port": 5201})
+    assert (await ended(server, started))["state"] == "done"
+    transit = tools.monitoring.deployment_model.monitoring.metrics.upf_transit
+    assert (str(transit.peer), transit.on_demand) == ("192.0.2.7", False)  # the node's address, the default
+    await ended(server, await call(server, "set_metric", metric="rtt", options={"at": ["upf"]}))
+    assert tools.monitoring.deployment_model.monitoring.metrics.rtt.packet_pairing is False
+
+
+async def test_traffic_needs_no_monitoring(tmp_path, monkeypatch):
+    monkeypatch.setattr(traffic_tools, "Iperf", FakeIperf)
+    monkeypatch.setattr(traffic_tools, "UEManagement", UEManagement)
+    server = build_server(undeployed(tmp_path, **ifran_files(tmp_path)))
+    (test,) = (await call(server, "run_traffic", clients=["ue1"], directions=["downlink"], seconds=5, **TEST))["tests"]
+    assert test["received_mbps"] == 98.77
+
+
+async def test_the_monitoring_is_removed_and_its_model_kept_aside(ansible, tmp_path, http, monkeypatch):
+    http.routes["/api/v1/query_range"] = lambda q: matrix()
+    monkeypatch.setattr(collectors, "prometheus_connection", through(http.url))
+    run_options = {"collect_setup": False, "collect_ue_context": False}
+    tools = undeployed(tmp_path, **ifran_files(tmp_path), run_options=run_options)
+    server = build_server(tools)
+    await ended(server, await call(server, "deploy_monitoring", profile=yaml.safe_dump(profile())))
+    experiment = (await call(server, "start_experiment", name="idle"))["experiment"]
+    assert "nador_finish_experiment first" in await error(server, "remove_monitoring")
+    await call(server, "finish_experiment", experiment=experiment)
+    removed = await ended(server, await call(server, "remove_monitoring"))
+    assert removed["state"] == "done", removed["error"]
+    assert removed["output"]["previous"].startswith(str(tmp_path / "monitoring_model."))
+    assert not (tmp_path / "monitoring_model.yaml").exists()
+    assert "nador_deploy_monitoring" in await error(server, "get_monitoring")
+    assert "nothing to remove" in await error(server, "remove_monitoring")
+
+
+async def test_the_monitoring_is_forgotten_when_ifran_s_cluster_is_gone(ansible, tmp_path):
+    files = ifran_files(tmp_path)
+    model = yaml.safe_load(files["ifran_model_file"].read_text())
+    model["nodes"]["node1"]["k8s_status"] = "in_cluster"
+    files["ifran_model_file"].write_text(yaml.safe_dump(model))
+    server = build_server(undeployed(tmp_path, **files))
+    await ended(server, await call(server, "deploy_monitoring", profile=yaml.safe_dump(profile())))
+    assert (await call(server, "get_monitoring"))["profile"] == []
+    model["nodes"]["node1"]["k8s_status"] = "not_configured"  # ifran_remove(layer='k8s')
+    files["ifran_model_file"].write_text(yaml.safe_dump(model))
+    assert "no Kubernetes cluster any more" in await error(server, "get_monitoring")
+    assert not (tmp_path / "monitoring_model.yaml").exists()
