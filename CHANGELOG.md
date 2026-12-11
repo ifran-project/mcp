@@ -50,9 +50,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   serve (every slice list defaults to `[internet]`), about DNNs whose address pools overlap, and about AMFs that share
   a GUAMI. Its summary shows each node's provisioner settings, defaults included, and it warns about provisioner
   parameters IFRAN ignores.
-- `ifran-mcp`: `ifran_run_command` also runs in the pods of installed components (`target: components`), such as a
-  ping from a containerized UE; `ifran_get_logs` keeps the lines that contain a text (`contains`); `ifran_get_status`
-  gives each node's address.
+- `ifran-mcp`: `ifran_run_command` runs on every UE, as IFRAN does: a COTS UE over SSH, a containerized one in its
+  pod (a ping from the UE); and in the pods of core, RIC and RAN components (`target: components`).
+  `ifran_get_logs` keeps the lines that contain a text (`contains`); `ifran_get_status` gives each node's address.
 - Both servers: their files default to one folder, `~/.ifran-mcp`, made on first start (IFRAN's metamodel and
   deployment model, NADOR's monitoring model and runs), so a client needs only `ifran-mcp` and `nador-mcp` as
   commands. `IFRAN_MCP_FILES` moves the folder; the options still name single files.

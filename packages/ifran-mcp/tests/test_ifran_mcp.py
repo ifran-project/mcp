@@ -245,9 +245,6 @@ async def test_run_command_runs_as_an_action_and_keeps_the_end_of_the_output(too
             "ifran_run_command", {"target": "nodes", "names": ["node9"], "command": ["ls"]}
         )
         empty = await client.call_tool("ifran_run_command", {"target": "nodes", "names": ["node1"], "command": []})
-        containerized = await client.call_tool(
-            "ifran_run_command", {"target": "ues", "names": ["sim_ue"], "command": ["ls"]}
-        )
         started = await client.call_tool(
             "ifran_run_command",
             {"target": "nodes", "names": ["node1", "node2"], "command": ["ip", "addr"], "sudo": True},
@@ -256,7 +253,6 @@ async def test_run_command_runs_as_an_action_and_keeps_the_end_of_the_output(too
     assert unknown.is_error
     assert "Unknown nodes: ['node9']" in unknown.content[0].text
     assert empty.is_error
-    assert containerized.is_error
     assert CALLS == [
         (
             "run_command",
@@ -594,7 +590,15 @@ async def test_logs_keep_only_the_lines_that_contain_a_text(tools):
     assert found.structured_content["containers"] == {"gnb": "\n".join(lines), "tcpdump": ""}
 
 
-async def test_run_command_runs_in_the_pods_of_installed_components(tools):
+class FakeUEs(BaseManagement):
+    async def run_command(self, command, components, flatten, **kwargs):
+        CALLS.append(("run_command ues", command, components, flatten))
+        return dict.fromkeys(components, "5 packets transmitted, 5 received")
+
+
+async def test_run_command_runs_in_the_pods_of_installed_components_and_ues(tools, monkeypatch):
+    monkeypatch.setitem(mcp_tools.MANAGERS, "ues", FakeUEs)
+    ping = ["ping", "-c", "5", "-I", "oaitun_ue1", "11.1.1.1"]
     async with Client(build_server(tools, allow_commands=True)) as client:
         unknown = await client.call_tool(
             "ifran_run_command", {"target": "components", "names": ["gnb9"], "command": ["ls"]}
@@ -603,10 +607,14 @@ async def test_run_command_runs_in_the_pods_of_installed_components(tools):
             "ifran_run_command", {"target": "components", "names": ["amf"], "command": ["ls"]}
         )
         started = await client.call_tool(
-            "ifran_run_command", {"target": "components", "names": ["gnb"], "command": ["ping", "-c", "1", "11.1.1.1"]}
+            "ifran_run_command", {"target": "components", "names": ["gnb"], "command": ping}
         )
-        ended = await until_ended(client, started.structured_content["action"])
+        in_gnb = await until_ended(client, started.structured_content["action"])
+        started = await client.call_tool("ifran_run_command", {"target": "ues", "names": ["sim_ue"], "command": ping})
+        in_ue = await until_ended(client, started.structured_content["action"])
     assert "Unknown components: ['gnb9']" in unknown.content[0].text
     assert "Not installed: ['amf']" in not_installed.content[0].text  # the fixture's core is not installed
-    assert CALLS == [("run_command ran", ["ping", "-c", "1", "11.1.1.1"], ["gnb"], False)]
-    assert ended["output"] == {"gnb": "PING 11.1.1.1: 0% packet loss"}
+    calls = [("run_command ran", ping, ["gnb"], False), ("run_command ues", ping, ["sim_ue"], False)]
+    assert calls == CALLS
+    assert in_gnb["output"] == {"gnb": "PING 11.1.1.1: 0% packet loss"}
+    assert in_ue["output"] == {"sim_ue": "5 packets transmitted, 5 received"}  # a containerized UE: in its pod

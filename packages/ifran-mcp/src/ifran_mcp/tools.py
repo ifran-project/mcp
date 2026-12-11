@@ -7,6 +7,7 @@ checks it with ``check_network`` and makes it the server's with ``new_network`` 
 """
 
 import re
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from importlib.resources import files
@@ -464,58 +465,61 @@ class IfranTools:
         target: Annotated[
             Literal["nodes", "ues", "rus", "components"],
             Field(
-                description="Nodes, COTS UEs or RUs (over SSH), or installed components and containerized UEs (in "
-                "their pod, such as a UE's ping)"
+                description="Nodes or RUs (over SSH); UEs: COTS ones over SSH, containerized ones in their pod (a "
+                "ping from the UE); components: installed core, RIC or RAN components, in their pod"
             ),
         ],
-        names: Annotated[list[str], Field(min_length=1, description="The machines or components to run it on")],
+        names: Annotated[list[str], Field(min_length=1, description="The machines, UEs or components to run it on")],
         command: Annotated[
             list[str], Field(min_length=1, description='The program and its arguments, such as ["ip", "addr"]')
         ],
-        sudo: Annotated[bool, Field(description="Run it as root (machines only)")] = False,
+        sudo: Annotated[bool, Field(description="Run it as root (over SSH only)")] = False,
     ) -> Action:
-        """Run a command on machines over SSH, or in the pods of components, not through a shell.
+        """Run a command on machines over SSH, or in the pods of UEs and components, not through a shell.
 
+        As IFRAN's run_node_command, run_ue_command, run_ru_command (SSH) and each layer's run_command (pods).
         ifran_get_actions gives what each printed. A command can change anything there: this tool is only served
         with --allow-commands.
         """
-        if target == "components":
-            return self._run_in_pods(names, command)
         model = self.deployment_model
-        machines: dict[str, Any] = {"nodes": model.nodes, "ues": model.ues, "rus": model.rus}[target]
-        known = [name for name, machine in machines.items() if target != "ues" or isinstance(machine, ProvisionableUE)]
-        _check_names(names, known, {"nodes": "node", "ues": "COTS UE", "rus": "RU"}[target])
-
-        async def run(manager: ProvisioningManagement) -> dict[str, str]:
-            output = await manager.run_command(
-                command=command, resources=names, become=sudo, quiet=True, retries=1, flatten=False
-            )
-            by_machine = cast("dict[str, str]", output)  # flatten=False: what each machine printed
-            return {name: text[-MAX_OUTPUT:] for name, text in by_machine.items()}
-
-        arguments = {"target": target, "names": names, "command": command, "sudo": sudo}
-        return self._start("run_command", arguments, ProvisioningManagement, run)
-
-    def _run_in_pods(self, names: list[str], command: list[str]) -> Action:
-        """Run a command in the pods of installed components, with each layer's manager."""
-        layers: tuple[HelmLayer, ...] = ("core", "ric", "ran", "ues")
-        layer_of: dict[str, HelmLayer] = {name: layer for layer in layers for name in self._deployed(layer)}
-        _check_names(names, list(layer_of), "component")
-        not_installed = sorted(name for name in names if not self._deployed(layer_of[name])[name].is_installed)
+        over_ssh: list[str] = []
+        in_pods: dict[HelmLayer, list[str]] = defaultdict(list)
+        if target in ("nodes", "rus"):
+            machines = model.nodes if target == "nodes" else model.rus
+            _check_names(names, list(machines), "node" if target == "nodes" else "RU")
+            over_ssh = names
+        elif target == "ues":
+            _check_names(names, list(model.ues), "UE")
+            over_ssh = [name for name in names if isinstance(model.ues[name], ProvisionableUE)]
+            in_pods["ues"] = [name for name in names if name not in over_ssh]
+        else:
+            layers: tuple[HelmLayer, ...] = ("core", "ric", "ran")
+            layer_of: dict[str, HelmLayer] = {name: layer for layer in layers for name in self._deployed(layer)}
+            _check_names(names, list(layer_of), "component")
+            for name in names:
+                in_pods[layer_of[name]].append(name)
+        not_installed = sorted(
+            n for layer, ns in in_pods.items() for n in ns if not self._deployed(layer)[n].is_installed
+        )
         if not_installed:
             raise ToolError(f"Not installed: {not_installed}; ifran_get_status gives the state of each")
 
         async def run(carrier: BaseManagement) -> dict[str, str]:
-            printed: dict[str, str] = {}
-            for layer in dict.fromkeys(layer_of[name] for name in names):
-                manager: Any = MANAGERS[layer](preceding=carrier)
-                output = await manager.run_command(
-                    command=command, components=[n for n in names if layer_of[n] == layer], flatten=False, quiet=True
+            printed: dict[str, Any] = {}
+            if over_ssh:
+                output = await ProvisioningManagement(preceding=carrier).run_command(
+                    command=command, resources=over_ssh, become=sudo, quiet=True, retries=1, flatten=False
                 )
-                printed |= {name: str(text)[-MAX_OUTPUT:] for name, text in cast("dict[str, Any]", output).items()}
-            return printed
+                printed |= cast("dict[str, str]", output)  # flatten=False: what each machine printed
+            for layer, components in in_pods.items():
+                if components:
+                    manager: Any = MANAGERS[layer](preceding=carrier)
+                    printed |= await manager.run_command(
+                        command=command, components=components, flatten=False, quiet=True
+                    )
+            return {name: str(text)[-MAX_OUTPUT:] for name, text in printed.items()}
 
-        arguments = {"target": "components", "names": names, "command": command}
+        arguments = {"target": target, "names": names, "command": command, "sudo": sudo}
         return self._start("run_command", arguments, BaseManagement, run)
 
     # Helpers.
