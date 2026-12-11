@@ -7,12 +7,14 @@ checks it with ``check_network`` and makes it the server's with ``new_network`` 
 """
 
 import re
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar, cast
 
+import yaml
 from ifran.deployment import (
     BaseManagement,
     CoreManagement,
@@ -87,6 +89,7 @@ class IfranTools:
         self.deployment_model_file = Path(deployment_model_file)
         self.metamodel_file = Path(metamodel_file or self.deployment_model_file.with_name("metamodel.yaml"))
         self.actions = ActionRunner("ifran", self.deployment_model_file.with_name("ifran_actions.jsonl"))
+        self._read: tuple[int, int] | None = None  # the files' mtimes when last read or written by this server
 
     @classmethod
     def from_files(cls, metamodel_file: str | Path, deployment_model_file: str | Path) -> "IfranTools":
@@ -97,16 +100,19 @@ class IfranTools:
         if not all(exists):
             missing = metamodel_file if not exists[0] else deployment_model_file
             raise FileNotFoundError(f"{missing} does not exist: give both files, or neither for no network yet")
-        return cls(
+        tools = cls(
             MetaModel.from_yaml_file(str(metamodel_file)),
             DeploymentModel.from_yaml_file(str(deployment_model_file)),
             deployment_model_file,
             metamodel_file,
         )
+        tools._read = tools._mtimes()
+        return tools
 
     @property
     def metamodel(self) -> MetaModel:
         """The network's metamodel; with no network yet, the agent is told how to write one."""
+        self._reread()
         if self._metamodel is None:
             raise ToolError(NO_NETWORK)
         return self._metamodel
@@ -114,6 +120,7 @@ class IfranTools:
     @property
     def deployment_model(self) -> DeploymentModel:
         """The network's deployment model, as the last action left it."""
+        self._reread()
         if self._deployment_model is None:
             raise ToolError(NO_NETWORK)
         return self._deployment_model
@@ -126,6 +133,7 @@ class IfranTools:
 
     def deployment(self) -> dict[str, Any]:
         """The merged metamodel and deployment model, with credentials hidden."""
+        self._reread()
         if self._metamodel is None:
             return {"network": None, "next": NO_NETWORK}
         merged = self._manager(BaseManagement).output_merged()
@@ -150,6 +158,7 @@ class IfranTools:
                 provisioned=node.is_provisioned,
                 provisioner=node.provisioner,
                 kubernetes=str(node.k8s_status),
+                address=node.ssh_info.hostname if node.ssh_info else None,
             )
             for name, node in model.nodes.items()
         ]
@@ -179,8 +188,10 @@ class IfranTools:
         self,
         layer: Annotated[HelmLayer, Field(description="The layer of the component")],
         component: Annotated[str, Field(description="The component's name, as ifran_get_status gives it")],
+        *,
         lines: Annotated[int, Field(ge=1, le=1000, description="Lines per container in a page")] = 100,
         since_minutes: Annotated[int, Field(ge=1, le=1440, description="Only lines from the last minutes")] = 60,
+        contains: Annotated[str, Field(description="Only the lines that contain this text, case ignored")] = "",
         cursor: Cursor = None,
     ) -> Logs:
         """The last log lines of one installed component, for each of its containers; next_cursor gives older ones.
@@ -202,7 +213,7 @@ class IfranTools:
         skipped = page_start(cursor)  # lines already read, from the end
         page, longest = {}, 0
         for container, log in containers.items():
-            every = log_lines(log)
+            every = [line for line in log_lines(log) if contains.lower() in line.lower()]
             longest = max(longest, len(every))
             page[container] = "\n".join(every[max(0, len(every) - skipped - lines) : max(0, len(every) - skipped)])
         return Logs(
@@ -221,7 +232,7 @@ class IfranTools:
     ) -> ActionList:
         """An action's state (running, done or failed, how long it took, why it failed), or all actions, newest first.
 
-        Actions take minutes: call it with the action's handle and wait_seconds (such as 300) until it is done or
+        Actions take minutes: call it with the action's handle and wait_seconds (such as 100) until it is done or
         failed, rather than calling it again and again.
         """
         if wait_seconds and action is None:
@@ -270,9 +281,7 @@ class IfranTools:
             kept = _keep_previous([self.metamodel_file, self.deployment_model_file])
             # As a notebook's first manager does: every component of the metamodel gets its deployment entry.
             base = BaseManagement(metamodel=parsed_metamodel, deployment_model=parsed_deployment)
-            write_atomically(self.metamodel_file, base.metamodel.to_yaml())
-            write_atomically(self.deployment_model_file, base.deployment_model.to_yaml())
-            self._metamodel, self._deployment_model = base.metamodel, base.deployment_model
+            self._save(base.metamodel, base.deployment_model)
             output = {"metamodel": str(self.metamodel_file), "deployment_model": str(self.deployment_model_file)}
             if kept:
                 output["previous"] = ", ".join(kept)
@@ -281,6 +290,37 @@ class IfranTools:
             return output
 
         return await self.actions.run("new_network", {}, work)
+
+    async def update_network(self, metamodel: MetamodelYAML) -> Action:
+        """Change the network's metamodel, keeping its machines, its cluster and what is installed.
+
+        New components, and changes to components not installed, are accepted: ifran_deploy then installs only what is
+        not installed yet, such as a new UE, gNB or SMF in a layer that runs. An installed component cannot change
+        (nor slices or RUs it uses): the answer says which layers to remove first. The metamodel is checked as
+        ifran_check_network does, against the current deployment model; the previous file is kept with the time.
+        """
+        if self.actions.running():
+            raise ToolError("An action is running: wait for it to end (ifran_get_actions) before changing the network")
+        current = self.deployment_model
+        result, parsed, _ = networks.check_yaml(metamodel, current.to_yaml())
+        if not result.ok or parsed is None:
+            raise ToolError("ifran_check_network finds problems: " + "; ".join(result.problems))
+        blocked = networks.blocked_changes(self.metamodel, parsed, current)
+        if blocked:
+            reasons = "; ".join(reason for reasons in blocked.values() for reason in reasons)
+            removes = ", then ".join(f"ifran_remove(layer={layer!r})" for layer in reversed(LAYERS) if layer in blocked)
+            raise ToolError(f"Installed components would change ({reasons}): {removes} first")
+
+        async def work() -> dict[str, str]:
+            kept = _keep_previous([self.metamodel_file, self.deployment_model_file])
+            base = BaseManagement(metamodel=parsed, deployment_model=current)
+            self._save(base.metamodel, base.deployment_model)
+            output = {"metamodel": str(self.metamodel_file), "previous": ", ".join(kept)}
+            if result.warnings:
+                output["warnings"] = "; ".join(result.warnings)
+            return output
+
+        return await self.actions.run("update_network", {}, work)
 
     async def deploy(
         self, layer: Annotated[Layer, Field(description="network for every layer not deployed yet, in order")]
@@ -422,33 +462,94 @@ class IfranTools:
 
     async def run_command(
         self,
-        target: Annotated[Literal["nodes", "ues", "rus"], Field(description="Nodes, COTS UEs or RUs")],
-        names: Annotated[list[str], Field(min_length=1, description="The machines to run it on")],
+        target: Annotated[
+            Literal["nodes", "ues", "rus", "components"],
+            Field(
+                description="Nodes or RUs (over SSH); UEs: COTS ones over SSH, containerized ones in their pod (a "
+                "ping from the UE); components: installed core, RIC or RAN components, in their pod"
+            ),
+        ],
+        names: Annotated[list[str], Field(min_length=1, description="The machines, UEs or components to run it on")],
         command: Annotated[
             list[str], Field(min_length=1, description='The program and its arguments, such as ["ip", "addr"]')
         ],
-        sudo: Annotated[bool, Field(description="Run it as root")] = False,
+        sudo: Annotated[bool, Field(description="Run it as root (over SSH only)")] = False,
     ) -> Action:
-        """Run a command on nodes, COTS UEs or RUs over SSH, not through a shell; ifran_get_actions gives its output.
+        """Run a command on machines over SSH, or in the pods of UEs and components, not through a shell.
 
-        A command can change anything on these machines: this tool is only served with --allow-commands.
+        As IFRAN's run_node_command, run_ue_command, run_ru_command (SSH) and each layer's run_command (pods).
+        ifran_get_actions gives what each printed. A command can change anything there: this tool is only served
+        with --allow-commands.
         """
         model = self.deployment_model
-        machines: dict[str, Any] = {"nodes": model.nodes, "ues": model.ues, "rus": model.rus}[target]
-        known = [name for name, machine in machines.items() if target != "ues" or isinstance(machine, ProvisionableUE)]
-        _check_names(names, known, {"nodes": "node", "ues": "COTS UE", "rus": "RU"}[target])
+        over_ssh: list[str] = []
+        in_pods: dict[HelmLayer, list[str]] = defaultdict(list)
+        if target in ("nodes", "rus"):
+            machines = model.nodes if target == "nodes" else model.rus
+            _check_names(names, list(machines), "node" if target == "nodes" else "RU")
+            over_ssh = names
+        elif target == "ues":
+            _check_names(names, list(model.ues), "UE")
+            over_ssh = [name for name in names if isinstance(model.ues[name], ProvisionableUE)]
+            in_pods["ues"] = [name for name in names if name not in over_ssh]
+        else:
+            layers: tuple[HelmLayer, ...] = ("core", "ric", "ran")
+            layer_of: dict[str, HelmLayer] = {name: layer for layer in layers for name in self._deployed(layer)}
+            _check_names(names, list(layer_of), "component")
+            for name in names:
+                in_pods[layer_of[name]].append(name)
+        not_installed = sorted(
+            n for layer, ns in in_pods.items() for n in ns if not self._deployed(layer)[n].is_installed
+        )
+        if not_installed:
+            raise ToolError(f"Not installed: {not_installed}; ifran_get_status gives the state of each")
 
-        async def run(manager: ProvisioningManagement) -> dict[str, str]:
-            output = await manager.run_command(
-                command=command, resources=names, become=sudo, quiet=True, retries=1, flatten=False
-            )
-            by_machine = cast("dict[str, str]", output)  # flatten=False: what each machine printed
-            return {name: text[-MAX_OUTPUT:] for name, text in by_machine.items()}
+        async def run(carrier: BaseManagement) -> dict[str, str]:
+            printed: dict[str, Any] = {}
+            if over_ssh:
+                output = await ProvisioningManagement(preceding=carrier).run_command(
+                    command=command, resources=over_ssh, become=sudo, quiet=True, retries=1, flatten=False
+                )
+                printed |= cast("dict[str, str]", output)  # flatten=False: what each machine printed
+            for layer, components in in_pods.items():
+                if components:
+                    manager: Any = MANAGERS[layer](preceding=carrier)
+                    printed |= await manager.run_command(
+                        command=command, components=components, flatten=False, quiet=True
+                    )
+            return {name: str(text)[-MAX_OUTPUT:] for name, text in printed.items()}
 
         arguments = {"target": target, "names": names, "command": command, "sudo": sudo}
-        return self._start("run_command", arguments, ProvisioningManagement, run)
+        return self._start("run_command", arguments, BaseManagement, run)
 
     # Helpers.
+
+    def _mtimes(self) -> tuple[int, int] | None:
+        """The two files' modification times, or None while either does not exist."""
+        paths = (self.metamodel_file, self.deployment_model_file)
+        if not all(path.is_file() for path in paths):
+            return None
+        return paths[0].stat().st_mtime_ns, paths[1].stat().st_mtime_ns
+
+    def _reread(self) -> None:
+        """Read the files again if they changed on disk since this server last read or wrote them (a hand edit, a
+        notebook), unless an action runs: it owns the models until it ends.
+        """  # noqa: D205
+        mtimes = self._mtimes()
+        if mtimes is None or mtimes == self._read or self.actions.running():
+            return
+        try:
+            metamodel = MetaModel.from_yaml_file(str(self.metamodel_file))
+            deployment_model = DeploymentModel.from_yaml_file(str(self.deployment_model_file))
+        except (ValueError, OSError, yaml.YAMLError) as exc:  # pydantic's ValidationError, a file being written
+            raise ToolError(f"The network's files changed on disk and do not read: {exc}") from exc
+        self._metamodel, self._deployment_model, self._read = metamodel, deployment_model, mtimes
+
+    def _save(self, metamodel: MetaModel, deployment_model: DeploymentModel) -> None:
+        """Make these models the network's, and write them to their files."""
+        write_atomically(self.metamodel_file, metamodel.to_yaml())
+        write_atomically(self.deployment_model_file, deployment_model.to_yaml())
+        self._metamodel, self._deployment_model, self._read = metamodel, deployment_model, self._mtimes()
 
     def _layers(self, operation: str, layer: str, order: tuple[str, ...]) -> Action:
         """Deploy or remove one layer, or, for the network, every layer it applies to, in ``order``, as one action."""
@@ -547,6 +648,7 @@ class IfranTools:
         def keep() -> None:
             self.deployment_model = manager.deployment_model
             write_atomically(self.deployment_model_file, manager.deployment_model.to_yaml())
+            self._read = self._mtimes()
 
         return self.actions.start(tool, arguments, lambda: run(manager), when_done=keep)
 

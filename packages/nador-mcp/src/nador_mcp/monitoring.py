@@ -37,7 +37,7 @@ class MonitoringTools(NadorBase):
 
         Only when no monitoring is deployed yet; afterwards nador_set_metric and nador_remove_metric change it. Deploy
         it after the RAN and before the UEs attach, so the session sniffers see them. It runs in the background (Helm
-        releases, a few minutes): follow it with nador_get_actions(action=..., wait_seconds=300).
+        releases, a few minutes): follow it with nador_get_actions(action=..., wait_seconds=100).
         """
         if self._monitoring is not None or self._deploying:
             raise ToolError("Monitoring is deployed already: nador_set_metric and nador_remove_metric change it")

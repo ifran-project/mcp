@@ -67,6 +67,22 @@ Each reference is a component's name, checked by `ifran_check_network`:
 | UE subscription | `snssai`, `dnn` | a slice, and a DNN of that slice | `internet` |
 | smf (core) | `config.upfs` | UPFs | `[upf]` |
 
+### Slices
+
+A UE subscribes to a slice by name (`subscriptions: [{snssai: mcp, dnn: mcp}]`). Every list of the slices a component
+serves defaults to `[internet]`, so a new slice must also be added along the UE's path, or the UE is rejected
+("No network slices available"):
+
+- its gNB (or DU and CU-CP): `config.plmnList: [{snssaiList: [internet, mcp]}]`;
+- every AMF: `config.plmnList: [{snssaiList: [internet, mcp]}]`;
+- an SMF: `config.snssaiList`, and one of its `upfs`: `config.snssaiList`;
+- the NSSF: `config.nsiInfoList: [{snssai: internet}, {snssai: mcp}]`; with OAI CN and free5GC, also the
+  `snssaiList` of `taInfoList` and of `amfInfoList[].amfList[].supportedNssaiAvailabilityData`.
+
+Writing a core component replaces `core.components`, so list all ten. Each DNN's `ipv4Network` defaults to
+`11.1.1.0/24`: give each DNN its own (`mcp: {ipv4Network: 11.1.2.0/24}`). The check warns about a slice not served
+and about DNN pools that overlap.
+
 ### Identities that must differ
 
 These come from IFRAN's split tutorial ("each DU has its own Cell ID and PCI"). The check refuses the first three:
@@ -77,6 +93,8 @@ These come from IFRAN's split tutorial ("each DU has its own Cell ID and PCI"). 
 - **SUPIs:** each UE has its own `config.supi` (15 digits).
 - **PCIs:** each cell (gnb or du) should have its own `config.physicalCellId` (default 0). The check only warns about
   this one.
+- **AMF identities:** each AMF should have its own `config.guamiList` (default region 2, set 1, pointer 0). The check
+  warns about AMFs that share one.
 
 ### Radio
 
@@ -153,13 +171,17 @@ unless the user asks for something that needs it.
 ### Machines and placement
 
 - **Provisioners.** A node is created by its `provisioner`:
-  - `bi` creates SLICES VMs. Its parameters are `infra`, `flavor` (default `large`), `image`, `project`,
-    `experiment`, `create_experiment`, `experiment_duration` and `node_duration`.
+  - `bi` creates SLICES VMs. Its parameters are `infra`, `flavor` (default `large`), `image`, `project` (default
+    `post5g-beta`), `experiment` (default `ifran`), `create_experiment`, `experiment_duration`, `node_duration` and
+    `allow_created`.
+  - Every provisioner also takes `extra_path`, added to PATH when it runs: where the `slices` CLI is, for `bi`.
   - `pos` and `legacy_pos` boot bare-metal machines.
   - `r2lab` handles R2LAB's RUs and phones.
   - A machine that already exists has `provisioner: null`, `is_provisioned: true` and its `ssh_info`.
 - **Where parameters come from.** IFRAN merges `params.provisioning`, then the provisioner's `params`, then the node's
-  `provisioning_params`. The node's own value wins.
+  `provisioning_params`. The node's own value wins. The saved deployment model leaves out values equal to their
+  default; the check's summary shows each node's `provisioning` with the defaults, and warns about parameters IFRAN
+  does not read.
 - **Roles.** Kubernetes runs a component on a node whose `roles` hold its layer's role: `core`, `ran`, `ric` or `ue`
   (containerized UEs).
 - **Pinning to a type of node.** With `force_type_scheduling: true`, the node also needs the component's type as a role,
@@ -192,6 +214,21 @@ unless the user asks for something that needs it.
 3. Show the user the summary: machines with their flavor and what each may run, and components with what they
    connect to. Point out each choice you made that the request did not state. Wait for their go-ahead.
 4. `ifran_new_network`, then `ifran_deploy(layer="network")`. It creates the machines, then deploys Kubernetes, the
-   core, the RIC, the RAN and the UEs.
-5. Follow it with `ifran_get_actions(action=..., wait_seconds=300)`, which answers when the action ends or after five
-   minutes. If a layer fails, read the logs of its components with `ifran_get_logs`.
+   core, the RIC, the RAN and the UEs, in one action.
+   - **With NADOR's monitoring**, deploy layer by layer instead: `provision`, then `kubernetes`, `core`, `ran`, then
+     NADOR's monitoring, then `ues`, so its sniffers see the UEs attach. Metrics that need RAN settings (NADOR's
+     `ran_kpis`, `csi`) are applied with `ifran_configure` before the RAN is deployed: ask the user which metrics
+     they want before deploying anything.
+5. Follow it with `ifran_get_actions(action=..., wait_seconds=100)`, which answers when the action ends or after
+   100 s; call it again while it runs. If a layer fails, read the logs of its components with `ifran_get_logs`.
+
+## Changing a deployed network
+
+`ifran_update_network` takes the whole new metamodel and keeps the machines, the cluster and what is installed.
+
+- **Adding** components (a UE, an SMF, an AMF, a gNB) works while their layer runs: then `ifran_deploy(layer=...)`
+  installs only the components not installed yet. New machines are not covered: that is a new network.
+- **Changing** an installed component, the slices or the RUs is refused, with the layers to remove first
+  (`ifran_remove`, UEs first). Then deploy them again.
+- The server reads its two files again when they change on disk (a notebook, a hand edit); prefer
+  `ifran_update_network`, which checks the change.

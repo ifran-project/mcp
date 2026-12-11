@@ -40,16 +40,22 @@ from ifran_mcp.tools import IfranTools
 INSTRUCTIONS = """\
 IFRAN deploys a 5G network: it provisions the machines if needed, deploys a Kubernetes cluster on them, then the
 core, the RIC, the RAN and the containerized UEs; COTS UEs (phones, modems) are configured, then connected.
-Read ifran://deployment and ifran_get_status first.
+Read ifran_get_status first; ifran://deployment is the whole model, long: read it only for what the status lacks.
 A new network is written as two YAML models, following ifran://guide/networks: check them with ifran_check_network
-until it finds no problem, show the user its summary, then ifran_new_network makes them the network.
+until it finds no problem, show the user its summary and warnings, then ifran_new_network makes them the network.
+To change it later (a slice, a UE, an SMF, a gNB), ifran_update_network takes the new metamodel and keeps the machines:
+new components are then installed with ifran_deploy of their layer, which installs only what is not installed yet.
 To bring the whole network up, ifran_deploy(layer="network") provisions the machines, then deploys every layer not
 deployed yet, in order; ifran_remove(layer="network") takes it down.
 The tools that act start an action and return an `action` handle at once: actions take minutes, so follow them with
-ifran_get_actions(action=..., wait_seconds=300), which answers when they end. One action runs at a time.
+ifran_get_actions(action=..., wait_seconds=100), which answers when they end. One action runs at a time.
 Long answers (logs, actions) come in pages: pass next_cursor back as cursor for the next one.
 IFRAN only deploys and acts on the network. When another server (such as NADOR's monitoring) needs settings in the
-network, it says which ones: apply them with ifran_configure before deploying the layer.
+network, it says which ones: apply them with ifran_configure before deploying the layer. If the user wants NADOR's
+monitoring, deploy layer by layer rather than the network at once: ask which metrics first (some need RAN settings),
+then provision, kubernetes, core, ran, NADOR's monitoring, and the UEs last, so it sees them attach.
+Commands on the machines or in the pods (a UE's ping) need ifran-mcp started with --allow-commands, which serves
+ifran_run_command; without it, say so to the user rather than looking for another way.
 """
 
 
@@ -61,6 +67,7 @@ def ifran_tools(tools: IfranTools, *, allow_commands: bool = False) -> list[Tool
         Tool(tools.get_actions, "Actions and their state", READS),
         Tool(tools.check_network, "Check a network before creating it", READS),
         Tool(tools.new_network, "Make a checked network the server's", CHANGES),
+        Tool(tools.update_network, "Change the network's metamodel", CHANGES),
         Tool(tools.provision, "Reserve or provision machines", CHANGES),
         Tool(tools.unprovision, "Unprovision machines", REMOVES),
         Tool(tools.configure, "Configure components", CHANGES),
@@ -70,7 +77,7 @@ def ifran_tools(tools: IfranTools, *, allow_commands: bool = False) -> list[Tool
         Tool(tools.manage_subscribers, "Register or unregister subscribers", CHANGES),
     ]
     if allow_commands:
-        listed.append(Tool(tools.run_command, "Run a command on machines", RUNS))
+        listed.append(Tool(tools.run_command, "Run a command on machines or in pods", RUNS))
     return listed
 
 
@@ -79,13 +86,14 @@ def new_network(request: str) -> str:
     return f"""\
 I want this network: {request}
 
-1. Read ifran://guide/networks, then ifran_get_status: if a network is still up, tell me and stop.
+1. Read ifran://guide/networks, then ifran_get_status: if a network is still up, tell me and stop. Ask me whether I
+   want NADOR's monitoring, and which metrics, if I said nothing about it.
 2. Write the metamodel and the deployment model for it. Keep IFRAN's defaults wherever I said nothing.
 3. Check them with ifran_check_network, and fix them until it finds no problem.
 4. Show me the summary in a few lines (machines, with flavor and what runs where; RAN components and their UEs), the
    warnings, and each choice you made that I did not ask for. Then wait for my go-ahead.
-5. ifran_new_network, then ifran_deploy(layer="network"). Follow it with ifran_get_actions(action=...,
-   wait_seconds=300) until it ends.
+5. ifran_new_network, then ifran_deploy(layer="network"), or layer by layer with monitoring (see the instructions).
+   Follow each with ifran_get_actions(action=..., wait_seconds=100) until it ends.
 6. Report each layer as done or failed. For a failure, read the logs of the failed components (ifran_get_logs) and
    quote the lines that say why.
 """

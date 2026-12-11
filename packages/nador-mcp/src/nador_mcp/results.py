@@ -137,7 +137,7 @@ class TrafficRun(BaseModel):
     action: str | None = Field(
         default=None,
         description="When the tests run in the background (over 120 s in all): the handle to pass to "
-        "nador_get_actions(action=..., wait_seconds=300), whose output gives each test's throughput",
+        "nador_get_actions(action=..., wait_seconds=100), whose output gives each test's throughput",
     )
     planned: list[str] = Field(default_factory=list, description="The tests running in the background, in order")
 

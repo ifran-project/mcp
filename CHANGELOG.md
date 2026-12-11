@@ -7,7 +7,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- Both servers: `<server>_get_actions` waits at most 110 s (`wait_seconds`), and the guides say 100. MCP clients
+  move calls past 120 s to the background, so a 300 s wait never answered.
+- `ifran-mcp`: the guide and the instructions say how to add a slice end to end, that `extra_path` is a parameter of
+  every provisioner, how to change a deployed network, and to deploy layer by layer when NADOR monitors it (monitoring
+  before the UEs), asking which metrics first. The `new_network` prompt asks about monitoring.
+
 ### Fixed
+- `ifran-mcp`: the server reads its metamodel and deployment model again when they change on disk, except while an
+  action runs. It kept the models read at start, so a hand-edited network was deployed as it was before.
 - `nador-mcp`: an iperf3 test's section is the traffic as iperf3's report times it. It also held the seconds spent
   starting iperf3 and reading its report on the UE: a 20 s test's section lasted about 30 s. Needs NADOR's
   `ExperimentRun.add_section`.
@@ -34,6 +43,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Python's scripts folder, where it is installed with IFRAN, first on the PATH.
 
 ### Added
+- `ifran-mcp`: `ifran_update_network` changes a deployed network's metamodel and keeps its machines, its cluster and what
+  is installed. New components (a UE, an SMF, a gNB) are accepted while their layer runs, and `ifran_deploy` of that
+  layer installs only them; a change to an installed component, the slices or the RUs names the layers to remove first.
+- `ifran-mcp`: `ifran_check_network` warns about a UE slice that its gNB, an AMF, its SMF and UPF or the NSSF do not
+  serve (every slice list defaults to `[internet]`), about DNNs whose address pools overlap, and about AMFs that share
+  a GUAMI. Its summary shows each node's provisioner settings, defaults included, and it warns about provisioner
+  parameters IFRAN ignores.
+- `ifran-mcp`: `ifran_run_command` runs on every UE, as IFRAN does: a COTS UE over SSH, a containerized one in its
+  pod (a ping from the UE); and in the pods of core, RIC and RAN components (`target: components`).
+  `ifran_get_logs` keeps the lines that contain a text (`contains`); `ifran_get_status` gives each node's address.
 - Both servers: their files default to one folder, `~/.ifran-mcp`, made on first start (IFRAN's metamodel and
   deployment model, NADOR's monitoring model and runs), so a client needs only `ifran-mcp` and `nador-mcp` as
   commands. `IFRAN_MCP_FILES` moves the folder; the options still name single files.
