@@ -8,6 +8,7 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 from ifran.deployment import ProvisioningManagement
 from ifran.deployment.base import BaseManagement
 from ifran.models.deployment import DeploymentModel
+from ifran.models.k8s import K8SStatus
 from ifran.utils.utils import ReferenceNotFoundError
 from mcp.server.mcpserver.exceptions import ToolError
 from metamodel_3gpp.models.metamodel import MetaModel
@@ -108,7 +110,7 @@ class NadorBase:
         self.metamodel_file = Path(metamodel_file) if metamodel_file else None
         self.model_file = Path(model_file) if model_file else None
         self._deploying = False
-        self._ifran_mtime: int | None = None
+        self._ifran_mtime: tuple[int, int | None] | None = None  # IFRAN's files' mtimes, when last read
         self.prometheus_url = prometheus_url
         self.loki_url = loki_url
         self.run_options = run_options or {}
@@ -130,16 +132,49 @@ class NadorBase:
         if self.ifran_model_file is not None:
             if not self.ifran_model_file.is_file():
                 raise ToolError(f"IFRAN's deployment model file {self.ifran_model_file} does not exist")
-            mtime = self.ifran_model_file.stat().st_mtime_ns
-            if mtime != self._ifran_mtime:
+            mtimes = self._ifran_mtimes()
+            if mtimes != self._ifran_mtime:
                 network = DeploymentModel.from_yaml_file(str(self.ifran_model_file))
-                base = BaseManagement(metamodel=self._monitoring.metamodel, deployment_model=network)
+                if _in_cluster(self._monitoring.deployment_model) and not _in_cluster(network):
+                    self._forget_monitoring()
+                    raise ToolError(
+                        "IFRAN's network has no Kubernetes cluster any more, and the monitoring went with it: "
+                        f"nador_deploy_monitoring once the network is up again. {NO_MONITORING}"
+                    )
+                metamodel = (
+                    MetaModel.from_yaml_file(str(self.metamodel_file))
+                    if self.metamodel_file is not None and self.metamodel_file.is_file()
+                    else self._monitoring.metamodel
+                )
+                base = BaseManagement(metamodel=metamodel, deployment_model=network)
                 self._monitoring = MonitoringManagement(
                     preceding=base, config=self._monitoring.deployment_model.monitoring
                 )
-                self._ifran_mtime = mtime
+                self._ifran_mtime = mtimes
                 self._traffic.clear()  # a UE deployed again has a new address: set iperf3 up again
         return self._monitoring
+
+    def _ifran_mtimes(self) -> tuple[int, int | None] | None:
+        """The modification times of IFRAN's deployment model and metamodel files, read again when they change."""
+        if self.ifran_model_file is None:
+            return None
+        metamodel = self.metamodel_file
+        return (
+            self.ifran_model_file.stat().st_mtime_ns,
+            metamodel.stat().st_mtime_ns if metamodel is not None and metamodel.is_file() else None,
+        )
+
+    def _forget_monitoring(self) -> list[str]:
+        """No monitoring any more: its model file is kept with the time as a suffix; the kept file, if any."""
+        self._monitoring, self._ifran_mtime = None, None
+        self._traffic.clear()
+        if self.model_file is None or not self.model_file.exists():
+            return []
+        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+        kept = self.model_file.rename(
+            self.model_file.with_name(f"{self.model_file.stem}.{stamp}{self.model_file.suffix}")
+        )
+        return [str(kept)]
 
     def profile(self) -> dict[str, Any]:
         """The monitoring profile as deployed: metrics, targets, images (no chart values)."""
@@ -152,7 +187,7 @@ class NadorBase:
         return (files("nador_mcp") / "profiles.md").read_text(encoding="utf-8")
 
     def network(self) -> dict[str, Any]:
-        """The 5G network NADOR monitors: core and RAN components, nodes and UEs (no credentials or tokens)."""
+        """The 5G network NADOR monitors: core and RAN components, nodes and their address, UEs (no credentials)."""
         manager: BaseManagement = self.monitoring if self._monitoring is not None else self._network()
         model = manager.deployment_model
 
@@ -169,7 +204,9 @@ class NadorBase:
             }
 
         return {
-            "nodes": sorted(model.nodes),
+            "nodes": {
+                name: node.ssh_info.hostname if node.ssh_info else None for name, node in sorted(model.nodes.items())
+            },
             "kubernetes_control_node": model.params.k8s.master_node,
             "core": components(model.core),
             "ran": components(model.ran),
@@ -288,7 +325,17 @@ class NadorBase:
             yield opened
 
     def _ifran(self) -> BaseManagement:
-        """The deployment as IFRAN's managers take it: without NADOR's monitoring part."""
+        """The deployment as IFRAN's managers take it: without NADOR's monitoring part.
+
+        With no monitoring deployed, the network as IFRAN's files have it now (iperf3 tests need no monitoring).
+        """
+        if self._monitoring is None:
+            mtimes = self._ifran_mtimes()
+            network = self._network()
+            if mtimes != self._ifran_mtime:
+                self._ifran_mtime = mtimes
+                self._traffic.clear()  # a UE deployed again has a new address: set iperf3 up again
+            return network
         model = self.monitoring.deployment_model.model_dump(exclude={"monitoring"})
         return BaseManagement(
             metamodel=self.monitoring.metamodel, deployment_model=DeploymentModel.model_validate(model)
@@ -302,6 +349,11 @@ class NadorBase:
             command=["kubectl", "--kubeconfig", KUBECONFIG, *args], nodes=[master], become=True, quiet=True
         )
         return str(output)
+
+
+def _in_cluster(model: DeploymentModel) -> bool:
+    """Whether a node of the deployment is in its Kubernetes cluster."""
+    return any(node.k8s_status is K8SStatus.IN_CLUSTER for node in model.nodes.values())
 
 
 def ran_needs(ran: BaseManagement, config: Any) -> tuple[dict[str, dict[str, Any]], list[str]]:

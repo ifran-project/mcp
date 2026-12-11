@@ -52,7 +52,7 @@ class MonitoringTools(NadorBase):
             finally:
                 self._deploying = False
             self._monitoring = monitoring
-            self._ifran_mtime = self.ifran_model_file.stat().st_mtime_ns if self.ifran_model_file else None
+            self._ifran_mtime = self._ifran_mtimes()
             output = {"metrics": ", ".join(result.metrics), "targets": ", ".join(result.targets)}
             if self._save():
                 output["model"] = str(self.model_file)
@@ -61,6 +61,27 @@ class MonitoringTools(NadorBase):
             return output
 
         return self.actions.start("deploy_monitoring", {"metrics": result.metrics}, work)
+
+    async def remove_monitoring(self) -> Action:
+        """Remove NADOR's monitoring from the network: every Helm release (Prometheus, Grafana, Loki, sniffers...).
+
+        Its data in Prometheus and Loki goes with it; recorded runs stay. The monitoring model file is kept with the
+        time as a suffix. Remove it before IFRAN removes the network, or it is forgotten when the cluster is gone.
+        """
+        if self._monitoring is None:
+            raise ToolError("No monitoring is deployed: there is nothing to remove")
+        if self._experiments:
+            raise ToolError(
+                f"Experiments are recording ({', '.join(self._experiments)}): nador_finish_experiment first"
+            )
+        monitoring = self.monitoring
+
+        async def work() -> dict[str, str]:
+            await monitoring.remove(quiet=True)
+            kept = self._forget_monitoring()
+            return {"removed": "monitoring", **({"previous": kept[0]} if kept else {})}
+
+        return self.actions.start("remove_monitoring", {}, work)
 
     def _check(self, profile: str) -> tuple[results.ProfileCheck, MonitoringManagement | None]:
         """The check of a profile, and the monitoring it would deploy when there is no problem."""

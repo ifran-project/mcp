@@ -3,14 +3,24 @@
 A profile says what NADOR collects and from which network functions. Write it as YAML, check it with
 `nador_check_profile` until it finds no problem, then deploy it with `nador_deploy_monitoring`.
 
+## Which metrics
+
+**Ask the user which metrics they want**, or take them from the experiment they describe, and turn on only those.
+Every other metric is `false`: with none on, NADOR deploys only its base (Prometheus, Grafana and their wiring), and
+`nador_set_metric` adds a metric later, when asked. Don't copy the example's choice.
+
 ## When
 
-1. **After the RAN is deployed** (`ifran_deploy(layer="ran")`): targets are found in the deployed network.
-2. **Before the UEs attach**: the NGAP and PFCP sniffers only see sessions set up after they start. If UEs are already
-   attached, remove and deploy them again afterwards (`ifran_remove`/`ifran_deploy`, `layer="ues"`).
-3. **`ran_kpis` and `csi` need settings in the RAN before IFRAN deploys it**: `nador_check_profile` gives them as the
-   arguments of `ifran_configure`. Apply them, deploy the RAN again, then check the profile again. With an OAI RAN,
-   `ran_kpis` needs NADOR's OAI charts (the metrics-parser sidecar), set the same way.
+The order matters, so plan it with the user before IFRAN deploys anything:
+
+1. **`ran_kpis` and `csi` need settings in the RAN before IFRAN deploys it**: `nador_check_profile` (or
+   `nador_get_ran_settings`) gives them as the arguments of `ifran_configure`. With an OAI RAN, `ran_kpis` needs
+   NADOR's OAI charts (the metrics-parser sidecar), set the same way. On a deployed RAN, this means removing the UEs
+   and the RAN, then deploying them again: ask the user first.
+2. **After the RAN is deployed** (`ifran_deploy(layer="ran")`): targets are found in the deployed network.
+3. **Before the UEs attach**: the NGAP and PFCP sniffers only see sessions set up after they start. So deploy IFRAN's
+   layers one by one rather than `layer="network"`, and the UEs after the monitoring. If UEs are already attached,
+   the check warns: removing and deploying them again recreates their pods, so ask the user first.
 
 ## Layout
 
@@ -30,14 +40,14 @@ option is a problem, and the check says what to write (`list every option, e.g. 
 
 | Group | Metric | What | Options to write |
 | --- | --- | --- | --- |
-| `ran` | `ran_kpis` | OAI or OCUDU RAN KPIs (needs RAN settings) | `{ocudu_port: 8001}` |
+| `ran` | `ran_kpis` | OAI or OCUDU RAN KPIs (needs RAN settings) | `{ocudu_port: 8001}`: the port is OCUDU's only; OAI's KPIs come from NADOR's parser, with the default |
 | `ran` | `csi` | Uplink channel per UE, RB, antenna (needs RAN settings) | `{components: [], srs_period_ms: 40, granularity: rb, subcarrier_sampling: 1, antennas: all, ports: all, output_dir: null}` |
 | `ran` | `split_signaling` | F1/E1 signalling, CU-DU split RANs only | `{on_demand: false, targets: []}` |
 | `ran` | `logs` | Logs of the RAN's pods | `true` |
 | `core` | `ngap` | Session-setup times (AMF sniffer) | `{port: 9102}` |
 | `core` | `pfcp` | Session-establishment times (SMF sniffer) | `{port: 9104}` |
 | `core` | `throughput` | N3 throughput per UE and slice | `{on_demand: false}` |
-| `core` | `upf_transit` | One-way latency through the UPF to a test peer | `{on_demand: false, peer: ..., test_port: ...}` |
+| `core` | `upf_transit` | One-way latency through the UPF to a test peer | `{on_demand: false, peer: ..., test_port: ...}`: `peer` is an IPv4 address, or a node of `nador://network`; both are required |
 | `core` | `ue_mapper_coverage` | How many UEs the mapper resolved | `true` |
 | `core` | `logs` | Logs of the core's pods | `true` |
 | `e2e` | `rtt` | TCP round-trip time per UE and slice, on N3 (`debug: true` logs every packet the probes match or miss, to diagnose them) | `{on_demand: false, at: [gnb, upf], packet_pairing: false, debug: false, imsis: [], slices: []}` |
@@ -50,8 +60,8 @@ option is a problem, and the check says what to write (`list every option, e.g. 
 | `host` | `tcp_flows` | Per-flow TCP evidence | as the check says (needs `identity_secret`) |
 | `host` | `measurement_quality` | Freshness of chosen queries | `{on_demand: false, targets: [], queries: []}` |
 
-`rtt`, `throughput` and the session metrics (`ngap`, `pfcp`) are what most experiments need; `ran_kpis` gives the
-radio side. Host probes are for performance investigations.
+What each gives, to help the user choose: `rtt` and `throughput` per UE and slice, `ngap` and `pfcp` session-setup
+times, `ran_kpis` the radio side, the logs for `nador_search_logs`. Host probes are for performance investigations.
 
 ## Targets
 
@@ -62,7 +72,7 @@ targets:
 - {category: core, component: amf, role: amf, container: amf, interface: eth0, metrics_port: 9090}
 - {category: core, component: smf, role: smf, container: smf, interface: eth0, metrics_port: 9090}
 - {category: core, component: upf, role: upf, container: upf, interface: eth0, metrics_port: 9090}
-- {category: ran, component: gnb, role: gnb, container: gnb, interface: eth0, metrics_port: 9090}
+- {category: ran, component: gnb, role: gnb, container: gnb, interface: eth0}
 ```
 
 - `category`: `core`, `ran` or `ue`; `component`: its name in the network.
@@ -70,11 +80,15 @@ targets:
   `rtt` and `throughput` `gnb` and `upf` ones. With a role, `container` and `interface` are required: the container is
   usually named after the component; `eth0` is the pod network without Multus.
 - `metrics_port`: scrape the component's own metrics. Open5GS network functions and NADOR's OAI gNB charts export on
-  9090. **An OAI core exports none: leave `metrics_port` out of its targets**, or Prometheus reports them down.
+  9090. **An OAI core exports none, and an OAI gNB only with `ran_kpis` on: leave `metrics_port` out of those
+  targets**, or Prometheus reports them down.
 - Split RANs: the `gnb` role goes on the component that carries N3 (the CU, or the CU-UP); several gNB or UPF targets
   are fine.
 
-## Example: Open5GS core, monolithic OAI gNB in RFsim
+## Example: Open5GS core, monolithic OAI gNB in RFsim, metrics the user asked for
+
+An example of the format, not a choice to copy: here the user asked for session-setup times, throughput, RTT,
+the RAN's KPIs, the logs and the nodes' metrics. With `ran_kpis` on, the OAI gNB's target has `metrics_port: 9090`.
 
 ```yaml
 namespace: monitoring

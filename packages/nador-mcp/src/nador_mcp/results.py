@@ -108,6 +108,9 @@ class RanSettings(BaseModel):
     ifran_configure: dict[str, Any] | None = Field(
         description="The arguments to pass to ifran_configure before IFRAN deploys the RAN; None when none are needed"
     )
+    steps: str | None = Field(
+        default=None, description="The calls to make, in order, when settings are needed; None when none are"
+    )
     problems: list[str] = Field(description="What only you can fix, such as OCUDU log settings, or the RAN order")
 
 
@@ -136,7 +139,7 @@ class TrafficRun(BaseModel):
     tests: list[TrafficTest] = Field(description="Each test's result, in the order they ran; empty while they run")
     action: str | None = Field(
         default=None,
-        description="When the tests run in the background (over 120 s in all): the handle to pass to "
+        description="When the tests run in the background (over 60 s in all): the handle to pass to "
         "nador_get_actions(action=..., wait_seconds=100), whose output gives each test's throughput",
     )
     planned: list[str] = Field(default_factory=list, description="The tests running in the background, in order")
