@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
+- `nador-mcp`: the instructions and the profile guide say to ask which metrics the user wants and to turn on nothing
+  else, in which order to deploy the RAN, the monitoring and the UEs, and to ask before a step that redeploys any of
+  them. An agent copied the guide's example and turned on every metric.
+- `nador-mcp`: `nador_set_metric` and `nador_get_ran_settings` fill the options left out with their defaults, and
+  `nador_set_metric` refuses wrong options in the call, not in a background action. A `peer` can be a node's name.
+  For `ran_kpis` and `csi` on a deployed RAN, both give the steps in order (`steps`): UEs and RAN removed, RAN
+  configured and deployed again, the metric, then the UEs.
+- `nador-mcp`: `nador_run_traffic` answers at once for tests lasting 60 s in all, down from 120 s: with the iperf3
+  setup, a longer call passed 120 s and went to the background.
 - Both servers: `<server>_get_actions` waits at most 110 s (`wait_seconds`), and the guides say 100. MCP clients
   move calls past 120 s to the background, so a 300 s wait never answered.
 - `ifran-mcp`: the guide and the instructions say how to add a slice end to end, that `extra_path` is a parameter of
@@ -15,6 +24,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   before the UEs), asking which metrics first. The `new_network` prompt asks about monitoring.
 
 ### Fixed
+- `nador-mcp`: `nador_run_traffic` runs with no monitoring deployed; it needs only IFRAN's network.
+- `nador-mcp`: when IFRAN's network has no Kubernetes cluster any more, the monitoring that went with it is
+  forgotten, instead of being reported as running. It also reads IFRAN's metamodel again when it changes.
+- `nador-mcp`: `nador_get_ran_settings` took its own default (`true`) as invalid options.
 - `ifran-mcp`: the server reads its metamodel and deployment model again when they change on disk, except while an
   action runs. It kept the models read at start, so a hand-edited network was deployed as it was before.
 - `nador-mcp`: an iperf3 test's section is the traffic as iperf3's report times it. It also held the seconds spent
@@ -43,6 +56,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Python's scripts folder, where it is installed with IFRAN, first on the PATH.
 
 ### Added
+- `nador-mcp`: `nador_remove_monitoring` removes the monitoring (refused while an experiment records) and keeps its
+  model file aside with the time as a suffix. The `new_monitoring` prompt asks which metrics before writing a
+  profile. `nador://network` gives each node's address.
 - `ifran-mcp`: `ifran_update_network` changes a deployed network's metamodel and keeps its machines, its cluster and what
   is installed. New components (a UE, an SMF, a gNB) are accepted while their layer runs, and `ifran_deploy` of that
   layer installs only them; a change to an installed component, the slices or the RUs names the layers to remove first.

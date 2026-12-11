@@ -6,7 +6,7 @@ import math
 import re
 import time
 from collections.abc import Callable
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 from mcp.server.mcpserver.exceptions import ToolError
 from nador.artifacts.loki_export import log_query, query_logs, ran_log_filter
@@ -267,17 +267,14 @@ class MetricTools(NadorBase):
         if deployed and options is None:
             change = self._changing(metric, lambda m: m.start(metric, imsis=imsis, slices=slices, at=at, quiet=True))
             return await self._now("set_metric", arguments, change)
-        options = True if options is None else options
+        options = self._peer_address(_with_defaults(metric, True if options is None else options))
+        self._profile_with(metric, options)  # refuses missing or wrong options now, not in the background
         if metric in RAN_METRICS:
             needed = self._ran_settings(metric, options)
             if needed.problems:
                 raise ToolError(f"{metric} needs what only you can fix in the RAN: " + "; ".join(needed.problems))
             if needed.ifran_configure:
-                raise ToolError(
-                    f"{metric} needs settings in the RAN first. Call ifran_configure with "
-                    f"{json.dumps(needed.ifran_configure)} (the RAN must not be installed: ifran_remove(layer='ran') "
-                    "first if it is), deploy it with ifran_deploy(layer='ran'), then call nador_set_metric again"
-                )
+                raise ToolError(f"{metric} needs settings in the RAN first: {needed.steps}")
 
         async def deploy(monitoring: MonitoringManagement) -> None:
             await monitoring.deploy_probe(metric, options, quiet=True)
@@ -297,28 +294,54 @@ class MetricTools(NadorBase):
         self,
         metric: Annotated[Literal["ran_kpis", "csi"], Field(description="The metric that needs settings in the RAN")],
         options: Annotated[
-            dict[str, Any] | bool, Field(description="Every option of the metric, as in monitoring.yaml")
+            dict[str, Any] | bool,
+            Field(description="The metric's options, as in monitoring.yaml; true or options left out: their defaults"),
         ] = True,
     ) -> results.RanSettings:
         """The settings the RAN needs for ran_kpis or csi, as ifran_configure arguments, and what only you can fix.
 
         NADOR never changes the RAN: apply them with ifran_configure before IFRAN deploys the RAN, then
-        nador_set_metric deploys the metric. satisfied says whether IFRAN's deployment model has them already.
+        nador_set_metric deploys the metric. satisfied says whether IFRAN's deployment model has them already; steps
+        says in which order, also when the RAN is deployed already.
         """
-        return self._ran_settings(metric, options)
+        return self._ran_settings(metric, _with_defaults(metric, options))
 
-    def _ran_settings(self, metric: str, options: dict[str, Any] | bool) -> results.RanSettings:
+    def _peer_address(self, options: dict[str, Any] | bool) -> dict[str, Any] | bool:
+        """The options with a ``peer`` written as a node's name replaced by its address, as NADOR takes it."""
+        if not isinstance(options, dict) or not isinstance(options.get("peer"), str):
+            return options
+        node = self.monitoring.deployment_model.nodes.get(options["peer"])
+        address = node.ssh_info.hostname if node is not None and node.ssh_info is not None else None
+        return options | {"peer": address} if address else options
+
+    def _profile_with(self, metric: str, options: dict[str, Any] | bool) -> Any:
+        """The monitoring profile with ``metric`` set to ``options``, as NADOR validates it."""
         data = self.monitoring.deployment_model.monitoring.model_dump(mode="python")
         data["metrics"][GROUP_OF[metric]][profile_key(metric)] = options
         try:
-            config = validate_deployment(data, explicit=True)
+            return validate_deployment(data, explicit=True)
         except ValueError as error:
             raise ToolError(f"Invalid options for {metric}: {error}") from error
-        components, problems = ran_needs(self._ifran(), config)
+
+    def _ran_settings(self, metric: str, options: dict[str, Any] | bool) -> results.RanSettings:
+        config = self._profile_with(metric, options)
+        ran = self._ifran()
+        installed = [c for c in ran.deployment_model.ran.components.values() if c.is_installed]
+        for component in installed:  # what the RAN needs as if it were not deployed: NADOR refuses a deployed one
+            component.is_installed = False
+        components, problems = ran_needs(ran, config)
+        arguments = {"layer": "ran", "components": components}
+        steps = None
+        if components:
+            steps = f"ifran_configure with {json.dumps(arguments)}, then ifran_deploy(layer='ran')"
+            if installed:  # the UEs go first, and come back after the metric, so its sniffers see them attach
+                steps = f"ifran_remove(layer='ues'), ifran_remove(layer='ran'), {steps}"
+            steps += f", then nador_set_metric({metric!r})" + (", then ifran_deploy(layer='ues')" if installed else "")
         return results.RanSettings(
             metric=metric,
             satisfied=not components and not problems,
-            ifran_configure={"layer": "ran", "components": components} if components else None,
+            ifran_configure=arguments if components else None,
+            steps=steps,
             problems=problems,
         )
 
@@ -335,6 +358,23 @@ def _number(value: str) -> float | None:
     """A Prometheus value; None for NaN or infinity, which JSON cannot carry."""
     number = float(value)
     return number if math.isfinite(number) else None
+
+
+def _with_defaults(metric: str, options: dict[str, Any] | bool) -> dict[str, Any] | bool:
+    """A metric's options with the ones not given at their defaults; true for a metric with options gives them all.
+
+    Options without a default are left out, so that NADOR's check names them.
+    """
+    model = next(arg for arg in get_args(Metrics.model_fields[metric].annotation) if arg is not type(None))
+    if options is False or not getattr(model, "model_fields", None):
+        return options
+    given = options if isinstance(options, dict) else {}
+    defaults = {
+        name: field.get_default(call_default_factory=True)
+        for name, field in model.model_fields.items()
+        if not field.is_required()
+    }
+    return defaults | given
 
 
 def _quote(value: str) -> str:

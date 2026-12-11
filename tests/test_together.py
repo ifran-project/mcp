@@ -46,15 +46,16 @@ async def test_the_ran_settings_a_metric_needs_go_through_ifran_s_configure(tmp_
     # NADOR refuses the metric, with the exact call to make on IFRAN's server ...
     async with Client(nador) as client:
         refused = (await client.call_tool("nador_set_metric", {"metric": "ran_kpis", "options": kpis})).content[0].text
-    assert "ran_kpis needs settings in the RAN first. Call ifran_configure with " in refused
-    settings = json.loads(re.search(r"ifran_configure with (\{.*\}) \(the RAN", refused).group(1))
+    assert "ran_kpis needs settings in the RAN first: ifran_configure with " in refused
+    settings = json.loads(re.search(r"ifran_configure with (\{.*\}), then ifran_deploy", refused).group(1))
     assert settings["layer"] == "ran"
     assert set(settings["components"]["gnb"]) == {"advanced_config"}
     assert settings["components"]["gnb"]["advanced_config"]["metrics"]["enable_json"] is True
 
     # ... the same arguments, read without trying, also in read-only mode ...
     needed = await call(nador_read_only, "nador_get_ran_settings", metric="ran_kpis", options=kpis)
-    assert needed == {"metric": "ran_kpis", "satisfied": False, "ifran_configure": settings, "problems": []}
+    assert needed["ifran_configure"] == settings
+    assert (needed["satisfied"], needed["problems"]) == (False, [])
 
     # ... which IFRAN validates, keeps and saves to its file ...
     configured = await ended(ifran, "ifran_get_actions", await call(ifran, "ifran_configure", **settings))
