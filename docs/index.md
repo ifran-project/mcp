@@ -7,6 +7,7 @@
 :caption: Servers
 :maxdepth: 2
 
+how-it-works
 ifran-mcp
 nador-mcp
 ```
