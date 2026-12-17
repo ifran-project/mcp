@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-# --- metrics -------------------------------------------------------------------------------------------------------
+# --- metrics ---------------------------------------------------------------------------------------------------------
 
 
 class Series(BaseModel):
@@ -65,7 +65,7 @@ class MonitoringCheck(BaseModel):
     errors: dict[str, str] = Field(description="Catalog metrics whose query failed, with the error")
 
 
-# --- logs ----------------------------------------------------------------------------------------------------------
+# --- logs ------------------------------------------------------------------------------------------------------------
 
 
 class LogLine(BaseModel):
@@ -87,7 +87,7 @@ class LogLines(BaseModel):
     next_cursor: str | None = Field(description="Pass it as cursor for the older lines; None when there are no more")
 
 
-# --- UEs -----------------------------------------------------------------------------------------------------------
+# --- UEs -------------------------------------------------------------------------------------------------------------
 
 
 class UeContext(BaseModel):
@@ -97,7 +97,17 @@ class UeContext(BaseModel):
     rntis: list[dict[str, str]] = Field(description="ran_ue_info series: the RNTI, cell and name of each UE")
 
 
-# --- what the RAN needs ------------------------------------------------------------------------------------------
+# --- deploying the monitoring ----------------------------------------------------------------------------------------
+
+
+class ProfileCheck(BaseModel):
+    """Whether a monitoring profile can be deployed on the network, and what it would deploy."""
+
+    ok: bool = Field(description="True when there is no problem: nador_deploy_monitoring accepts it")
+    problems: list[str] = Field(description="What NADOR would refuse or fail on, each with where it is")
+    warnings: list[str] = Field(description="What may work but deserves a look")
+    metrics: list[str] = Field(description="The metrics it turns on")
+    targets: list[str] = Field(description="The network functions it watches: component (role, or scraped)")
 
 
 class RanSettings(BaseModel):
@@ -114,7 +124,7 @@ class RanSettings(BaseModel):
     problems: list[str] = Field(description="What only you can fix, such as OCUDU log settings, or the RAN order")
 
 
-# --- traffic -------------------------------------------------------------------------------------------------------
+# --- traffic ---------------------------------------------------------------------------------------------------------
 
 
 class TrafficTest(BaseModel):
@@ -145,7 +155,7 @@ class TrafficRun(BaseModel):
     planned: list[str] = Field(default_factory=list, description="The tests running in the background, in order")
 
 
-# --- handover ------------------------------------------------------------------------------------------------------
+# --- handover --------------------------------------------------------------------------------------------------------
 
 
 class HandoverWatchStarted(BaseModel):
@@ -183,7 +193,7 @@ class HandoverResult(BaseModel):
     restarts: dict[str, int] = Field(description="RAN containers that restarted during the handover")
 
 
-# --- experiments ---------------------------------------------------------------------------------------------------
+# --- experiments -----------------------------------------------------------------------------------------------------
 
 
 class ExperimentStarted(BaseModel):
@@ -233,6 +243,9 @@ class Run(BaseModel):
     files: list[str]
 
 
+# --- run analysis ----------------------------------------------------------------------------------------------------
+
+
 class SeriesAbout(BaseModel):
     """What a series of a run is: its query, unit and meaning (from NADOR's metric registry)."""
 
@@ -243,16 +256,6 @@ class SeriesAbout(BaseModel):
     meaning: str | None
     better: Literal["higher", "lower"] | None = Field(description="Which way is better, from the registry: information")
     compared: str = Field(description="values, or increase per second for a running total")
-
-
-class ProfileCheck(BaseModel):
-    """Whether a monitoring profile can be deployed on the network, and what it would deploy."""
-
-    ok: bool = Field(description="True when there is no problem: nador_deploy_monitoring accepts it")
-    problems: list[str] = Field(description="What NADOR would refuse or fail on, each with where it is")
-    warnings: list[str] = Field(description="What may work but deserves a look")
-    metrics: list[str] = Field(description="The metrics it turns on")
-    targets: list[str] = Field(description="The network functions it watches: component (role, or scraped)")
 
 
 class RunShift(BaseModel):

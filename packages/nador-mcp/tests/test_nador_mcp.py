@@ -1140,6 +1140,12 @@ async def test_traffic_needs_no_monitoring(tmp_path, monkeypatch):
     server = build_server(undeployed(tmp_path, **ifran_files(tmp_path)))
     (test,) = (await call(server, "run_traffic", clients=["ue1"], directions=["downlink"], seconds=5, **TEST))["tests"]
     assert test["received_mbps"] == 98.77
+    files = ifran_files(tmp_path)
+    files["ifran_model_file"].unlink()  # IFRAN has no network yet
+    server = build_server(undeployed(tmp_path, **files))
+    assert "does not exist: IFRAN writes it" in await error(
+        server, "run_traffic", clients=["ue1"], directions=["downlink"], **TEST
+    )
 
 
 async def test_the_monitoring_is_removed_and_its_model_kept_aside(ansible, tmp_path, http, monkeypatch):

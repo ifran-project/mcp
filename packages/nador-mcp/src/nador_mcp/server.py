@@ -1,29 +1,9 @@
-"""The NADOR MCP server: NADOR's tools, in the order they are listed, and the ``nador-mcp`` command.
-
-It is a server of its own, next to IFRAN's, built with IFRAN's parts (``ifran_mcp.serving``: tool declarations, rate
-limit, stdio and HTTP; ``ifran_mcp.actions``: actions with handles), so an agent uses both the same way. NADOR only
-monitors: IFRAN's server deploys and changes the network, and NADOR reads IFRAN's deployment model file.
-
-```sh
-nador-mcp --metamodel metamodel.yaml --model monitoring_model.yaml --ifran-model deployment_model.yaml
-```
-
-From a notebook, over HTTP, on the live deployment:
-
-```python
-tools = NadorTools(monitoring)
-mcp = await serve(build_server(tools))
-print(mcp.client_command())   # claude mcp add --transport http nador http://127.0.0.1:8765/mcp
-print(tools.actions.lines())  # what the agent changed so far
-await mcp.stop()
-```
-"""
+"""NADOR's MCP server: its instructions, tools, resources and prompts, and the ``nador-mcp`` command."""
 
 import argparse
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
 
 import yaml
 from mcp.server.mcpserver import MCPServer
@@ -156,22 +136,15 @@ def build_server(
     max_calls_per_minute: int = MAX_CALLS_PER_MINUTE,
     finish_on_exit: bool = False,
 ) -> MCPServer:
-    """NADOR's MCP server on ``tools``; ``read_only`` leaves out every tool that changes something.
-
-    With ``finish_on_exit``, experiments still recording are finished when the server stops, so their evidence is
-    collected: for a server that runs alone (``nador-mcp``), not one whose tools outlive it (a notebook's).
-    """
+    """NADOR's MCP server on ``tools``; ``finish_on_exit`` finishes recording experiments when it stops."""
 
     @asynccontextmanager
     async def finish_experiments(_: MCPServer) -> AsyncIterator[None]:
+        """Finish the experiments still recording when the server stops, so their evidence is collected."""
         try:
             yield
         finally:
             await tools.finish_open_experiments()
-
-    def network() -> dict[str, Any]:
-        """The 5G network NADOR monitors: core and RAN components, nodes and UEs (no credentials or tokens)."""
-        return tools.network()
 
     def profile() -> str:
         """The monitoring profile as deployed: metrics, targets, images (no chart values)."""
@@ -185,7 +158,7 @@ def build_server(
         "nador",
         tools=nador_tools(tools),
         resources=[
-            Resource("nador://network", network),
+            Resource("nador://network", tools.network),
             Resource("nador://profile", profile, mime_type="application/yaml"),
             Resource("nador://metrics", metrics),
             Resource("nador://guide/profiles", tools.guide, mime_type="text/markdown"),
@@ -205,11 +178,11 @@ def main(argv: list[str] | None = None) -> None:
         description="Serve NADOR's tools to an MCP client. Its files are next to ifran-mcp's, in ~/.ifran-mcp or "
         "the folder $IFRAN_MCP_FILES names, unless options name them.",
     )
-    parser.add_argument("--metamodel", help="IFRAN meta model (YAML) of the network (default: metamodel.yaml)")
+    parser.add_argument("--metamodel", help="IFRAN's metamodel file (YAML) of the network (default: metamodel.yaml)")
     parser.add_argument(
         "--model",
-        help="the monitoring model (YAML), saved after monitoring.deploy() and after each change; when it does not "
-        "exist yet, nador_deploy_monitoring deploys the monitoring and writes it (default: monitoring_model.yaml)",
+        help="the monitoring model (YAML), saved after each change; when it does not exist yet, "
+        "nador_deploy_monitoring deploys the monitoring and writes it (default: monitoring_model.yaml)",
     )
     parser.add_argument(
         "--ifran-model",

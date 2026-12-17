@@ -24,6 +24,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   before the UEs), asking which metrics first. The `new_network` prompt asks about monitoring.
 
 ### Fixed
+- `ifran-mcp`: from a notebook, `IfranTools(metamodel, deployment_model, file)` keeps the models it is given. When
+  older model files were already next to `file`, the first call replaced the models with those files.
+- `nador-mcp`: with no monitoring deployed and IFRAN's deployment model file missing, `nador_run_traffic` and the
+  handover tools say that the file is missing, instead of failing with an unexpected error.
 - `nador-mcp`: `nador_run_traffic` runs with no monitoring deployed; it needs only IFRAN's network.
 - `nador-mcp`: when IFRAN's network has no Kubernetes cluster any more, the monitoring that went with it is
   forgotten, instead of being reported as running. It also reads IFRAN's metamodel again when it changes.

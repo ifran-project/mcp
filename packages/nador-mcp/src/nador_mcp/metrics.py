@@ -231,7 +231,7 @@ class MetricTools(NadorBase):
             rntis = [item["metric"] for item in payload.get("data", {}).get("result", [])]
         return results.UeContext(inventory=inventory, rntis=rntis)
 
-    async def set_metric(  # noqa: PLR0913 - the scope of a metric
+    async def set_metric(
         self,
         metric: Metric,
         *,
@@ -277,6 +277,7 @@ class MetricTools(NadorBase):
                 raise ToolError(f"{metric} needs settings in the RAN first: {needed.steps}")
 
         async def deploy(monitoring: MonitoringManagement) -> None:
+            """Deploy the metric, then scope it if asked."""
             await monitoring.deploy_probe(metric, options, quiet=True)
             if any(scope.values()):
                 await monitoring.start(metric, imsis=imsis, slices=slices, at=at, quiet=True)
@@ -324,11 +325,10 @@ class MetricTools(NadorBase):
             raise ToolError(f"Invalid options for {metric}: {error}") from error
 
     def _ran_settings(self, metric: str, options: dict[str, Any] | bool) -> results.RanSettings:
+        """The RAN settings a metric needs with these options, and the steps to apply them."""
         config = self._profile_with(metric, options)
         ran = self._ifran()
-        installed = [c for c in ran.deployment_model.ran.components.values() if c.is_installed]
-        for component in installed:  # what the RAN needs as if it were not deployed: NADOR refuses a deployed one
-            component.is_installed = False
+        installed = any(c.is_installed for c in ran.deployment_model.ran.components.values())
         components, problems = ran_needs(ran, config)
         arguments = {"layer": "ran", "components": components}
         steps = None
@@ -361,10 +361,7 @@ def _number(value: str) -> float | None:
 
 
 def _with_defaults(metric: str, options: dict[str, Any] | bool) -> dict[str, Any] | bool:
-    """A metric's options with the ones not given at their defaults; true for a metric with options gives them all.
-
-    Options without a default are left out, so that NADOR's check names them.
-    """
+    """A metric's options, the ones not given at their defaults (required ones stay missing, for NADOR to name)."""
     model = next(arg for arg in get_args(Metrics.model_fields[metric].annotation) if arg is not type(None))
     if options is False or not getattr(model, "model_fields", None):
         return options

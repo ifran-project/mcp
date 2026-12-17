@@ -158,19 +158,23 @@ class AnalysisTools(NadorBase):
 
 
 def _about(about: analysis.About) -> results.SeriesAbout:
+    """What a series is, as a tool returns it."""
     return results.SeriesAbout(**vars(about))
 
 
 def _summary(summary: analysis.Summary) -> results.WindowSummary:
+    """A series' summary over a window, as a tool returns it."""
     return results.WindowSummary(**{key: value for key, value in vars(summary).items() if key != "about"})
 
 
 def _run_shift(shift: analysis.Shift) -> results.RunShift:
+    """A shift, as a tool returns it."""
     fields = {key: value for key, value in vars(shift).items() if key not in ("about", "time")}
     return results.RunShift(about=_about(shift.about), **fields)
 
 
 def _timeline(run: str, events: list[analysis.Event], cursor: str | None) -> results.RunTimeline:
+    """A page of a run's events."""
     start = page_start(cursor)
     return results.RunTimeline(
         run=run,

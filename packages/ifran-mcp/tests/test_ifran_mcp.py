@@ -1,4 +1,4 @@
-"""Local tests of the IFRAN MCP server (not pushed): IFRAN's managers are replaced by fakes."""
+"""Tests of the IFRAN MCP server: IFRAN's managers are replaced by fakes."""
 
 import asyncio
 import json

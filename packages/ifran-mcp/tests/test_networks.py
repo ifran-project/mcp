@@ -480,3 +480,11 @@ async def test_the_network_is_read_again_when_its_files_change_on_disk(deployed)
     assert "sim_ue3" in {c["name"] for c in status["components"]}
     assert broken.is_error
     assert "The network's files changed on disk and do not read" in broken.content[0].text
+
+
+def test_a_notebook_keeps_its_models_over_older_files_next_to_its_deployment_model_file(deployed, tmp_path):
+    metamodel, model = deployed.metamodel, deployed.deployment_model
+    (tmp_path / "metamodel.yaml").write_text(metamodel.model_copy(update={"ues": {}}).to_yaml())
+    (tmp_path / "deployment_model.yaml").write_text(model.to_yaml())
+    notebook = IfranTools(metamodel, model, tmp_path / "deployment_model.yaml")
+    assert set(notebook.metamodel.ues) == set(metamodel.ues)

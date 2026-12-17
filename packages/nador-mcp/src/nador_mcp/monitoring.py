@@ -6,10 +6,7 @@ from typing import Annotated, Any
 import yaml
 from ifran.utils.utils import ReferenceNotFoundError
 from mcp.server.mcpserver.exceptions import ToolError
-from nador.config import (
-    Metrics,
-    validate_deployment,
-)
+from nador.config import Metrics, validate_deployment
 from nador.deployment import MonitoringManagement
 from pydantic import Field
 
@@ -47,6 +44,7 @@ class MonitoringTools(NadorBase):
         self._deploying = True
 
         async def work() -> dict[str, str]:
+            """Deploy the monitoring, then keep it and save its model."""
             try:
                 await monitoring.deploy(quiet=True)
             finally:
@@ -77,6 +75,7 @@ class MonitoringTools(NadorBase):
         monitoring = self.monitoring
 
         async def work() -> dict[str, str]:
+            """Remove the monitoring, then forget it."""
             await monitoring.remove(quiet=True)
             kept = self._forget_monitoring()
             return {"removed": "monitoring", **({"previous": kept[0]} if kept else {})}
@@ -87,6 +86,7 @@ class MonitoringTools(NadorBase):
         """The check of a profile, and the monitoring it would deploy when there is no problem."""
 
         def refused(*problems: str) -> tuple[results.ProfileCheck, None]:
+            """A check that found these problems."""
             return results.ProfileCheck(ok=False, problems=list(problems), warnings=[], metrics=[], targets=[]), None
 
         config, parse_problems = self._parsed(profile)
@@ -94,47 +94,15 @@ class MonitoringTools(NadorBase):
             return refused(*parse_problems)
         network = self._network()
         ran = network.deployment_model.ran.components
-        not_installed = sorted(name for name, component in ran.items() if not component.is_installed)
-        # What the RAN needs, as if it were not deployed yet: the settings to apply before (re)deploying it
-        undeployed = self._network()
-        for component in undeployed.deployment_model.ran.components.values():
-            component.is_installed = False
-        components, problems = ran_needs(undeployed, config)
-        if components:
-            before = (
-                "ifran_deploy(layer='ran')"
-                if len(not_installed) == len(ran)
-                else (
-                    "ifran_remove(layer='ran') first, since the RAN is deployed without them, then "
-                    "ifran_deploy(layer='ran')"
-                )
-            )
-            problems.append(
-                "ran_kpis or csi need settings in the RAN, applied before it is deployed. Call ifran_configure with "
-                f"{json.dumps({'layer': 'ran', 'components': components})}, then {before}, then check the profile "
-                "again"
-            )
-        if not_installed:
-            problems.append(
-                f"The RAN is not deployed ({', '.join(not_installed)}): ifran_deploy(layer='ran') first; monitoring "
-                "watches deployed components"
-            )
+        problems = self._ran_problems(config)
+        if not all(component.is_installed for component in ran.values()):
             return refused(*problems)
         try:
             monitoring = MonitoringManagement(preceding=network, config=config)
             plan = monitoring.plan()
         except (ValueError, KeyError, ReferenceNotFoundError) as error:
             return refused(*problems, f"targets: {error}")
-        warnings = []
-        attached = sorted(
-            name for name, ue in network.deployment_model.ues.items() if getattr(ue, "is_installed", False)
-        )
-        if attached and config.needs_session_stack:
-            warnings.append(
-                f"UEs already attached ({', '.join(attached)}): the NGAP and PFCP sniffers only see sessions set up "
-                "after monitoring is deployed; ifran_remove(layer='ues') then ifran_deploy(layer='ues') afterwards"
-            )
-        warnings += _unserved_ports(config, ran)
+        warnings = _attached_ues(network, config) + _unserved_ports(config, ran)
         metrics = [name for name in Metrics.model_fields if config.metrics.get(name) is not None]
         targets = [f"{target.component} ({target.role or 'scraped'})" for target in plan.targets]
         return (
@@ -143,6 +111,27 @@ class MonitoringTools(NadorBase):
             ),
             None if problems else monitoring,
         )
+
+    def _ran_problems(self, config: Any) -> list[str]:
+        """What the RAN lacks for this profile: settings to apply before deploying it, or being deployed at all."""
+        ran = self._network().deployment_model.ran.components
+        not_installed = sorted(name for name, component in ran.items() if not component.is_installed)
+        components, problems = ran_needs(self._network(), config)  # on a copy of the network
+        if components:
+            deploy = "ifran_deploy(layer='ran')"
+            if len(not_installed) < len(ran):
+                deploy = f"ifran_remove(layer='ran') first, since the RAN is deployed without them, then {deploy}"
+            problems.append(
+                "ran_kpis or csi need settings in the RAN, applied before it is deployed. Call ifran_configure with "
+                f"{json.dumps({'layer': 'ran', 'components': components})}, then {deploy}, then check the profile "
+                "again"
+            )
+        if not_installed:
+            problems.append(
+                f"The RAN is not deployed ({', '.join(not_installed)}): ifran_deploy(layer='ran') first; monitoring "
+                "watches deployed components"
+            )
+        return problems
 
     def _parsed(self, profile: str) -> tuple[Any, list[str]]:
         """The profile as NADOR reads it (every metric and option written out), or why it cannot be read."""
@@ -160,10 +149,20 @@ class MonitoringTools(NadorBase):
             return None, [line.strip(" -") for line in str(error).splitlines()[1:]] or [str(error)]
 
 
+def _attached_ues(network: Any, config: Any) -> list[str]:
+    """A warning when UEs attached before the session sniffers, which then miss their sessions."""
+    attached = sorted(name for name, ue in network.deployment_model.ues.items() if getattr(ue, "is_installed", False))
+    if not attached or not config.needs_session_stack:
+        return []
+    warning = (
+        f"UEs already attached ({', '.join(attached)}): the NGAP and PFCP sniffers only see sessions set up after "
+        "monitoring is deployed; ifran_remove(layer='ues') then ifran_deploy(layer='ues') afterwards"
+    )
+    return [warning]
+
+
 def _unserved_ports(config: Any, ran: dict[str, Any]) -> list[str]:
-    """The RAN targets whose metrics_port nothing serves: an OAI component serves metrics only with NADOR's OAI
-    charts, which ran_kpis sets.
-    """  # noqa: D205
+    """The OAI RAN targets whose metrics_port nothing serves: only NADOR's OAI charts, set by ran_kpis, serve it."""
     return [
         f"{target.component}: nothing serves metrics_port {target.metrics_port} before ran_kpis is on (NADOR's OAI "
         "charts): its scrape target is down until then"

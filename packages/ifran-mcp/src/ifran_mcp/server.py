@@ -1,21 +1,4 @@
-"""IFRAN's MCP server: its tools, in the order they are listed, and the ``ifran-mcp`` command.
-
-```sh
-ifran-mcp --metamodel metamodel.yaml --deployment-model deployment_model.yaml
-```
-
-When neither file exists yet, the server starts with no network: the agent writes one (``ifran_check_network``,
-``ifran_new_network``), saved to these two files.
-
-From a notebook, over HTTP:
-
-```python
-tools = IfranTools(ran.metamodel, ran.deployment_model, "deployment_model.yaml")
-mcp = await serve(build_server(tools))
-print(mcp.client_command())  # claude mcp add --transport http ifran http://127.0.0.1:8765/mcp
-print(tools.actions.lines())  # what the agent did so far
-```
-"""
+"""IFRAN's MCP server: its instructions, tools, resources and prompt, and the ``ifran-mcp`` command."""
 
 import argparse
 
@@ -106,10 +89,7 @@ def build_server(
     allow_commands: bool = False,
     max_calls_per_minute: int = MAX_CALLS_PER_MINUTE,
 ) -> MCPServer:
-    """IFRAN's MCP server on ``tools``.
-
-    With ``read_only``, without the tools that act on the network; ``ifran_run_command`` only with ``allow_commands``.
-    """
+    """IFRAN's MCP server on ``tools``: read only, or with ifran_run_command, as asked."""
     return make_server(
         "ifran",
         tools=ifran_tools(tools, allow_commands=allow_commands),
@@ -125,7 +105,8 @@ def build_server(
 
 
 def main(argv: list[str] | None = None) -> None:
-    """``ifran-mcp``: serve a deployment to an AI agent over stdio, or HTTP with ``--http``."""
+    """Run ``ifran-mcp``: serve the network's files to an agent over stdio, or HTTP with ``--http``."""
+
     parser = argparse.ArgumentParser(
         prog="ifran-mcp",
         description="Serve an IFRAN deployment to an AI agent. Its files are in ~/.ifran-mcp, or the folder "

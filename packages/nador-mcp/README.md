@@ -9,40 +9,28 @@ IFRAN's own MCP server (`ifran-mcp`). The two servers run side by side, and each
 
 ## Starting it
 
-Install it and save the deployment once monitoring is deployed:
-
 ```bash
 pip install nador-mcp
+claude mcp add nador -- nador-mcp
 ```
+
+It installs `ifran-mcp` too: NADOR's server is built with its parts. Other clients take the same command in their
+`mcpServers` configuration (see the [repository's README](../../README.md)).
+
+The server reads the network from IFRAN's files and keeps its own next to them, in `~/.ifran-mcp` (or the folder the
+environment variable `IFRAN_MCP_FILES` names). With no monitoring deployed yet, the agent writes a profile and deploys
+it (`nador_check_profile`, `nador_deploy_monitoring`). A monitoring deployed from a notebook is served once saved there:
 
 ```python
-await monitoring.deploy()
-monitoring.output(metamodel_file="metamodel.yaml", deployment_model_file="monitoring_model.yaml")
+from pathlib import Path
+
+files = Path("~/.ifran-mcp").expanduser()
+monitoring.output(
+    metamodel_file=str(files / "metamodel.yaml"), deployment_model_file=str(files / "monitoring_model.yaml")
+)
 ```
 
-The saved deployment model holds the cluster's join token: keep it with your private files. The server never
-returns it.
-
-Then register the server with your MCP client. With Claude Code:
-
-```bash
-claude mcp add nador -- nador-mcp --metamodel metamodel.yaml --model monitoring_model.yaml
-```
-
-It installs `ifran-mcp` too: NADOR's server is built with its parts.
-
-With Claude Desktop or another client, add it to the client's `mcpServers` configuration:
-
-```json
-{
-  "mcpServers": {
-    "nador": {
-      "command": "nador-mcp",
-      "args": ["--metamodel", "/path/to/metamodel.yaml", "--model", "/path/to/monitoring_model.yaml"]
-    }
-  }
-}
-```
+The monitoring model holds the cluster's join token: keep the folder private. The server never returns it.
 
 | Option | Default | What it does |
 | --- | --- | --- |
@@ -52,8 +40,7 @@ With Claude Desktop or another client, add it to the client's `mcpServers` confi
 | `--prometheus-url`, `--loki-url` | SSH tunnel | Reach Prometheus or Loki directly instead of through the control node |
 | `--read-only` | off | Leave out every tool that changes something |
 
-The default files are in `~/.ifran-mcp`, next to `ifran-mcp`'s, or in the folder the environment variable
-`IFRAN_MCP_FILES` names.
+The default files are in `~/.ifran-mcp` (or `$IFRAN_MCP_FILES`).
 
 ### From a notebook
 
@@ -80,7 +67,7 @@ Resources give the context: `nador://network` (core and RAN components, nodes, U
 
 Each tool's name starts with `nador_`, so an agent connected to IFRAN's server too tells them apart. Each tool does
 one thing an agent wants, not one step of NADOR's Python API, and reads are kept apart from changes, so `--read-only`
-keeps every read: 17 tools, 11 of them reads.
+keeps every read: 25 tools, 17 of them reads.
 
 Tools that only read:
 
@@ -114,7 +101,7 @@ Tools that change something, marked as such for the client and left out by `--re
 | `nador_run_traffic` | run iperf3 tests from UEs to a server node: for each UE, uplink, downlink or both, one test after the other (each at most 120 s); iperf3 is installed and the UEs' addresses found the first time, then reused. Tests lasting at most 60 s in all answer with their throughput; longer ones run in the background, with an `action` handle for `nador_get_actions`, whose output gives each test's throughput. With an `experiment`, each test is a section of the run and its report is saved there |
 | `nador_mark_section` | mark where a named part of an experiment starts (a handover, a load level); it ends at the next mark, or when the experiment ends |
 
-`query_metric` only reads catalog metrics, not arbitrary PromQL, and every answer says what it was computed from
+`nador_query_metric` only reads catalog metrics, not arbitrary PromQL, and every answer says what it was computed from
 (query, selector, time range), so an agent's conclusion can be checked.
 
 ## How it follows MCP
@@ -124,15 +111,15 @@ Tools that change something, marked as such for the client and left out by `--re
   calling; a call outside them is refused. Each tool has an `outputSchema`, and its answer is the matching
   `structuredContent`, with the same JSON as text for older clients.
 - **Errors the agent can fix are tool errors.** An unknown metric, a metric that needs RAN settings or an unreachable
-  Prometheus comes back as a tool result with `isError` and a message that says what to do; an unexpected failure gives only the
-  tool's name, the details staying in the server's log.
+  Prometheus comes back as a tool result with `isError` and a message that says what to do; an unexpected failure gives
+  only the tool's name, the details staying in the server's log.
 - **No hidden state between calls.** An experiment and a watched handover are kept under a handle that a tool returns
   and the next calls take (`experiment`, `watch`). Handles last until the server stops.
-- **Long work runs in the background.** Deploying or removing a metric reinstalls Helm releases, which takes minutes:
-  `nador_set_metric` and `nador_remove_metric` then return an `action` handle at once, and `nador_get_actions` tells
-  when it is done or failed. One action runs at a time.
-- **Long answers come in pages.** Log lines, actions and runs: an answer's `next_cursor`, passed back as `cursor`,
-  gives the next page (older lines, older actions, older runs).
+- **Long work runs in the background.** Deploying or removing the monitoring or a metric installs or uninstalls Helm
+  releases, and iperf3 tests may last minutes: these tools then return an `action` handle at once, and
+  `nador_get_actions` tells when it is done or failed. One action runs at a time.
+- **Long answers come in pages.** Log lines, actions, runs and the analysis of a run: an answer's `next_cursor`,
+  passed back as `cursor`, gives the next page.
 - **Each tool says what it may do.** Every tool has a title and annotations: read only, or changes something, and
   whether that is destructive (`nador_remove_metric`) or can be repeated safely. Clients treat them as hints.
 - **Calls are rate-limited**: at most 60 tool calls a minute; a call over the limit is refused with the time to wait.
@@ -140,8 +127,9 @@ Tools that change something, marked as such for the client and left out by `--re
 
 The code: `tools.py` gathers what each tool does from one module per concern (`metrics.py`, `monitoring.py`,
 `traffic.py`, `handover.py`, `experiments.py`, `run_analysis.py`) on the state they share (`base.py`); `results.py` is
-what each tool returns and `server.py` the list of tools and the `nador-mcp` command. The rest (tool declarations, rate limit, actions, serving on stdio
-and HTTP) is IFRAN's (`ifran_mcp`), shared by both servers, so they follow the same conventions.
+what each tool returns and `server.py` the list of tools and the `nador-mcp` command. The rest (tool declarations,
+rate limit, actions, serving on stdio and HTTP) is IFRAN's (`ifran_mcp`), shared by both servers, so they follow the
+same conventions.
 
 ## Seeing what the agent changed
 
@@ -171,15 +159,14 @@ claude mcp add nador -- nador-mcp
 ```
 
 The servers never call each other: the agent does. What connects them is IFRAN's deployment model file, in the folder
-both use by default. IFRAN's server
-writes it after each action; NADOR's reads it (`--ifran-model`), again each time it changes, so NADOR always sees the
-network as IFRAN left it. NADOR never writes it.
+both use by default. IFRAN's server writes it after each action; NADOR's reads it (`--ifran-model`), again each time it
+changes, so NADOR always sees the network as IFRAN left it. NADOR never writes it.
 
 ### The RAN settings monitoring needs
 
-`ran_kpis` (OCUDU's metrics stream) and `csi` (the CSI logger) need settings in the RAN, applied before the RAN is
-deployed: fields of IFRAN's deployment model (`advanced_config`, `image`, `extra_env_vars`, `custom_chart_path`,
-`custom_rendered_files`). NADOR says which; IFRAN applies them:
+`ran_kpis` (OCUDU's metrics stream, or NADOR's OAI charts with the metrics parser) and `csi` (the CSI logger) need
+settings in the RAN, applied before the RAN is deployed: fields of IFRAN's deployment model (`advanced_config`, `image`,
+`extra_env_vars`, `custom_chart_path`, `custom_rendered_files`). NADOR says which; IFRAN applies them:
 
 1. `nador_get_ran_settings`, with the metric and its options, gives the arguments of `ifran_configure`: for each RAN
    component, the fields to set. What only you can fix (OCUDU log settings, a RAN already deployed without them) is
@@ -204,8 +191,7 @@ In a notebook, `configure_ran_monitoring` does steps 1 and 2 at once, before `ra
   the same machine, which `ifran_configure` checks.
 - The server has no authentication: `serve` only listens on a loopback address, and `nador-mcp` talks only to the
   client that started it (stdio) or, with `--http PORT`, over HTTP on 127.0.0.1. It logs on stderr (`--log-level`).
-
-These analyses assume nothing about what a run's sections mean: no section is a baseline. They are NADOR's
-(`nador.analysis`), so they need a NADOR with it. The `analyze_run` prompt asks the agent to work out what the
-experiment did, to analyse it with these tools, and to answer in four parts: what it observed (each fact with its
-evidence), the likely explanation (as a hypothesis), how to check it, and what would rule it out.
+- The analysis tools are NADOR's (`nador.analysis`) and assume nothing about what a run's sections mean: no section is
+  a baseline. The `analyze_run` prompt asks the agent to work out what the experiment did and to answer in four parts:
+  what it observed (each fact with its evidence), the likely explanation (as a hypothesis), how to check it, and what
+  would rule it out.

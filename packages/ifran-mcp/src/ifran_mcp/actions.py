@@ -1,12 +1,4 @@
-"""Actions: work that takes minutes, started by a tool and followed with a handle.
-
-A tool that starts an action returns at once an ``Action`` with its handle; the agent then checks it with
-``<server>_get_actions``, which can wait for it to end (``wait``), until it is done or failed. A short change (seconds)
-can instead run inline with ``run``: it is recorded the same way. One action runs at a time, and each one is recorded
-in a JSON-lines file (one line when it starts, one when it ends), so a person can see what an agent did.
-
-``ActionRunner`` is used by IFRAN's server, and by the servers of libraries built on IFRAN, such as NADOR.
-"""
+"""Actions: work started by a tool, followed with a handle, one at a time, and recorded in a JSON-lines file."""
 
 import asyncio
 import json
@@ -34,6 +26,7 @@ class ActionRunner:
     """Runs the actions of the ``server`` (``ifran``, ``nador``), one at a time, and records them in ``record_file``."""
 
     def __init__(self, server: str, record_file: str | Path) -> None:
+        """Run the actions of ``server`` and record them in ``record_file``."""
         self.server = server
         self.record_file = Path(record_file)
         self.actions: dict[str, Action] = {}
@@ -71,6 +64,14 @@ class ActionRunner:
             raise ToolError(f"Unknown action {handle!r}: {self.server}_get_actions without action lists them")
         return self.actions[handle]
 
+    async def answer(self, handle: str | None, cursor: str | None, wait_seconds: float) -> ActionList:
+        """Answer ``<server>_get_actions``: one action (waiting for it to end), or a page of them."""
+        if wait_seconds and handle is None:
+            raise ToolError("wait_seconds needs an action: the handle of the action to wait for")
+        if handle is not None:
+            await self.wait(handle, wait_seconds)
+        return self.page(handle, cursor)
+
     def page(self, handle: str | None = None, cursor: str | None = None) -> ActionList:
         """The action of ``handle``, or a page of the actions, newest first."""
         if handle is not None:
@@ -94,6 +95,7 @@ class ActionRunner:
         return "\n".join(lines) or "No action yet"
 
     def _refuse_if_running(self) -> None:
+        """Refuse a new action while one runs."""
         running = self.running()
         if running:
             raise ToolError(
@@ -115,7 +117,8 @@ class ActionRunner:
         return action
 
     async def _run(self, action: Action, work: Work, when_done: Callable[[], None] | None) -> None:
-        with suppress(Exception):  # the failure is the action's outcome, read with get_actions
+        """Run ``work`` in the background: a failure is kept in the action, not raised."""
+        with suppress(Exception):
             await self._execute(action, work, when_done)
 
     async def _execute(self, action: Action, work: Work, when_done: Callable[[], None] | None = None) -> None:
@@ -141,13 +144,21 @@ class ActionRunner:
             log.info("%s (%s) %s in %s s", action.action, action.tool, action.state, action.seconds)
 
     def _record(self, action: Action) -> None:
+        """Append the action's state to the record file."""
         self.record_file.parent.mkdir(parents=True, exist_ok=True)
         with self.record_file.open("a", encoding="utf-8") as f:
             f.write(json.dumps(action.model_dump(mode="json")) + "\n")
 
 
 def write_atomically(path: Path, text: str) -> None:
-    """Write ``path`` whole or not at all: a reader sees the old file or the new one, never half of it."""
+    """Write ``path`` whole or not at all (a temporary file, then a rename)."""
     temporary = path.with_name(f".{path.name}.tmp")
     temporary.write_text(text, encoding="utf-8")
     temporary.replace(path)
+
+
+def keep_previous(paths: list[Path]) -> list[str]:
+    """Rename the existing files with the time as a suffix; return their new names."""
+
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    return [str(p.rename(p.with_name(f"{p.stem}.{stamp}{p.suffix}"))) for p in paths if p.exists()]

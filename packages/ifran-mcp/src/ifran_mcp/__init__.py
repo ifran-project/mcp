@@ -1,10 +1,8 @@
-"""An MCP server, so AI agents can deploy and act on the network: ``ifran-mcp`` (with ``pip install ifran-mcp``).
+"""IFRAN's MCP server, so AI agents can deploy and act on a 5G network.
 
-- ``tools.py``: what each of IFRAN's tools does; ``results.py``: what they return;
-- ``networks.py``: checking a network an agent writes, before it exists; ``networks.md``: the guide it reads;
-- ``server.py``: IFRAN's server and the ``ifran-mcp`` command;
-- ``actions.py`` and ``serving.py``: what any server built on IFRAN uses (actions with handles, tool and prompt
-  declarations, the rate limit, serving on stdio or over HTTP), so NADOR's own server follows the same conventions.
+- ``tools.py``: what each tool does; ``results.py``: what it returns; ``server.py``: the server and its command;
+- ``networks.py``: checking a network before it exists; ``networks.md``: the guide the agent reads to write one;
+- ``actions.py``, ``serving.py``: what NADOR's server shares (actions with handles, declarations, serving).
 """
 
 from ifran_mcp.actions import ActionRunner

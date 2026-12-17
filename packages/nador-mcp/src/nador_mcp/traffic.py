@@ -17,7 +17,7 @@ MAX_INLINE_TRAFFIC_SECONDS = 60  # longer batches run in the background: with se
 class TrafficTools(NadorBase):
     """Run iperf3 tests."""
 
-    async def run_traffic(  # noqa: PLR0913 - iperf3 tests and where they run
+    async def run_traffic(
         self,
         clients: Annotated[
             list[str], Field(min_length=1, max_length=MAX_TRAFFIC_UES, description="The UEs to test from")
@@ -52,6 +52,7 @@ class TrafficTools(NadorBase):
         tests: list[results.TrafficTest] = []
 
         async def work() -> dict[str, str]:
+            """Set iperf3 up, then run each test in turn."""
             ended = recording.section[0] if recording and recording.section else None
             if recording is not None:
                 recording.end_section()  # before the iperf3 setup, which belongs to no section
@@ -67,7 +68,7 @@ class TrafficTools(NadorBase):
             return output
 
         arguments = {"clients": ues, "directions": directions, "server": server, "interface": interface}
-        arguments |= {"seconds": seconds, "experiment": experiment}
+        arguments |= {"seconds": seconds, "physical_ues": physical_ues, "experiment": experiment}
         if len(plan) * seconds <= MAX_INLINE_TRAFFIC_SECONDS:
             await self._now("run_traffic", arguments, work)
             return results.TrafficRun(tests=tests)
@@ -86,19 +87,17 @@ class TrafficTools(NadorBase):
             self._traffic[key] = iperf
         return iperf
 
-    async def _traffic_test(  # noqa: PLR0913 - one test and where it is recorded
+    async def _traffic_test(
         self,
         iperf: Iperf,
-        recording: "Experiment | None",
+        recording: Experiment | None,
         *,
         client: str,
         direction: Literal["uplink", "downlink"],
         seconds: int,
         ended: str | None,
     ) -> results.TrafficTest:
-        """One iperf3 test, as its own section of the experiment when there is one: the traffic only, as iperf3's
-        report times it, or the client's call when the test left no report.
-        """  # noqa: D205
+        """Run one iperf3 test; in an experiment, record it as a section timed by iperf3's report."""
         self._tests += 1
         name = f"{client}_{direction}_{self._tests}"
         port = next(PORTS)

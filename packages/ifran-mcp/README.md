@@ -73,8 +73,6 @@ The `new_network` prompt guides it:
 4. `ifran_new_network` saves both files (the previous ones are kept with the time as a suffix), then
    `ifran_deploy(layer="network")` creates the machines and deploys every layer.
 
-A server like NADOR's, which reads these files when it starts, has to be started again on a new network.
-
 ## From a notebook
 
 `serve` runs the server in the background over HTTP, on this machine only:

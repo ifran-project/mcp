@@ -1,14 +1,10 @@
-"""What every part of NADOR's tools shares.
-
-The monitoring, the actions, the state kept between calls, and the access to Prometheus, Loki and the cluster.
-"""
+"""What NADOR's tools share: the monitoring, the actions, the state kept between calls, Prometheus, Loki, kubectl."""
 
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
@@ -27,7 +23,7 @@ from nador.deployment import MonitoringManagement
 from nador.ran_setup import check_ran_logs, configure_ran_monitoring
 from pydantic import Field
 
-from ifran_mcp.actions import ActionRunner, Work, write_atomically
+from ifran_mcp.actions import ActionRunner, Work, keep_previous, write_atomically
 from ifran_mcp.results import Action, ActionList
 from ifran_mcp.serving import Cursor, WaitSeconds
 
@@ -81,18 +77,9 @@ class Experiment:
 
 
 class NadorBase:
-    """What the tools of the NADOR MCP server share, on one deployment.
+    """What the tools of the NADOR MCP server share, on one deployment."""
 
-    ``monitoring`` is the deployed monitoring, or None before nador_deploy_monitoring, which needs IFRAN's files
-    (``metamodel_file`` and ``ifran_model_file``). With ``ifran_model_file``, IFRAN's deployment model file, the network
-    is read from that file, again each time it changes. The monitoring model is saved in ``model_file`` after each
-    change, when given. Prometheus and Loki are reached through SSH tunnels to the
-    Kubernetes control node, or directly at ``prometheus_url`` and ``loki_url``. Experiment runs are written and read
-    under ``runs``, with ``run_options`` (``RunOptions`` fields); the actions are recorded in ``nador_actions.jsonl``
-    there.
-    """
-
-    def __init__(  # noqa: PLR0913 - the options of nador-mcp
+    def __init__(
         self,
         monitoring: MonitoringManagement | None,
         *,
@@ -104,16 +91,17 @@ class NadorBase:
         loki_url: str | None = None,
         run_options: dict[str, Any] | None = None,
     ) -> None:
+        """Serve ``monitoring`` (None before nador_deploy_monitoring) on the network of IFRAN's files."""
         self._monitoring = monitoring
-        self.runs = Path(runs)
-        self.ifran_model_file = Path(ifran_model_file) if ifran_model_file else None
+        self.runs = Path(runs)  # experiment runs, and nador_actions.jsonl
+        self.ifran_model_file = Path(ifran_model_file) if ifran_model_file else None  # read again when it changes
         self.metamodel_file = Path(metamodel_file) if metamodel_file else None
-        self.model_file = Path(model_file) if model_file else None
+        self.model_file = Path(model_file) if model_file else None  # the monitoring model, saved after each change
         self._deploying = False
         self._ifran_mtime: tuple[int, int | None] | None = None  # IFRAN's files' mtimes, when last read
-        self.prometheus_url = prometheus_url
+        self.prometheus_url = prometheus_url  # None: an SSH tunnel to the control node
         self.loki_url = loki_url
-        self.run_options = run_options or {}
+        self.run_options = run_options or {}  # ExperimentRun options
         self.catalog = {query["name"]: query["query"] for query in load_queries(None)}
         self.actions = ActionRunner("nador", self.runs / "nador_actions.jsonl")
         # The state kept between calls: by handle, and the iperf3 setups by (server, interface, physical UEs)
@@ -126,38 +114,39 @@ class NadorBase:
 
     @property
     def monitoring(self) -> MonitoringManagement:
-        """The monitoring, on the network as IFRAN's deployment model file has it now (when that file is given)."""
+        """The deployed monitoring, on the network as IFRAN's file has it now."""
         if self._monitoring is None:
             raise ToolError(NO_MONITORING)
-        if self.ifran_model_file is not None:
-            if not self.ifran_model_file.is_file():
-                raise ToolError(f"IFRAN's deployment model file {self.ifran_model_file} does not exist")
-            mtimes = self._ifran_mtimes()
-            if mtimes != self._ifran_mtime:
-                network = DeploymentModel.from_yaml_file(str(self.ifran_model_file))
-                if _in_cluster(self._monitoring.deployment_model) and not _in_cluster(network):
-                    self._forget_monitoring()
-                    raise ToolError(
-                        "IFRAN's network has no Kubernetes cluster any more, and the monitoring went with it: "
-                        f"nador_deploy_monitoring once the network is up again. {NO_MONITORING}"
-                    )
-                metamodel = (
-                    MetaModel.from_yaml_file(str(self.metamodel_file))
-                    if self.metamodel_file is not None and self.metamodel_file.is_file()
-                    else self._monitoring.metamodel
-                )
-                base = BaseManagement(metamodel=metamodel, deployment_model=network)
-                self._monitoring = MonitoringManagement(
-                    preceding=base, config=self._monitoring.deployment_model.monitoring
-                )
-                self._ifran_mtime = mtimes
-                self._traffic.clear()  # a UE deployed again has a new address: set iperf3 up again
+        mtimes = self._ifran_mtimes()
+        if mtimes is not None and mtimes != self._ifran_mtime:
+            self._monitoring = self._on_ifran_network(self._monitoring)
+            self._ifran_mtime = mtimes
+            self._traffic.clear()  # a UE deployed again has a new address: set iperf3 up again
         return self._monitoring
 
+    def _on_ifran_network(self, monitoring: MonitoringManagement) -> MonitoringManagement:
+        """The same monitoring on IFRAN's network as read now; forgotten if the cluster is gone."""
+        network = DeploymentModel.from_yaml_file(str(self.ifran_model_file))
+        if _in_cluster(monitoring.deployment_model) and not _in_cluster(network):
+            self._forget_monitoring()
+            raise ToolError(
+                "IFRAN's network has no Kubernetes cluster any more, and the monitoring went with it: "
+                f"nador_deploy_monitoring once the network is up again. {NO_MONITORING}"
+            )
+        metamodel = (
+            MetaModel.from_yaml_file(str(self.metamodel_file))
+            if self.metamodel_file is not None and self.metamodel_file.is_file()
+            else monitoring.metamodel
+        )
+        base = BaseManagement(metamodel=metamodel, deployment_model=network)
+        return MonitoringManagement(preceding=base, config=monitoring.deployment_model.monitoring)
+
     def _ifran_mtimes(self) -> tuple[int, int | None] | None:
-        """The modification times of IFRAN's deployment model and metamodel files, read again when they change."""
+        """When IFRAN's deployment model and metamodel files last changed; None without IFRAN's file."""
         if self.ifran_model_file is None:
             return None
+        if not self.ifran_model_file.is_file():
+            raise ToolError(f"IFRAN's deployment model file {self.ifran_model_file} does not exist")
         metamodel = self.metamodel_file
         return (
             self.ifran_model_file.stat().st_mtime_ns,
@@ -165,16 +154,10 @@ class NadorBase:
         )
 
     def _forget_monitoring(self) -> list[str]:
-        """No monitoring any more: its model file is kept with the time as a suffix; the kept file, if any."""
+        """Forget the monitoring, and keep its model file aside with the time as a suffix."""
         self._monitoring, self._ifran_mtime = None, None
         self._traffic.clear()
-        if self.model_file is None or not self.model_file.exists():
-            return []
-        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-        kept = self.model_file.rename(
-            self.model_file.with_name(f"{self.model_file.stem}.{stamp}{self.model_file.suffix}")
-        )
-        return [str(kept)]
+        return keep_previous([self.model_file]) if self.model_file else []
 
     def profile(self) -> dict[str, Any]:
         """The monitoring profile as deployed: metrics, targets, images (no chart values)."""
@@ -192,6 +175,7 @@ class NadorBase:
         model = manager.deployment_model
 
         def components(group: Any) -> dict[str, dict[str, Any]]:
+            """The components of the core or the RAN, as an agent needs them."""
             return {
                 name: {
                     "type": str(component.type),
@@ -224,11 +208,7 @@ class NadorBase:
         An action's state says whether it runs, is done or failed, how long it took, why it failed, what it reports.
         To follow a running action, pass its handle and wait_seconds (such as 100) rather than calling again and again.
         """
-        if wait_seconds and action is None:
-            raise ToolError("wait_seconds needs an action: the handle of the action to wait for")
-        if action is not None:
-            await self.actions.wait(action, wait_seconds)
-        return self.actions.page(action, cursor)
+        return await self.actions.answer(action, cursor, wait_seconds)
 
     def _network(self) -> BaseManagement:
         """The network as IFRAN's files have it now, before any monitoring."""
@@ -246,7 +226,7 @@ class NadorBase:
             raise ToolError(f"IFRAN's files do not read as a network: {error}") from error
 
     def _save(self) -> bool:
-        """Save the monitoring model in model_file, when given: nador-mcp starts from it again."""
+        """Save the monitoring model, when there is a file for it; whether it was saved."""
         if self.model_file is None or self._monitoring is None:
             return False
         write_atomically(self.model_file, self._monitoring.deployment_model.to_yaml())
@@ -260,12 +240,10 @@ class NadorBase:
             raise ToolError(str(error)) from error
 
     def _changing(self, metric: str, change: Callable[[MonitoringManagement], Awaitable[object]]) -> Work:
-        """``change(monitoring)`` as action work: it reports the metric's state before and after.
-
-        The monitoring profile it changes is kept, even if IFRAN's file changed meanwhile and the network was re-read.
-        """
+        """``change(monitoring)`` as action work, which reports the metric's state before and after."""
 
         async def work() -> dict[str, str]:
+            """Change the monitoring, then keep and save its profile (even if the network was read again meanwhile)."""
             monitoring = self.monitoring
             before = metric_state(monitoring, metric)
             try:
@@ -278,14 +256,14 @@ class NadorBase:
         return work
 
     def _run_directory(self, run: str) -> Path:
-        """A run's folder: an entry of the runs folder, by its name only (it may link to a run kept elsewhere)."""
+        """A run's folder, by its name in the runs folder only."""
         directory = self.runs / run
         if run in ("", ".", "..") or Path(run).name != run or not (directory / "experiment_metadata.json").is_file():
             raise ToolError(f"Unknown run {run!r}: nador_list_runs gives the runs")
         return directory
 
     async def _end_experiment(self, handle: str, why: str | None = None) -> None:
-        """End the experiment of ``handle``; ``why`` is recorded in the run's warnings when nobody finished it."""
+        """End an experiment; ``why`` goes in the run's warnings when the agent did not finish it."""
         recording = self._experiments.pop(handle)
         if why is not None:
             recording.run.metadata.setdefault("warnings", []).append(f"nador-mcp: {why}")
@@ -293,19 +271,20 @@ class NadorBase:
         await recording.close()
 
     def _experiment(self, handle: str) -> Experiment:
+        """The experiment recording under ``handle``."""
         if handle not in self._experiments:
             raise ToolError(f"No experiment {handle!r} is recording: nador_start_experiment gives one")
         return self._experiments[handle]
 
     @asynccontextmanager
     async def _prometheus(self) -> AsyncIterator[str]:
-        """Prometheus' URL: the given one, or an SSH tunnel open while the context is."""
+        """Prometheus' URL, or an SSH tunnel to it while the context is open."""
         async with self._backend("Prometheus", self.prometheus_url, prometheus_connection) as url:
             yield url
 
     @asynccontextmanager
     async def _loki(self) -> AsyncIterator[str]:
-        """Loki's URL: the given one, or an SSH tunnel open while the context is."""
+        """Loki's URL, or an SSH tunnel to it while the context is open."""
         if not self.monitoring.deployment_model.monitoring.metrics.log_groups and not self.loki_url:
             raise ToolError("No logs are collected: nador_set_metric ran_logs, core_logs or host_logs first")
         async with self._backend("Loki", self.loki_url, loki_connection) as url:
@@ -313,6 +292,7 @@ class NadorBase:
 
     @asynccontextmanager
     async def _backend(self, name: str, url: str | None, connection: Any) -> AsyncIterator[str]:
+        """``url``, or an SSH tunnel opened with ``connection``; unreachable is a tool error."""
         if url:
             yield url
             return
@@ -325,13 +305,10 @@ class NadorBase:
             yield opened
 
     def _ifran(self) -> BaseManagement:
-        """The deployment as IFRAN's managers take it: without NADOR's monitoring part.
-
-        With no monitoring deployed, the network as IFRAN's files have it now (iperf3 tests need no monitoring).
-        """
+        """The network as IFRAN's managers take it, with or without monitoring deployed."""
         if self._monitoring is None:
+            network = self._network()  # says which of IFRAN's files is missing, before their mtimes are read
             mtimes = self._ifran_mtimes()
-            network = self._network()
             if mtimes != self._ifran_mtime:
                 self._ifran_mtime = mtimes
                 self._traffic.clear()  # a UE deployed again has a new address: set iperf3 up again
@@ -342,6 +319,7 @@ class NadorBase:
         )
 
     async def _kubectl(self, *args: str) -> str:
+        """Run kubectl on the Kubernetes control node; return what it printed."""
         master = self.monitoring.deployment_model.params.k8s.master_node
         if master is None:
             raise ToolError("The deployment has no Kubernetes control node")
@@ -357,9 +335,9 @@ def _in_cluster(model: DeploymentModel) -> bool:
 
 
 def ran_needs(ran: BaseManagement, config: Any) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """What a profile needs in the RAN: the changes NADOR would make to each component (to pass to ifran_configure),
-    and what only the user can fix. ``ran`` is a copy of IFRAN's deployment: NADOR's settings are applied to it.
-    """  # noqa: D205
+    """The changes a profile needs in each RAN component (for ifran_configure), and what only the user can fix."""
+    for component in ran.deployment_model.ran.components.values():  # ran is a copy: as if not deployed yet
+        component.is_installed = False
     before = {
         name: component.model_dump(mode="json") for name, component in ran.deployment_model.ran.components.items()
     }
@@ -382,7 +360,7 @@ def ran_needs(ran: BaseManagement, config: Any) -> tuple[dict[str, dict[str, Any
 
 
 def metric_state(monitoring: MonitoringManagement, metric: str) -> str:
-    """A metric's state, for the record: off, running, or deployed, stopped."""
+    """A metric's state: off, running, or deployed, stopped."""
     metrics = monitoring.deployment_model.monitoring.metrics
     if metrics.get(metric) is None:
         return "off"

@@ -48,14 +48,15 @@ class ExperimentTools(NadorBase):
         directory = self.runs / f"{time.strftime('%Y%m%d-%H%M%S')}-{safe_name(name)}"
         options: dict[str, Any] = {**self.run_options, **({"record_registry_metrics": True} if all_metrics else {})}
         run = ExperimentRun(directory, name=name, monitoring=self.monitoring, **options)
-
         handle = directory.name
 
         async def finish_later(minutes: int) -> None:
+            """Finish the run after ``minutes`` if it still records."""
             await asyncio.sleep(minutes * MINUTE)
             await self._end_experiment(handle, f"finished after max_minutes ({minutes})")
 
         async def work() -> dict[str, str]:
+            """Start the run, and its time limit if any."""
             recording = Experiment(run)
             await recording.open()
             if max_minutes is not None:
@@ -65,7 +66,7 @@ class ExperimentTools(NadorBase):
 
         arguments = {"name": name, "all_metrics": all_metrics, "max_minutes": max_minutes}
         await self._now("start_experiment", arguments, work)
-        return results.ExperimentStarted(experiment=directory.name, directory=str(directory))
+        return results.ExperimentStarted(experiment=handle, directory=str(directory))
 
     async def mark_section(
         self,
@@ -85,6 +86,7 @@ class ExperimentTools(NadorBase):
             raise ToolError("No section is open: pass a name to start one")
 
         async def work() -> None:
+            """End the open section, or start the named one."""
             if name is None:
                 recording.end_section()
             else:
@@ -98,6 +100,7 @@ class ExperimentTools(NadorBase):
         self._experiment(experiment)
 
         async def work() -> dict[str, str]:
+            """End the run, which collects its evidence."""
             await self._end_experiment(experiment)
             return {"status": str(self.read_run(experiment).status)}
 
