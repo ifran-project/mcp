@@ -28,7 +28,7 @@ class HandoverTools(NadorBase):
             ).start()
         except ValueError as error:
             raise ToolError(str(error)) from error
-        handle = _new_handle("watch")
+        handle = f"watch-{secrets.token_hex(4)}"
         self._watches[handle] = watch
         return results.HandoverWatchStarted(watch=handle, cucp=cucp, source=source, target=target)
 
@@ -53,21 +53,4 @@ class HandoverTools(NadorBase):
             results.HandoverStep(step=s.key, title=s.title, ok=s.ok, detail=s.detail, evidence=s.evidence)
             for s in report.steps
         ]
-        return results.HandoverResult(
-            implementation=report.implementation,
-            ue=report.ue,
-            source=report.source,
-            target=report.target,
-            success=report.success,
-            diagnosis=report.diagnosis,
-            steps=steps,
-            aftermath=report.aftermath,
-            rntis=report.rntis,
-            ue_location=report.ue_location,
-            restarts=report.restarts,
-        )
-
-
-def _new_handle(kind: str) -> str:
-    """A new handle: its kind and a random part (``watch-3f9a1c2b``)."""
-    return f"{kind}-{secrets.token_hex(4)}"
+        return results.HandoverResult.model_validate(vars(report) | {"steps": steps})  # its other fields are left out

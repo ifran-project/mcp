@@ -472,28 +472,7 @@ class IfranTools:
         ifran_get_actions gives what each printed. A command can change anything there: this tool is only served
         with --allow-commands.
         """
-        model = self.deployment_model
-        over_ssh: list[str] = []
-        in_pods: dict[HelmLayer, list[str]] = defaultdict(list)
-        if target in ("nodes", "rus"):
-            machines = model.nodes if target == "nodes" else model.rus
-            _refuse_unknown(names, list(machines), "node" if target == "nodes" else "RU")
-            over_ssh = names
-        elif target == "ues":
-            _refuse_unknown(names, list(model.ues), "UE")
-            over_ssh = [name for name in names if isinstance(model.ues[name], ProvisionableUE)]
-            in_pods["ues"] = [name for name in names if name not in over_ssh]
-        else:
-            layers: tuple[HelmLayer, ...] = ("core", "ric", "ran")
-            layer_of: dict[str, HelmLayer] = {name: layer for layer in layers for name in self._layer_entries(layer)}
-            _refuse_unknown(names, list(layer_of), "component")
-            for name in names:
-                in_pods[layer_of[name]].append(name)
-        not_installed = sorted(
-            n for layer, ns in in_pods.items() for n in ns if not self._layer_entries(layer)[n].is_installed
-        )
-        if not_installed:
-            raise ToolError(f"Not installed: {not_installed}; ifran_get_status gives the state of each")
+        over_ssh, in_pods = self._command_targets(target, names)
 
         async def run(base: BaseManagement) -> dict[str, str]:
             """Run the command over SSH and in the pods; return the end of what each printed."""
@@ -515,6 +494,34 @@ class IfranTools:
         return self._start_action("run_command", arguments, BaseManagement, run)
 
     # Helpers.
+
+    def _command_targets(self, target: str, names: list[str]) -> tuple[list[str], dict[HelmLayer, list[str]]]:
+        """Where run_command runs: the names reached over SSH, and the installed ones in pods, by layer."""
+        model = self.deployment_model
+        if target == "nodes":
+            _refuse_unknown(names, list(model.nodes), "node")
+            return names, {}
+        if target == "rus":
+            _refuse_unknown(names, list(model.rus), "RU")
+            return names, {}
+        in_pods: dict[HelmLayer, list[str]] = defaultdict(list)
+        if target == "ues":
+            _refuse_unknown(names, list(model.ues), "UE")
+            over_ssh = [name for name in names if isinstance(model.ues[name], ProvisionableUE)]
+            in_pods["ues"] = [name for name in names if name not in over_ssh]
+        else:
+            layers: tuple[HelmLayer, ...] = ("core", "ric", "ran")
+            layer_of: dict[str, HelmLayer] = {name: layer for layer in layers for name in self._layer_entries(layer)}
+            _refuse_unknown(names, list(layer_of), "component")
+            over_ssh = []
+            for name in names:
+                in_pods[layer_of[name]].append(name)
+        not_installed = sorted(
+            n for layer, ns in in_pods.items() for n in ns if not self._layer_entries(layer)[n].is_installed
+        )
+        if not_installed:
+            raise ToolError(f"Not installed: {not_installed}; ifran_get_status gives the state of each")
+        return over_ssh, in_pods
 
     def _file_times(self) -> tuple[int, int] | None:
         """The two files' modification times, or None while either does not exist."""
