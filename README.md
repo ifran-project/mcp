@@ -3,19 +3,19 @@
 
 [![Documentation](https://img.shields.io/badge/docs-GitHub%20Pages-blue?logo=github)](https://ifran-project.github.io/mcp/)
 
-[Model Context Protocol](https://modelcontextprotocol.io) servers, so AI agents (Claude, Copilot...) can work with a
-5G network deployed by [IFRAN](https://github.com/ifran-project/ifran) and monitored by
-[NADOR](https://github.com/ifran-project/nador). Two packages, one per tool, each a server of its own:
+These two [Model Context Protocol](https://modelcontextprotocol.io) servers let an AI agent, such as Claude or
+Copilot, work with a 5G network deployed by [IFRAN](https://github.com/ifran-project/ifran) and monitored by
+[NADOR](https://github.com/ifran-project/nador). Each tool has its own package and its own server:
 
 | Package | What its server does | Depends on |
 | --- | --- | --- |
 | [`ifran-mcp`](https://github.com/ifran-project/mcp/tree/main/packages/ifran-mcp) | deploys and acts on the network: machines, Kubernetes, core, RIC, RAN, UEs | `ifran` |
 | [`nador-mcp`](https://github.com/ifran-project/mcp/tree/main/packages/nador-mcp) | monitors it: metrics, logs, UEs, handovers, iperf3 tests, experiment runs | `ifran-mcp`, `nador` |
 
-IFRAN runs alone, and NADOR builds on IFRAN; the servers follow the same direction. `pip install ifran-mcp` installs
-IFRAN's server only; `pip install nador-mcp` installs NADOR's, and IFRAN's parts it is built with. An agent only sees
-the tools of the servers registered with its client. Most clients (Claude Code, Claude Desktop, Cursor...) read
-this configuration:
+The servers follow the same direction as the libraries: IFRAN works alone, and NADOR builds on it. So
+`pip install ifran-mcp` installs IFRAN's server only, while `pip install nador-mcp` installs NADOR's server together
+with the parts of IFRAN's that it is built with. An agent sees only the tools of the servers registered with its
+client, and most clients (Claude Code, Claude Desktop, Cursor and others) read this configuration:
 
 ```json
 {
@@ -26,30 +26,29 @@ this configuration:
 }
 ```
 
-With Claude Code, start `claude --mcp-config` with that file, or register each server once with `claude mcp add ifran
--- ifran-mcp`. VS Code reads the same entries under `"servers"` in `.vscode/mcp.json`. A client started from the
-desktop may not have the commands on its `PATH`: give their full path, from `which ifran-mcp`.
+With Claude Code, pass that file to `claude --mcp-config`, or register each server once with
+`claude mcp add ifran -- ifran-mcp`. VS Code reads the same entries under `"servers"` in `.vscode/mcp.json`. A client
+started from the desktop may not find the commands on its `PATH`; in that case, give their full path, which
+`which ifran-mcp` prints.
 
-Both servers keep the network's files in one folder, `~/.ifran-mcp`, made on first start: IFRAN's metamodel and
-deployment model, NADOR's monitoring model and experiment runs. The environment variable `IFRAN_MCP_FILES` moves the
-folder (one per testbed, say), and each server's options name single files instead. The deployment model holds the
-cluster's join token: keep the folder private.
+Both servers keep the network's files in one folder, `~/.ifran-mcp`, which they create on first start. It holds IFRAN's
+metamodel and deployment model, NADOR's monitoring model and the experiment runs. The environment variable
+`IFRAN_MCP_FILES` moves the folder elsewhere, for example to keep one folder per testbed, and each server's options can
+name single files instead. Keep the folder private, because the deployment model holds the cluster's join token.
 
 ## How the two servers work together
 
-The servers never call each other: the agent connected to both does.
+The servers never call each other; the agent connected to both does. They follow the same conventions: tool names
+start with their server's name (`ifran_` or `nador_`), inputs have declared limits, long work runs in the background
+behind a handle, and every change is recorded. Each piece of state has one owner. IFRAN's server writes the network's
+deployment model, and NADOR's server only reads it. When NADOR needs settings in the RAN, `nador_get_ran_settings`
+gives the `ifran_configure` call that applies them, and the agent makes that call.
 
-- **Same conventions:** tool names start with their server's (`ifran_`, `nador_`), inputs have declared limits, long
-  work runs in the background with a handle, and every change is recorded.
-- **One owner:** IFRAN's server writes the network's deployment model; NADOR's only reads it.
-- **Asking the other:** when NADOR needs RAN settings, `nador_get_ran_settings` gives the `ifran_configure` call that
-  applies them.
-
-The details: [How the two servers work together](https://ifran-project.github.io/mcp/how-it-works.html).
+[How the two servers work together](https://ifran-project.github.io/mcp/how-it-works.html) gives the details.
 
 <!-- docs-end -->
 
-Documentation: <https://ifran-project.github.io/mcp/> (each server, its tools, the agent guides).
+The documentation, with each server, its tools and the agent guides, is at <https://ifran-project.github.io/mcp/>.
 
 ## Developing
 
@@ -60,12 +59,12 @@ ruff check . && ruff format --check . && pyright
 pytest -m ""
 ```
 
-The documentation is built with Sphinx, as NADOR's; `-W` fails on a broken link:
+The documentation is built with Sphinx, like NADOR's, and `-W` makes a broken link fail the build:
 
 ```sh
 pip install -r requirements-docs.txt
 sphinx-build -W -b html docs docs/_build/html
 ```
 
-`tests/` holds the tests of both servers together; each package's own tests are in `packages/*/tests`. See
-[CONTRIBUTING.md](CONTRIBUTING.md).
+The tests that use both servers together are in `tests/`, and each package's own tests are in `packages/*/tests`.
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to propose a change.

@@ -1,21 +1,23 @@
 # ifran-mcp
 
-`ifran-mcp` serves an [IFRAN](https://github.com/ifran-project/ifran) deployment to AI agents (Claude, Copilot...)
-over the [Model Context Protocol](https://modelcontextprotocol.io), so an agent can read its state and run IFRAN's
-actions on it:
+`ifran-mcp` serves an [IFRAN](https://github.com/ifran-project/ifran) deployment to AI agents, such as Claude or
+Copilot, over the [Model Context Protocol](https://modelcontextprotocol.io). An agent connected to it can read the
+state of the network and run IFRAN's actions on it.
 
 ```sh
 pip install ifran-mcp
 ifran-mcp
 ```
 
-For example, with Claude Code: `claude mcp add ifran -- ifran-mcp`.
+With Claude Code, for example, register it once with `claude mcp add ifran -- ifran-mcp`. The documentation, with the
+reference of every tool, is at <https://ifran-project.github.io/mcp/>.
 
-Documentation, with the reference of every tool: <https://ifran-project.github.io/mcp/>.
+The network is described by two files, `metamodel.yaml` and `deployment_model.yaml`. They live in `~/.ifran-mcp`, or in
+the folder that `IFRAN_MCP_FILES` names, and `nador-mcp` reads them from there too. The options `--metamodel` and
+`--deployment-model` point to other files. When neither file exists yet, the server starts with no network, and the
+agent writes one, as described in "A new network" below.
 
-The network is two files, `metamodel.yaml` and `deployment_model.yaml`, in `~/.ifran-mcp` (or the folder
-`IFRAN_MCP_FILES` names), shared with `nador-mcp`; `--metamodel` and `--deployment-model` name other files. When
-neither file exists yet, the server starts with no network, and the agent writes one (see "A new network" below).
+## Tools
 
 | Tool | What it does |
 | --- | --- |
@@ -32,52 +34,58 @@ neither file exists yet, the server starts with no network, and the agent writes
 | `ifran_manage_subscribers` | register or unregister UEs in the core |
 | `ifran_run_command` | run a command on nodes or RUs over SSH, on UEs (COTS ones over SSH, containerized ones in their pod) or in the pods of core, RIC and RAN components; only with `--allow-commands` |
 
-Each tool's name starts with `ifran_`, so an agent connected to other servers (such as `nador-mcp`) tells them apart.
+Each tool's name starts with `ifran_`, so an agent connected to other servers, such as `nador-mcp`, can tell them
+apart.
 
-The `ifran://deployment` resource gives the merged metamodel and deployment model, with credentials (passwords,
-tokens, the Kubernetes join command, SIM keys) hidden. The `ifran://guide/networks` resource tells an agent how to
-write a network.
+Two resources give the agent context. `ifran://deployment` is the merged metamodel and deployment model, with
+credentials such as passwords, tokens, the Kubernetes join command and SIM keys hidden. `ifran://guide/networks` tells
+the agent how to write a network.
 
-- Actions take minutes, so the tools that act on the network start one in the background and return an `action`
-  handle; `ifran_get_actions(action=..., wait_seconds=100)` answers when it is done or failed, and why, or after
-  100 s (at most 110 s, so the call stays under the clients' 120 s limit): call it again while it runs. One action
-  runs at a time. `ifran_deploy(layer="network")` provisions the machines that are not yet, then deploys, in one
-  action, every layer not deployed yet, and stops at the first that fails.
-- The server reads its two files again when they change on disk (a notebook, a hand edit), except while an action
-  runs.
-- Long answers (log lines, actions) come in pages: an answer's `next_cursor`, passed back as `cursor`, gives the next.
-- After each action, the updated deployment model is written back to its file, and the action is recorded in
-  `ifran_actions.jsonl` next to it (when, which tool, which arguments, the outcome).
-- `--read-only` leaves out the tools that act on the network. `ifran_run_command` can change anything on the
-  machines, so it is only served with `--allow-commands`. `ifran_unprovision`, `ifran_remove` and `ifran_run_command`
-  are marked destructive, so clients ask before each call. Tool calls are limited to 60 a minute.
-- The server has no authentication: `ifran-mcp` talks over stdio to the client that started it or, with
-  `--http PORT`, over HTTP on 127.0.0.1 only. It logs on stderr (`--log-level`, `INFO` by default).
+## How it behaves
+
+Actions take minutes, so the tools that act on the network start them in the background and return an `action`
+handle at once. `ifran_get_actions(action=..., wait_seconds=100)` answers when the action is done or has failed, and
+why, or after 100 seconds if it is still running, in which case the agent calls it again. The wait is capped at 110
+seconds so that each call stays under the 120-second limit of MCP clients. Only one action runs at a time.
+`ifran_deploy(layer="network")` is a single action: it provisions the machines that are not provisioned yet, deploys
+every layer that is not deployed yet, and stops at the first layer that fails.
+
+The server reads its two files again whenever they change on disk, for example after a notebook or a hand edit,
+except while an action runs. After each action, it writes the updated deployment model back to its file and records
+the action in `ifran_actions.jsonl` next to it, with the time, the tool, its arguments and the outcome. Long answers,
+such as log lines and the list of actions, come in pages: passing an answer's `next_cursor` back as `cursor` gives the
+next page.
+
+Several options limit what an agent can do. `--read-only` leaves out every tool that acts on the network.
+`ifran_run_command` can change anything on the machines, so it is served only with `--allow-commands`.
+`ifran_unprovision`, `ifran_remove` and `ifran_run_command` are marked destructive, so clients ask before each call.
+Tool calls are limited to 60 a minute.
+
+The server has no authentication. It talks over stdio to the client that started it or, with `--http PORT`, over HTTP
+on 127.0.0.1 only. It logs on stderr, at the level `--log-level` sets (`INFO` by default).
 
 ## A new network
 
-An agent can write the network itself, from a request such as "OCUDU ZMQ, 2 CUs, 3 DUs and 3 UEs on 6 xlarge VMs".
-The `new_network` prompt guides it:
+An agent can write the network itself from a request such as "OCUDU ZMQ, 2 CUs, 3 DUs and 3 UEs on 6 xlarge VMs".
+The `new_network` prompt guides it through four steps.
 
-1. It reads `ifran://guide/networks`, then writes the two models: the guide gives IFRAN's defaults, the references
-   between components, node roles and provisioners, and the rules of each implementation.
-2. `ifran_check_network` checks them as IFRAN would, without creating anything:
-   - **IFRAN's parsing:** unknown fields and wrong values, with their path.
-   - **IFRAN's references:** every reference between components (a DU's CU-CP, a UE's DU, a gNB's AMF...), resolved
-     as IFRAN resolves them when it deploys each layer. To get there, each layer's manager is built in turn on copies
-     of the models, with the layers before it marked as installed.
-   - **What IFRAN only meets while deploying:** each machine's provisioner, and node roles that let Kubernetes place
-     each component.
-   - **What IFRAN does not check:** identities that must differ (gNB IDs, DU IDs and cells of one CU, SUPIs), and one
-     UE per DU with OCUDU over ZMQ.
-3. The agent shows the user the summary: machines with their flavor and what each may run, and the components with
-   what they connect to.
-4. `ifran_new_network` saves both files (the previous ones are kept with the time as a suffix), then
+1. The agent reads `ifran://guide/networks` and writes the two models. The guide gives IFRAN's defaults, the
+   references between components, the node roles and provisioners, and the rules of each implementation.
+2. `ifran_check_network` checks the models as IFRAN would, without creating anything. It reports unknown fields and
+   wrong values with their path, as IFRAN's parser does. It resolves every reference between components, such as a
+   DU's CU-CP, a UE's DU or a gNB's AMF, the way IFRAN resolves them when it deploys each layer: it builds each layer's
+   manager in turn, on copies of the models, with the layers before it marked as installed. It also checks what IFRAN
+   meets only while deploying, which is each machine's provisioner and the node roles that let Kubernetes place each
+   component. Finally, it checks what IFRAN does not check at all: identities that must differ (gNB IDs, the DU IDs
+   and cells of one CU, SUPIs), and one UE per DU with OCUDU over ZMQ.
+3. The agent shows the user the summary: the machines with their flavor and what each may run, and the components
+   with what they connect to.
+4. `ifran_new_network` saves both files, keeping the previous ones with the time as a suffix. Then
    `ifran_deploy(layer="network")` creates the machines and deploys every layer.
 
 ## From a notebook
 
-`serve` runs the server in the background over HTTP, on this machine only:
+In a notebook, `serve` runs the server in the background over HTTP, reachable from this machine only:
 
 ```python
 from ifran_mcp import IfranTools, build_server, serve
@@ -91,14 +99,13 @@ await mcp.stop()
 
 ## For servers built on IFRAN
 
-A server for a library built on IFRAN, such as `nador-mcp`, is built with the same parts, so an agent uses both the
-same way:
+A server for a library built on IFRAN, such as `nador-mcp`, is made from the same parts, so an agent uses both
+servers the same way. `ifran_mcp.serving` declares tools, resources and prompts (`Tool`, `Resource`, `Prompt`) with
+their annotations (`READS`, `CHANGES`, `REMOVES`, `RUNS`). Its `make_server` names each tool after its server and adds
+the rate limit, and it also provides pages (`Cursor`), waiting for an action (`WaitSeconds`) and `serve` over HTTP.
+`ifran_mcp.actions` provides `ActionRunner`, which runs actions one at a time behind handles and records them in a
+JSON-lines file.
 
-- `ifran_mcp.serving`: tool, resource and prompt declarations (`Tool`, `Resource`, `Prompt`, the annotations
-  `READS`, `CHANGES`, `REMOVES`, `RUNS`), `make_server`, which names each tool after its server, the rate limit, pages
-  (`Cursor`), waiting for an action (`WaitSeconds`), and `serve` over HTTP;
-- `ifran_mcp.actions`: `ActionRunner`, actions with handles, one at a time, recorded in a JSON-lines file.
-
-IFRAN owns the deployment model: only `ifran-mcp` writes it, and the other server reads that file. When the other
+IFRAN owns the deployment model. Only `ifran-mcp` writes it, and the other server reads that file. When the other
 server needs settings in the network, it says which ones, and the agent applies them with `ifran_configure` before
 deploying the layer.
