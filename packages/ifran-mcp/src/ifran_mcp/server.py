@@ -13,10 +13,10 @@ from ifran_mcp.serving import (
     Prompt,
     Resource,
     Tool,
-    add_options,
-    in_files_folder,
+    add_common_options,
     make_server,
-    start,
+    run_server,
+    shared_file_path,
 )
 from ifran_mcp.tools import IfranTools
 
@@ -122,15 +122,15 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--allow-commands", action="store_true", help="serve ifran_run_command, which runs any command on the machines"
     )
-    add_options(parser)
+    add_common_options(parser)
     args = parser.parse_args(argv)
     if args.read_only and args.allow_commands:
         parser.error("--read-only and --allow-commands cannot be used together")
     tools = IfranTools.from_files(
-        args.metamodel or in_files_folder("metamodel.yaml"),
-        args.deployment_model or in_files_folder("deployment_model.yaml"),
+        args.metamodel or shared_file_path("metamodel.yaml"),
+        args.deployment_model or shared_file_path("deployment_model.yaml"),
     )
-    start(build_server(tools, read_only=args.read_only, allow_commands=args.allow_commands), args)
+    run_server(build_server(tools, read_only=args.read_only, allow_commands=args.allow_commands), args)
 
 
 if __name__ == "__main__":

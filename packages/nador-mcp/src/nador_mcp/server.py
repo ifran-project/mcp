@@ -18,10 +18,10 @@ from ifran_mcp.serving import (
     Prompt,
     Resource,
     Tool,
-    add_options,
-    in_files_folder,
+    add_common_options,
     make_server,
-    start,
+    run_server,
+    shared_file_path,
 )
 from nador_mcp.tools import NadorTools
 
@@ -193,21 +193,21 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--prometheus-url", help="reach Prometheus at this URL instead of an SSH tunnel")
     parser.add_argument("--loki-url", help="reach Loki at this URL instead of an SSH tunnel")
     parser.add_argument("--read-only", action="store_true", help="leave out the tools that change something")
-    add_options(parser)
+    add_common_options(parser)
     args = parser.parse_args(argv)
-    metamodel = args.metamodel or in_files_folder("metamodel.yaml")
-    model = Path(args.model or in_files_folder("monitoring_model.yaml"))
+    metamodel = args.metamodel or shared_file_path("metamodel.yaml")
+    model = Path(args.model or shared_file_path("monitoring_model.yaml"))
     monitoring = MonitoringManagement.from_yaml_files(metamodel, model) if model.is_file() else None
-    ifran_model = args.ifran_model or in_files_folder("deployment_model.yaml")
+    ifran_model = args.ifran_model or shared_file_path("deployment_model.yaml")
     if not args.ifran_model and monitoring is not None and not ifran_model.is_file():
         ifran_model = None  # saved monitoring and no IFRAN file: the network is the one saved with the monitoring
     tools = NadorTools(
         monitoring,
-        runs=args.runs or in_files_folder("runs"),
+        runs=args.runs or shared_file_path("runs"),
         ifran_model_file=ifran_model,
         metamodel_file=metamodel,
         model_file=model,
         prometheus_url=args.prometheus_url,
         loki_url=args.loki_url,
     )
-    start(build_server(tools, read_only=args.read_only, finish_on_exit=True), args)
+    run_server(build_server(tools, read_only=args.read_only, finish_on_exit=True), args)

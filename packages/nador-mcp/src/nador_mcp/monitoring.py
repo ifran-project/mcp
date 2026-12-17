@@ -12,7 +12,7 @@ from pydantic import Field
 
 from ifran_mcp.results import Action
 from nador_mcp import results
-from nador_mcp.base import NadorBase, ran_needs
+from nador_mcp.base import NadorBase, ran_changes_needed
 
 ProfileYAML = Annotated[str, Field(description="The monitoring profile (YAML), as nador://guide/profiles describes")]
 
@@ -27,7 +27,7 @@ class MonitoringTools(NadorBase):
         network, and says which RAN settings ran_kpis or csi need first (as ifran_configure arguments). It answers
         with the problems to fix, warnings, and the metrics and targets it would deploy. Read nador://guide/profiles.
         """
-        return self._check(profile)[0]
+        return self._check_and_build(profile)[0]
 
     async def deploy_monitoring(self, profile: ProfileYAML) -> Action:
         """Deploy NADOR's monitoring on the network with this profile, once nador_check_profile finds no problem.
@@ -38,7 +38,7 @@ class MonitoringTools(NadorBase):
         """
         if self._monitoring is not None or self._deploying:
             raise ToolError("Monitoring is deployed already: nador_set_metric and nador_remove_metric change it")
-        result, monitoring = self._check(profile)
+        result, monitoring = self._check_and_build(profile)
         if not result.ok or monitoring is None:
             raise ToolError("nador_check_profile finds problems: " + "; ".join(result.problems))
         self._deploying = True
@@ -50,9 +50,9 @@ class MonitoringTools(NadorBase):
             finally:
                 self._deploying = False
             self._monitoring = monitoring
-            self._ifran_mtime = self._ifran_mtimes()
+            self._ifran_times_read = self._ifran_file_times()
             output = {"metrics": ", ".join(result.metrics), "targets": ", ".join(result.targets)}
-            if self._save():
+            if self._save_monitoring_model():
                 output["model"] = str(self.model_file)
             if result.warnings:
                 output["warnings"] = "; ".join(result.warnings)
@@ -82,17 +82,17 @@ class MonitoringTools(NadorBase):
 
         return self.actions.start("remove_monitoring", {}, work)
 
-    def _check(self, profile: str) -> tuple[results.ProfileCheck, MonitoringManagement | None]:
+    def _check_and_build(self, profile: str) -> tuple[results.ProfileCheck, MonitoringManagement | None]:
         """The check of a profile, and the monitoring it would deploy when there is no problem."""
 
         def refused(*problems: str) -> tuple[results.ProfileCheck, None]:
             """A check that found these problems."""
             return results.ProfileCheck(ok=False, problems=list(problems), warnings=[], metrics=[], targets=[]), None
 
-        config, parse_problems = self._parsed(profile)
+        config, parse_problems = self._parse_profile(profile)
         if config is None:
             return refused(*parse_problems)
-        network = self._network()
+        network = self._network_from_ifran_files()
         ran = network.deployment_model.ran.components
         problems = self._ran_problems(config)
         if not all(component.is_installed for component in ran.values()):
@@ -102,7 +102,7 @@ class MonitoringTools(NadorBase):
             plan = monitoring.plan()
         except (ValueError, KeyError, ReferenceNotFoundError) as error:
             return refused(*problems, f"targets: {error}")
-        warnings = _attached_ues(network, config) + _unserved_ports(config, ran)
+        warnings = _attached_ues_warning(network, config) + _unserved_ports_warning(config, ran)
         metrics = [name for name in Metrics.model_fields if config.metrics.get(name) is not None]
         targets = [f"{target.component} ({target.role or 'scraped'})" for target in plan.targets]
         return (
@@ -114,9 +114,9 @@ class MonitoringTools(NadorBase):
 
     def _ran_problems(self, config: Any) -> list[str]:
         """What the RAN lacks for this profile: settings to apply before deploying it, or being deployed at all."""
-        ran = self._network().deployment_model.ran.components
+        ran = self._network_from_ifran_files().deployment_model.ran.components
         not_installed = sorted(name for name, component in ran.items() if not component.is_installed)
-        components, problems = ran_needs(self._network(), config)  # on a copy of the network
+        components, problems = ran_changes_needed(self._network_from_ifran_files(), config)  # on a copy of the network
         if components:
             deploy = "ifran_deploy(layer='ran')"
             if len(not_installed) < len(ran):
@@ -133,7 +133,7 @@ class MonitoringTools(NadorBase):
             )
         return problems
 
-    def _parsed(self, profile: str) -> tuple[Any, list[str]]:
+    def _parse_profile(self, profile: str) -> tuple[Any, list[str]]:
         """The profile as NADOR reads it (every metric and option written out), or why it cannot be read."""
         if self._monitoring is not None:
             return None, ["Monitoring is deployed already: nador_set_metric and nador_remove_metric change it"]
@@ -149,7 +149,7 @@ class MonitoringTools(NadorBase):
             return None, [line.strip(" -") for line in str(error).splitlines()[1:]] or [str(error)]
 
 
-def _attached_ues(network: Any, config: Any) -> list[str]:
+def _attached_ues_warning(network: Any, config: Any) -> list[str]:
     """A warning when UEs attached before the session sniffers, which then miss their sessions."""
     attached = sorted(name for name, ue in network.deployment_model.ues.items() if getattr(ue, "is_installed", False))
     if not attached or not config.needs_session_stack:
@@ -161,7 +161,7 @@ def _attached_ues(network: Any, config: Any) -> list[str]:
     return [warning]
 
 
-def _unserved_ports(config: Any, ran: dict[str, Any]) -> list[str]:
+def _unserved_ports_warning(config: Any, ran: dict[str, Any]) -> list[str]:
     """The OAI RAN targets whose metrics_port nothing serves: only NADOR's OAI charts, set by ran_kpis, serve it."""
     return [
         f"{target.component}: nothing serves metrics_port {target.metrics_port} before ran_kpis is on (NADOR's OAI "

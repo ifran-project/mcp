@@ -27,9 +27,9 @@ from nador.probes import HOST_PROBES
 from pydantic import Field
 
 from ifran_mcp.results import Action
-from ifran_mcp.serving import Cursor, log_lines, page_start
+from ifran_mcp.serving import Cursor, log_lines, read_cursor
 from nador_mcp import results
-from nador_mcp.base import NadorBase, ran_needs
+from nador_mcp.base import NadorBase, ran_changes_needed
 
 MAX_POINTS = 120  # per series
 MAX_LINE_CHARS = 500  # per log line
@@ -59,7 +59,7 @@ class MetricTools(NadorBase):
         step = max(1, minutes * 60 // MAX_POINTS)
         query = self.catalog[name]
         async with self._prometheus() as url:
-            payload = await _prometheus_read(query_range, url, query, start, end, f"{step}s")
+            payload = await _read_prometheus(query_range, url, query, start, end, f"{step}s")
         if payload.get("status") != "success":
             raise ToolError(f"Prometheus: {payload.get('error', payload)}")
         wanted = labels or {}
@@ -69,8 +69,8 @@ class MetricTools(NadorBase):
         series = [
             results.Series(
                 labels=item["metric"],
-                points=[(float(t), _number(v)) for t, v in item["values"]],
-                last=_number(item["values"][-1][1]) if item["values"] else None,
+                points=[(float(t), _finite_or_none(v)) for t, v in item["values"]],
+                last=_finite_or_none(item["values"][-1][1]) if item["values"] else None,
             )
             for item in matching[:max_series]
         ]
@@ -125,10 +125,10 @@ class MetricTools(NadorBase):
         status: dict[str, list[str]] = {}
         errors: dict[str, str] = {}
         async with self._prometheus() as url:
-            targets = await _prometheus_read(check_targets, url)
+            targets = await _read_prometheus(check_targets, url)
             for name in names or list(self.catalog):
                 try:
-                    payload = await _prometheus_read(query_range, url, self.catalog[name], start, end, "15s")
+                    payload = await _read_prometheus(query_range, url, self.catalog[name], start, end, "15s")
                 except ToolError as error:
                     errors[name] = str(error)
                     continue
@@ -173,24 +173,24 @@ class MetricTools(NadorBase):
         quiet_layers leaves out the gNB/CU/DU lines of these layers below keep_from, in OCUDU and OAI logs, as an
         experiment run's loki_drop does; use it to see past chatty layers (OCUDU's PHY at info writes a line per slot).
         """
-        matchers = [f"namespace={_quote(namespace)}" if namespace else 'namespace=~".+"']
+        matchers = [f"namespace={_logql_string(namespace)}" if namespace else 'namespace=~".+"']
         if pod:
-            matchers.append(f"pod=~{_quote(re.escape(pod) + '.*')}")
+            matchers.append(f"pod=~{_logql_string(re.escape(pod) + '.*')}")
         if container:
-            matchers.append(f"container={_quote(container)}")
+            matchers.append(f"container={_logql_string(container)}")
         try:
             dropped = [BLANK_LINE, *(ran_log_filter(quiet_layers, keep_from) if quiet_layers else [])]
         except ValueError as error:
             raise ToolError(str(error)) from error
-        selector = log_query("{" + ", ".join(matchers) + "}" + (f" |= {_quote(contains)}" if contains else ""), dropped)
+        streams = "{" + ", ".join(matchers) + "}"  # which pods and containers
+        text_filter = f" |= {_logql_string(contains)}" if contains else ""
+        query = log_query(streams + text_filter, dropped)
         now = time.time_ns()
         start_ns = now - minutes * 60 * 1_000_000_000
-        end_ns = page_start(cursor) or now  # a cursor is the time of the oldest line read so far
+        end_ns = read_cursor(cursor) or now  # a cursor is the time of the oldest line read so far
         async with self._loki() as url:
             try:
-                records = await asyncio.to_thread(
-                    query_logs, url, selector, start_ns, end_ns, limit, direction="backward"
-                )
+                records = await asyncio.to_thread(query_logs, url, query, start_ns, end_ns, limit, direction="backward")
             except (OSError, ValueError, RuntimeError) as error:
                 raise ToolError(f"Loki: {error}") from error
         lines = [
@@ -205,7 +205,7 @@ class MetricTools(NadorBase):
         ]
         oldest = min((int(record["timestamp_ns"]) for record in records), default=None)
         return results.LogLines(
-            selector=selector,
+            query=query,
             dropped_lines_matching=dropped,
             minutes=minutes,
             lines=lines,
@@ -227,7 +227,7 @@ class MetricTools(NadorBase):
         rntis = []
         if model.monitoring.metrics.ran_kpis or model.monitoring.metrics.csi:
             async with self._prometheus() as url:
-                payload = await _prometheus_read(http_json, f"{url.rstrip('/')}/api/v1/query", {"query": "ran_ue_info"})
+                payload = await _read_prometheus(http_json, f"{url.rstrip('/')}/api/v1/query", {"query": "ran_ue_info"})
             rntis = [item["metric"] for item in payload.get("data", {}).get("result", [])]
         return results.UeContext(inventory=inventory, rntis=rntis)
 
@@ -262,13 +262,15 @@ class MetricTools(NadorBase):
         if not running:
             if not deployed:
                 raise ToolError(f"{metric} is not deployed: there is nothing to stop")
-            change = self._changing(metric, lambda m: m.stop(metric, quiet=True))
-            return await self._now("set_metric", arguments, change)
+            change = self._metric_change_work(metric, lambda m: m.stop(metric, quiet=True))
+            return await self._run_now("set_metric", arguments, change)
         if deployed and options is None:
-            change = self._changing(metric, lambda m: m.start(metric, imsis=imsis, slices=slices, at=at, quiet=True))
-            return await self._now("set_metric", arguments, change)
-        options = self._peer_address(_with_defaults(metric, True if options is None else options))
-        self._profile_with(metric, options)  # refuses missing or wrong options now, not in the background
+            change = self._metric_change_work(
+                metric, lambda m: m.start(metric, imsis=imsis, slices=slices, at=at, quiet=True)
+            )
+            return await self._run_now("set_metric", arguments, change)
+        options = self._peer_as_address(_options_with_defaults(metric, True if options is None else options))
+        self._profile_with_options(metric, options)  # refuses missing or wrong options now, not in the background
         if metric in RAN_METRICS:
             needed = self._ran_settings(metric, options)
             if needed.problems:
@@ -282,13 +284,13 @@ class MetricTools(NadorBase):
             if any(scope.values()):
                 await monitoring.start(metric, imsis=imsis, slices=slices, at=at, quiet=True)
 
-        return self.actions.start("set_metric", arguments, self._changing(metric, deploy))
+        return self.actions.start("set_metric", arguments, self._metric_change_work(metric, deploy))
 
     async def remove_metric(self, metric: Metric) -> Action:
         """Remove a metric: uninstall the Helm releases nothing else needs, in the background; its data stops."""
         if not self.monitoring.deployment_model.monitoring.metrics.available(metric):
             raise ToolError(f"{metric} is not deployed: nador_get_monitoring lists the deployed metrics")
-        work = self._changing(metric, lambda m: m.remove_probe(metric, quiet=True))
+        work = self._metric_change_work(metric, lambda m: m.remove_probe(metric, quiet=True))
         return self.actions.start("remove_metric", {"metric": metric}, work)
 
     def get_ran_settings(
@@ -305,9 +307,9 @@ class MetricTools(NadorBase):
         nador_set_metric deploys the metric. satisfied says whether IFRAN's deployment model has them already; steps
         says in which order, also when the RAN is deployed already.
         """
-        return self._ran_settings(metric, _with_defaults(metric, options))
+        return self._ran_settings(metric, _options_with_defaults(metric, options))
 
-    def _peer_address(self, options: dict[str, Any] | bool) -> dict[str, Any] | bool:
+    def _peer_as_address(self, options: dict[str, Any] | bool) -> dict[str, Any] | bool:
         """The options with a ``peer`` written as a node's name replaced by its address, as NADOR takes it."""
         if not isinstance(options, dict) or not isinstance(options.get("peer"), str):
             return options
@@ -315,7 +317,7 @@ class MetricTools(NadorBase):
         address = node.ssh_info.hostname if node is not None and node.ssh_info is not None else None
         return options | {"peer": address} if address else options
 
-    def _profile_with(self, metric: str, options: dict[str, Any] | bool) -> Any:
+    def _profile_with_options(self, metric: str, options: dict[str, Any] | bool) -> Any:
         """The monitoring profile with ``metric`` set to ``options``, as NADOR validates it."""
         data = self.monitoring.deployment_model.monitoring.model_dump(mode="python")
         data["metrics"][GROUP_OF[metric]][profile_key(metric)] = options
@@ -326,10 +328,10 @@ class MetricTools(NadorBase):
 
     def _ran_settings(self, metric: str, options: dict[str, Any] | bool) -> results.RanSettings:
         """The RAN settings a metric needs with these options, and the steps to apply them."""
-        config = self._profile_with(metric, options)
-        ran = self._ifran()
+        config = self._profile_with_options(metric, options)
+        ran = self._ifran_network()
         installed = any(c.is_installed for c in ran.deployment_model.ran.components.values())
-        components, problems = ran_needs(ran, config)
+        components, problems = ran_changes_needed(ran, config)
         arguments = {"layer": "ran", "components": components}
         steps = None
         if components:
@@ -346,7 +348,7 @@ class MetricTools(NadorBase):
         )
 
 
-async def _prometheus_read[T](function: Callable[..., T], *args: object) -> T:
+async def _read_prometheus[T](function: Callable[..., T], *args: object) -> T:
     """A read of Prometheus, in a thread; a failure is a tool error, not a crash."""
     try:
         return await asyncio.to_thread(function, *args)
@@ -354,13 +356,13 @@ async def _prometheus_read[T](function: Callable[..., T], *args: object) -> T:
         raise ToolError(f"Prometheus: {error}") from error
 
 
-def _number(value: str) -> float | None:
+def _finite_or_none(value: str) -> float | None:
     """A Prometheus value; None for NaN or infinity, which JSON cannot carry."""
     number = float(value)
     return number if math.isfinite(number) else None
 
 
-def _with_defaults(metric: str, options: dict[str, Any] | bool) -> dict[str, Any] | bool:
+def _options_with_defaults(metric: str, options: dict[str, Any] | bool) -> dict[str, Any] | bool:
     """A metric's options, the ones not given at their defaults (required ones stay missing, for NADOR to name)."""
     model = next(arg for arg in get_args(Metrics.model_fields[metric].annotation) if arg is not type(None))
     if options is False or not getattr(model, "model_fields", None):
@@ -374,6 +376,6 @@ def _with_defaults(metric: str, options: dict[str, Any] | bool) -> dict[str, Any
     return defaults | given
 
 
-def _quote(value: str) -> str:
+def _logql_string(value: str) -> str:
     """A LogQL string literal."""
     return json.dumps(value)

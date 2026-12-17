@@ -102,7 +102,7 @@ Tools that change something, marked as such for the client and left out by `--re
 | `nador_mark_section` | mark where a named part of an experiment starts (a handover, a load level); it ends at the next mark, or when the experiment ends |
 
 `nador_query_metric` only reads catalog metrics, not arbitrary PromQL, and every answer says what it was computed from
-(query, selector, time range), so an agent's conclusion can be checked.
+(query, time range), so an agent's conclusion can be checked.
 
 ## How it follows MCP
 

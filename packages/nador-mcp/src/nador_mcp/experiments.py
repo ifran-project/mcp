@@ -10,7 +10,7 @@ from nador.artifacts import ExperimentRun, iperf_summary
 from nador.artifacts.timeline import safe_name
 from pydantic import Field
 
-from ifran_mcp.serving import PAGE, Cursor, next_cursor, page_start
+from ifran_mcp.serving import PAGE, Cursor, next_cursor, read_cursor
 from nador_mcp import results
 from nador_mcp.base import Experiment, NadorBase
 
@@ -65,7 +65,7 @@ class ExperimentTools(NadorBase):
             return {"experiment": handle}
 
         arguments = {"name": name, "all_metrics": all_metrics, "max_minutes": max_minutes}
-        await self._now("start_experiment", arguments, work)
+        await self._run_now("start_experiment", arguments, work)
         return results.ExperimentStarted(experiment=handle, directory=str(directory))
 
     async def mark_section(
@@ -80,7 +80,7 @@ class ExperimentTools(NadorBase):
 
         The marks are in the run's timeline, so its metrics and logs can be read part by part.
         """
-        recording = self._experiment(experiment)
+        recording = self._get_experiment(experiment)
         ended = recording.section[0] if recording.section else None
         if name is None and ended is None:
             raise ToolError("No section is open: pass a name to start one")
@@ -92,19 +92,19 @@ class ExperimentTools(NadorBase):
             else:
                 recording.start_section(name)
 
-        await self._now("mark_section", {"experiment": experiment, "name": name}, work)
+        await self._run_now("mark_section", {"experiment": experiment, "name": name}, work)
         return results.Section(experiment=experiment, started=name, ended=ended, time=time.time())
 
     async def finish_experiment(self, experiment: ExperimentHandle) -> results.Run:
         """End the experiment (and its marked section) and collect its evidence (metrics, logs...); return the run."""
-        self._experiment(experiment)
+        self._get_experiment(experiment)
 
         async def work() -> dict[str, str]:
             """End the run, which collects its evidence."""
             await self._end_experiment(experiment)
             return {"status": str(self.read_run(experiment).status)}
 
-        await self._now("finish_experiment", {"experiment": experiment}, work)
+        await self._run_now("finish_experiment", {"experiment": experiment}, work)
         return self.read_run(experiment)
 
     async def finish_open_experiments(self) -> None:
@@ -115,7 +115,7 @@ class ExperimentTools(NadorBase):
     def list_runs(self, cursor: Cursor = None) -> results.RunList:
         """List the experiment runs of the runs folder, newest first, with their number of warnings."""
         paths = sorted(self.runs.glob("*/experiment_metadata.json"), reverse=True)
-        start = page_start(cursor)
+        start = read_cursor(cursor)
         entries = []
         for path in paths[start : start + PAGE]:
             metadata = json.loads(path.read_text())
@@ -133,7 +133,7 @@ class ExperimentTools(NadorBase):
         self, run: Annotated[str, Field(description="A run from nador_list_runs (or an experiment handle)")]
     ) -> results.Run:
         """Read an experiment run: its outcome, warnings, timeline, collection errors, iperf3 results and files."""
-        directory = self._run_directory(run)
+        directory = self._run_folder(run)
         metadata = json.loads((directory / "experiment_metadata.json").read_text())
         recap = directory / "timeline_recap.txt"
         iperf = iperf_summary(directory)

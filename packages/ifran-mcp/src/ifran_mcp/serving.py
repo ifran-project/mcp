@@ -50,7 +50,7 @@ def log_lines(text: str) -> list[str]:
     return [line for line in COLORS.sub("", text).splitlines() if line.strip()]
 
 
-def page_start(cursor: str | None) -> int:
+def read_cursor(cursor: str | None) -> int:
     """The offset where the page of ``cursor`` starts (0 for the first page)."""
     if cursor is None:
         return 0
@@ -113,7 +113,7 @@ class RateLimit:
         return await call_next(ctx)
 
 
-def find_ansible() -> None:
+def put_scripts_on_path() -> None:
     """Put this Python's scripts folder first on the PATH: IFRAN runs ansible-playbook from it."""
     scripts = sysconfig.get_path("scripts")
     path = os.environ.get("PATH", "")
@@ -133,7 +133,7 @@ def make_server(
     lifespan: Callable[[MCPServer], contextlib.AbstractAsyncContextManager[None]] | None = None,
 ) -> MCPServer:
     """An MCP server of the package ``name``, whose tools are served as ``<name>_<function>``, in this order."""
-    find_ansible()  # an MCP client starts the server without activating its Python environment
+    put_scripts_on_path()  # an MCP client starts the server without activating its Python environment
     server = MCPServer(
         name,
         title=name.upper(),
@@ -162,14 +162,14 @@ def make_server(
     return server
 
 
-def in_files_folder(name: str) -> Path:
+def shared_file_path(name: str) -> Path:
     """A file of the folder both servers share ($IFRAN_MCP_FILES or ~/.ifran-mcp), made if missing."""
     folder = Path(os.environ.get(FILES_VARIABLE) or FILES_FOLDER).expanduser()
     folder.mkdir(parents=True, exist_ok=True)
     return folder / name
 
 
-def add_options(parser: argparse.ArgumentParser) -> None:
+def add_common_options(parser: argparse.ArgumentParser) -> None:
     """Add the options every server's command shares: --http and --log-level."""
     parser.add_argument("--http", type=int, metavar="PORT", help="serve over HTTP on 127.0.0.1:PORT instead of stdio")
     parser.add_argument(
@@ -177,7 +177,7 @@ def add_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def start(server: MCPServer, args: argparse.Namespace) -> None:
+def run_server(server: MCPServer, args: argparse.Namespace) -> None:
     """Serve ``server`` over stdio or HTTP, logging on stderr (stdout may carry MCP)."""
     logging.basicConfig(
         level=args.log_level, stream=sys.stderr, format="%(asctime)s %(levelname)s %(name)s: %(message)s"

@@ -236,8 +236,8 @@ async def test_logs_are_searched_by_pod_and_text_and_cut(http):
     server = nador({"ran_logs": True}, loki_url=http.url)
     answer = await call(server, "search_logs", namespace="ran", pod="oai-gnb", contains='RRC "complete"', limit=5)
     ((_, query),) = http.requests
-    selector = '{namespace="ran", pod=~"oai\\\\-gnb.*"} |= "RRC \\"complete\\"" !~ `^\\s*$`'  # blank lines left out
-    assert query["query"] == answer["selector"] == selector
+    expected = '{namespace="ran", pod=~"oai\\\\-gnb.*"} |= "RRC \\"complete\\"" !~ `^\\s*$`'  # blank lines left out
+    assert query["query"] == answer["query"] == expected
     assert (query["direction"], query["limit"]) == ("backward", "5")
     assert answer["lines"] == [
         {"time_ns": 1700000000000000000, "pod": "oai-gnb-0", "container": "gnb", "line": line[:500]}
@@ -281,7 +281,7 @@ async def test_chatty_ran_layers_can_be_left_out_of_a_search(http):
     ((_, query),) = http.requests
     dropped = [r"^\s*$", *ran_log_filter(["PHY"], "warning")]
     assert answer["dropped_lines_matching"] == dropped
-    assert query["query"] == answer["selector"] == log_query('{namespace="ran"}', dropped)
+    assert query["query"] == answer["query"] == log_query('{namespace="ran"}', dropped)
     assert "Unknown RAN log layer 'RADIO'" in await error(server, "search_logs", quiet_layers=["RADIO"])
     answer = await error(server, "search_logs", quiet_layers=["MAC"], keep_from="loud")
     assert "Input should be 'info', 'warning', 'error' or 'none'" in answer
@@ -382,8 +382,8 @@ async def test_every_change_is_recorded_with_the_state_before_and_after(ansible,
     assert stop["output"] == {"before": "running", "after": "deployed, stopped"}
     logged = [json.loads(line) for line in (tmp_path / "nador_actions.jsonl").read_text().splitlines()]
     assert [line["state"] for line in logged] == ["running", "done"]
-    assert tools.actions.lines().startswith(stop["started"][11:19] + " nador_set_metric {'metric': 'rtt'")
-    assert tools.actions.lines().endswith(": done in 0.0 s")
+    assert tools.actions.summary_lines().startswith(stop["started"][11:19] + " nador_set_metric {'metric': 'rtt'")
+    assert tools.actions.summary_lines().endswith(": done in 0.0 s")
 
 
 # Handover
@@ -581,7 +581,7 @@ def test_the_files_default_to_the_folder_of_ifran_mcps_and_options_name_others(m
     made = []
     monkeypatch.setattr(mcp_server, "NadorTools", lambda monitoring, **files: made.append((monitoring, files)))
     monkeypatch.setattr(mcp_server, "build_server", lambda *args, **kwargs: None)
-    monkeypatch.setattr(mcp_server, "start", lambda server, args: None)
+    monkeypatch.setattr(mcp_server, "run_server", lambda server, args: None)
     mcp_server.main([])
     mcp_server.main(["--runs", str(tmp_path / "elsewhere")])
     (monitoring, files), (_, moved) = made
@@ -945,7 +945,7 @@ async def test_only_the_last_run_read_is_kept_in_memory(tmp_path):
     first, second = recorded_run(tmp_path, "run1"), recorded_run(tmp_path, "run2")
     await call(server, "find_shifts", run=first)
     await call(server, "find_shifts", run=second)
-    assert list(tools._analysed) == list(tools._shifts_found) == [second]
+    assert list(tools._loaded_run) == list(tools._shifts_found) == [second]
 
 
 def test_the_example_profile_of_the_guide_is_one_nador_accepts():

@@ -45,49 +45,49 @@ class TrafficTools(NadorBase):
         nador_mark_section opened and left open is ended first, before the iperf3 setup, so sections never overlap
         (mark a new one after the tests if the experiment goes on).
         """
-        recording = self._experiment(experiment) if experiment else None
+        recording = self._get_experiment(experiment) if experiment else None
         ues = list(dict.fromkeys(clients))  # each UE once, in the order given
-        each: list[Literal["uplink", "downlink"]] = list(dict.fromkeys(directions))
-        plan: list[tuple[str, Literal["uplink", "downlink"]]] = [(c, d) for c in ues for d in each]
+        unique_directions: list[Literal["uplink", "downlink"]] = list(dict.fromkeys(directions))
+        plan: list[tuple[str, Literal["uplink", "downlink"]]] = [(ue, way) for ue in ues for way in unique_directions]
         tests: list[results.TrafficTest] = []
 
         async def work() -> dict[str, str]:
             """Set iperf3 up, then run each test in turn."""
-            ended = recording.section[0] if recording and recording.section else None
+            ended = recording.section[0] if recording and recording.section else None  # reported by the first test
             if recording is not None:
                 recording.end_section()  # before the iperf3 setup, which belongs to no section
-            iperf = await self._traffic_setup(ues, server, interface, physical_ues)
+            iperf = await self._iperf_setup(ues, server, interface, physical_ues)
             output = {}
             for client, direction in plan:
-                test = await self._traffic_test(
+                test = await self._run_iperf_test(
                     iperf, recording, client=client, direction=direction, seconds=seconds, ended=ended
                 )
                 ended = None
                 tests.append(test)
-                output[test.test] = _test_line(test)
+                output[test.test] = _test_summary(test)
             return output
 
         arguments = {"clients": ues, "directions": directions, "server": server, "interface": interface}
         arguments |= {"seconds": seconds, "physical_ues": physical_ues, "experiment": experiment}
         if len(plan) * seconds <= MAX_INLINE_TRAFFIC_SECONDS:
-            await self._now("run_traffic", arguments, work)
+            await self._run_now("run_traffic", arguments, work)
             return results.TrafficRun(tests=tests)
         action = self.actions.start("run_traffic", arguments, work)
-        return results.TrafficRun(tests=[], action=action.action, planned=[f"{c} {d}" for c, d in plan])
+        return results.TrafficRun(tests=[], action=action.action, planned=[f"{ue} {way}" for ue, way in plan])
 
-    async def _traffic_setup(self, clients: list[str], server: str, interface: str, physical_ues: bool) -> Iperf:
+    async def _iperf_setup(self, clients: list[str], server: str, interface: str, physical_ues: bool) -> Iperf:
         """The iperf3 setup of this server and interface, extended to the UEs it does not know yet."""
-        base = self._ifran()  # reads IFRAN's file again if it changed, which drops the setups
+        base = self._ifran_network()  # reads IFRAN's file again if it changed, which drops the setups
         key = (server, interface, physical_ues)
-        iperf = self._traffic.get(key)
+        iperf = self._iperf_setups.get(key)
         if iperf is None or any(client not in iperf.ue_ips for client in clients):
             every: list[str] = sorted({*clients, *(iperf.ue_ips if iperf else [])})
             manager = ProvisioningManagement(preceding=base) if physical_ues else UEManagement(preceding=base)
             iperf = await Iperf.setup(manager, server=server, interface=interface, clients=every)
-            self._traffic[key] = iperf
+            self._iperf_setups[key] = iperf
         return iperf
 
-    async def _traffic_test(
+    async def _run_iperf_test(
         self,
         iperf: Iperf,
         recording: Experiment | None,
@@ -98,15 +98,15 @@ class TrafficTools(NadorBase):
         ended: str | None,
     ) -> results.TrafficTest:
         """Run one iperf3 test; in an experiment, record it as a section timed by iperf3's report."""
-        self._tests += 1
-        name = f"{client}_{direction}_{self._tests}"
+        self._tests_run += 1
+        name = f"{client}_{direction}_{self._tests_run}"
         port = next(PORTS)
         await iperf.serve(port)
         called = time.time()
         report = await iperf.client(client, direction, seconds, port)
         saved = None
         if recording is not None:
-            recording.run.add_section(name, *(_traffic_window(report) or (called, time.time())))
+            recording.run.add_section(name, *(_iperf_time_window(report) or (called, time.time())))
             saved = str(recording.run.save_json(f"{name}.json", report))
         return results.TrafficTest(
             test=name,
@@ -118,7 +118,7 @@ class TrafficTools(NadorBase):
         )
 
 
-def _test_line(test: results.TrafficTest) -> str:
+def _test_summary(test: results.TrafficTest) -> str:
     """One test's result in an action's output: its throughput, or its error."""
     if test.error:
         return f"error: {test.error}"
@@ -137,7 +137,7 @@ def _throughput(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _traffic_window(report: dict[str, Any]) -> tuple[float, float] | None:
+def _iperf_time_window(report: dict[str, Any]) -> tuple[float, float] | None:
     """When the traffic ran, from an iperf3 report: its start (to the second) and its length; None without one."""
     try:
         start = float(report["start"]["timestamp"]["timesecs"])

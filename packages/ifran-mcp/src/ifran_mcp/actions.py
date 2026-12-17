@@ -14,7 +14,7 @@ from typing import Any
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ifran_mcp.results import Action, ActionList
-from ifran_mcp.serving import PAGE, next_cursor, page_start
+from ifran_mcp.serving import PAGE, next_cursor, read_cursor
 
 log = logging.getLogger(__name__)
 
@@ -37,8 +37,8 @@ class ActionRunner:
     ) -> Action:
         """Start ``work`` in the background and return its handle; ``when_done`` runs after it, even if it failed."""
         self._refuse_if_running()
-        action = self._new(tool, arguments)
-        task = asyncio.create_task(self._run(action, work, when_done))
+        action = self._new_action(tool, arguments)
+        task = asyncio.create_task(self._run_in_background(action, work, when_done))
         self._tasks[action.action] = task  # keep a reference until it ends
         task.add_done_callback(lambda _: self._tasks.pop(action.action, None))
         return action
@@ -54,8 +54,8 @@ class ActionRunner:
     async def run(self, tool: str, arguments: dict[str, Any], work: Work) -> Action:
         """Run ``work`` now, for a short change, recorded as an action; a failure is recorded, then raised again."""
         self._refuse_if_running()
-        action = self._new(tool, arguments)
-        await self._execute(action, work)
+        action = self._new_action(tool, arguments)
+        await self._run_and_record(action, work)
         return action
 
     def get(self, handle: str) -> Action:
@@ -64,7 +64,7 @@ class ActionRunner:
             raise ToolError(f"Unknown action {handle!r}: {self.server}_get_actions without action lists them")
         return self.actions[handle]
 
-    async def answer(self, handle: str | None, cursor: str | None, wait_seconds: float) -> ActionList:
+    async def get_actions(self, handle: str | None, cursor: str | None, wait_seconds: float) -> ActionList:
         """Answer ``<server>_get_actions``: one action (waiting for it to end), or a page of them."""
         if wait_seconds and handle is None:
             raise ToolError("wait_seconds needs an action: the handle of the action to wait for")
@@ -77,14 +77,14 @@ class ActionRunner:
         if handle is not None:
             return ActionList(actions=[self.get(handle)])
         newest = list(reversed(self.actions.values()))
-        start = page_start(cursor)
+        start = read_cursor(cursor)
         return ActionList(actions=newest[start : start + PAGE], next_cursor=next_cursor(start, PAGE, len(newest)))
 
     def running(self) -> Action | None:
         """The action being run, if any."""
         return next((action for action in self.actions.values() if action.state == "running"), None)
 
-    def lines(self) -> str:
+    def summary_lines(self) -> str:
         """The actions, one line each: ``12:04:31 deploy {'layer': 'core'}: done in 183.2 s``, or why it failed."""
         lines = []
         for action in self.actions.values():
@@ -102,7 +102,7 @@ class ActionRunner:
                 f"{running.action} ({running.tool}) is still running: {self.server}_get_actions tells when it ends"
             )
 
-    def _new(self, tool: str, arguments: dict[str, Any]) -> Action:
+    def _new_action(self, tool: str, arguments: dict[str, Any]) -> Action:
         """A new running action of the tool ``tool`` (named without the server's prefix), kept and recorded."""
         action = Action(
             action=f"action-{secrets.token_hex(4)}",
@@ -112,16 +112,16 @@ class ActionRunner:
             started=datetime.now(UTC).isoformat(timespec="seconds"),
         )
         self.actions[action.action] = action
-        self._record(action)
+        self._append_to_record_file(action)
         log.info("%s (%s) started", action.action, action.tool)
         return action
 
-    async def _run(self, action: Action, work: Work, when_done: Callable[[], None] | None) -> None:
+    async def _run_in_background(self, action: Action, work: Work, when_done: Callable[[], None] | None) -> None:
         """Run ``work`` in the background: a failure is kept in the action, not raised."""
         with suppress(Exception):
-            await self._execute(action, work, when_done)
+            await self._run_and_record(action, work, when_done)
 
-    async def _execute(self, action: Action, work: Work, when_done: Callable[[], None] | None = None) -> None:
+    async def _run_and_record(self, action: Action, work: Work, when_done: Callable[[], None] | None = None) -> None:
         """Run ``work`` for ``action`` and record how it ended; a failure is raised again."""
         start = time.monotonic()
         try:
@@ -140,10 +140,10 @@ class ActionRunner:
             action.seconds = round(time.monotonic() - start, 1)
             if when_done:
                 when_done()
-            self._record(action)
+            self._append_to_record_file(action)
             log.info("%s (%s) %s in %s s", action.action, action.tool, action.state, action.seconds)
 
-    def _record(self, action: Action) -> None:
+    def _append_to_record_file(self, action: Action) -> None:
         """Append the action's state to the record file."""
         self.record_file.parent.mkdir(parents=True, exist_ok=True)
         with self.record_file.open("a", encoding="utf-8") as f:
@@ -157,7 +157,7 @@ def write_atomically(path: Path, text: str) -> None:
     temporary.replace(path)
 
 
-def keep_previous(paths: list[Path]) -> list[str]:
+def archive_with_time(paths: list[Path]) -> list[str]:
     """Rename the existing files with the time as a suffix; return their new names."""
 
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")

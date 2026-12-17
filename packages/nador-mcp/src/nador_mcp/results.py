@@ -80,7 +80,7 @@ class LogLine(BaseModel):
 class LogLines(BaseModel):
     """The last log lines that matched (search_logs)."""
 
-    selector: str = Field(description="The LogQL query that was run")
+    query: str = Field(description="The LogQL query that was run")
     dropped_lines_matching: list[str] = Field(description="Patterns of the lines left out (quiet_layers)")
     minutes: int
     lines: list[LogLine]

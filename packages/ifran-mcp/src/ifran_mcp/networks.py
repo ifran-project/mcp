@@ -1,7 +1,7 @@
 """Checking a network an agent writes before anything is created, as IFRAN would and beyond.
 
-IFRAN resolves a layer's references only when it deploys that layer, so ``check`` builds every layer's manager at once,
-each on models where the layers before it are marked installed. It adds what IFRAN checks late or never.
+IFRAN resolves a layer's references only when it deploys that layer, so ``check_models`` builds every layer's manager
+at once, each on models where the layers before it are marked installed. It adds what IFRAN checks late or never.
 """
 
 import ipaddress
@@ -25,54 +25,54 @@ from pydantic import BaseModel, ValidationError
 from ifran_mcp.results import NetworkCheck, NetworkSummary, PlannedComponent, PlannedNode
 
 # The address a component is given while it is marked installed for the check (TEST-NET-1, never routed).
-PLACEHOLDER = ipaddress.ip_address("192.0.2.1")
-REHEARSED = (("core", CoreManagement), ("ric", RICManagement), ("ran", RANManagement), ("ues", UEManagement))
+PLACEHOLDER_ADDRESS = ipaddress.ip_address("192.0.2.1")
+LAYER_MANAGERS = (("core", CoreManagement), ("ric", RICManagement), ("ran", RANManagement), ("ues", UEManagement))
 HELM_LAYERS = ("core", "ric", "ran")
-ROLE = {"core": "core", "ric": "ric", "ran": "ran", "ues": "ue"}  # the node role each layer is scheduled on
-N2 = (RANComponentType.GNB, RANComponentType.CU, RANComponentType.CU_CP)  # what connects to the AMF
-CELLS = (RANComponentType.GNB, RANComponentType.DU)
+LAYER_ROLE = {"core": "core", "ric": "ric", "ran": "ran", "ues": "ue"}  # the node role each layer is scheduled on
+AMF_CLIENTS = (RANComponentType.GNB, RANComponentType.CU, RANComponentType.CU_CP)  # what connects to the AMF
+CELL_TYPES = (RANComponentType.GNB, RANComponentType.DU)
 MAX_PARSE_ERRORS = 20
 SECRET = re.compile(r"password|token|secret|passphrase|key", re.IGNORECASE)  # provisioner settings not shown
 
 
-def components(model: MetaModel | DeploymentModel, layer: str) -> dict[str, Any]:
+def layer_components(model: MetaModel | DeploymentModel, layer: str) -> dict[str, Any]:
     """The components of the core, the RIC or the RAN, in a metamodel or a deployment model."""
     return {"core": model.core, "ric": model.ric, "ran": model.ran}[layer].components
 
 
 def check_yaml(metamodel: str, deployment_model: str) -> tuple[NetworkCheck, MetaModel | None, DeploymentModel | None]:
-    """Parse the two models (YAML) with IFRAN, then check them as ``check`` does."""
-    parsed_metamodel, metamodel_problems = _parse(MetaModel, metamodel, "metamodel")
-    parsed_deployment, deployment_problems = _parse(DeploymentModel, deployment_model, "deployment_model")
+    """Parse the two models (YAML) with IFRAN, then check them with ``check_models``."""
+    parsed_metamodel, metamodel_problems = _parse_model(MetaModel, metamodel, "metamodel")
+    parsed_deployment, deployment_problems = _parse_model(DeploymentModel, deployment_model, "deployment_model")
     if parsed_metamodel is None or parsed_deployment is None:
         problems = metamodel_problems + deployment_problems
         return NetworkCheck(ok=False, problems=problems, warnings=[], summary=None), None, None
     assert isinstance(parsed_metamodel, MetaModel)
     assert isinstance(parsed_deployment, DeploymentModel)
-    result = check(parsed_metamodel, parsed_deployment)
-    result.warnings += _unknown_params(parsed_deployment, yaml.safe_load(deployment_model) or {})
+    result = check_models(parsed_metamodel, parsed_deployment)
+    result.warnings += _unknown_provisioner_params(parsed_deployment, yaml.safe_load(deployment_model) or {})
     return result, parsed_metamodel, parsed_deployment
 
 
-def check(metamodel: MetaModel, deployment_model: DeploymentModel) -> NetworkCheck:
+def check_models(metamodel: MetaModel, deployment_model: DeploymentModel) -> NetworkCheck:
     """IFRAN's own checks of every layer, then ours, and what the network would be."""
     try:
         base = BaseManagement(metamodel=metamodel, deployment_model=deployment_model)
         # The metamodel's components are now in the deployment model: check them against their implementation.
         DeploymentModel.model_validate(base.deployment_model.model_dump(mode="json"))
     except (ValidationError, ValueError) as exc:
-        return NetworkCheck(ok=False, problems=[f"deployment_model: {_error(exc)}"], warnings=[], summary=None)
-    problems, warnings = _rehearse(base)
-    nodes, placement_problems = _placement(base.metamodel, base.deployment_model)
-    own_problems, own_warnings = _own_checks(base.metamodel, base.deployment_model, nodes)
+        return NetworkCheck(ok=False, problems=[f"deployment_model: {_one_line(exc)}"], warnings=[], summary=None)
+    problems, warnings = _dry_run_layers(base)
+    nodes, placement_problems = _place_components(base.metamodel, base.deployment_model)
+    own_problems, own_warnings = _extra_checks(base.metamodel, base.deployment_model, nodes)
     problems += placement_problems + own_problems
-    warnings += own_warnings + _idle(nodes)
-    _shorten(nodes, base.metamodel)
-    summary = NetworkSummary(nodes=nodes, components=_components(base.metamodel, base.deployment_model))
+    warnings += own_warnings + _idle_nodes(nodes)
+    _shorten_can_run(nodes, base.metamodel)
+    summary = NetworkSummary(nodes=nodes, components=_planned_components(base.metamodel, base.deployment_model))
     return NetworkCheck(ok=not problems, problems=problems, warnings=warnings, summary=summary)
 
 
-def _parse(model: type[BaseModel], text: str, name: str) -> tuple[BaseModel | None, list[str]]:
+def _parse_model(model: type[BaseModel], text: str, name: str) -> tuple[BaseModel | None, list[str]]:
     """The model IFRAN parses from ``text``, or the problems, each with its path in the file."""
     try:
         data = yaml.safe_load(text) or {}
@@ -89,18 +89,18 @@ def _parse(model: type[BaseModel], text: str, name: str) -> tuple[BaseModel | No
         return None, problems
 
 
-def _rehearse(base: BaseManagement) -> tuple[list[str], list[str]]:
+def _dry_run_layers(base: BaseManagement) -> tuple[list[str], list[str]]:
     """Build each layer's manager in deployment order, as if the layers before it were installed."""
-    carrier = base
-    for index, (layer, manager) in enumerate(REHEARSED):
+    previous = base
+    for index, (layer, manager_class) in enumerate(LAYER_MANAGERS):
         try:
-            carrier = manager(preceding=carrier)
+            previous = manager_class(preceding=previous)
         except Exception as exc:  # IFRAN's error names the component and the reference
-            skipped = [name for name, _ in REHEARSED[index + 1 :]]
+            skipped = [name for name, _ in LAYER_MANAGERS[index + 1 :]]
             later = [f"{', '.join(skipped)} not checked yet: fix {layer} first"] if skipped else []
-            return [f"{layer}: {_error(exc)}"], later
+            return [f"{layer}: {_one_line(exc)}"], later
         if layer in HELM_LAYERS:
-            _mark_installed(components(carrier.deployment_model, layer))
+            _mark_installed(layer_components(previous.deployment_model, layer))
     return [], []
 
 
@@ -108,17 +108,17 @@ def _mark_installed(components: dict[str, Any]) -> None:
     """Mark the components installed, with a placeholder address, as the next layer's manager expects them."""
     for name, component in components.items():
         if not component.is_installed:
-            address = component.network_info or ([] if component.multus.enabled else PLACEHOLDER)
+            address = component.network_info or ([] if component.multus.enabled else PLACEHOLDER_ADDRESS)
             components[name] = component.model_copy(update={"is_installed": True, "network_info": address})
 
 
-def _placement(metamodel: MetaModel, model: DeploymentModel) -> tuple[list[PlannedNode], list[str]]:
+def _place_components(metamodel: MetaModel, model: DeploymentModel) -> tuple[list[PlannedNode], list[str]]:
     """The nodes with what each may run (by role, type or node_name), and the components no node may run."""
     roles = {name: {str(role) for role in node.roles} for name, node in model.nodes.items()}
     can_run: dict[str, list[str]] = defaultdict(list)
     problems = []
-    for layer, name, kind, deployed in scheduled(metamodel, model):
-        needed = {ROLE[layer]} | ({kind} if deployed.force_type_scheduling else set())
+    for layer, name, kind, deployed in scheduled_components(metamodel, model):
+        needed = {LAYER_ROLE[layer]} | ({kind} if deployed.force_type_scheduling else set())
         if deployed.node_name is not None:
             pinned = deployed.node_name
             if pinned not in roles:
@@ -141,8 +141,8 @@ def _placement(metamodel: MetaModel, model: DeploymentModel) -> tuple[list[Plann
             name=name,
             roles=sorted(roles[name]),
             provisioner=node.provisioner,
-            flavor=_flavor(model, name),
-            provisioning=_settings(model, name),
+            flavor=_vm_flavor(model, name),
+            provisioning=_provisioning_summary(model, name),
             can_run=can_run[name],
         )
         for name, node in model.nodes.items()
@@ -150,7 +150,7 @@ def _placement(metamodel: MetaModel, model: DeploymentModel) -> tuple[list[Plann
     return nodes, problems
 
 
-def _idle(nodes: list[PlannedNode]) -> list[str]:
+def _idle_nodes(nodes: list[PlannedNode]) -> list[str]:
     """The nodes no component can run on: their roles match no component's."""
     return [
         f"{node.name} runs nothing with the roles {node.roles}: a component needs its layer's role (core, ric, ran, "
@@ -160,27 +160,27 @@ def _idle(nodes: list[PlannedNode]) -> list[str]:
     ]
 
 
-def _shorten(nodes: list[PlannedNode], metamodel: MetaModel) -> None:
+def _shorten_can_run(nodes: list[PlannedNode], metamodel: MetaModel) -> None:
     """Name a whole layer a node can run, such as "every core component (10)", rather than each of its components."""
-    layers = {layer: list(components(metamodel, layer)) for layer in HELM_LAYERS}
+    layers = {layer: list(layer_components(metamodel, layer)) for layer in HELM_LAYERS}
     for node in nodes:
         for layer, names in layers.items():
             if len(names) > 3 and set(names) <= set(node.can_run):  # noqa: PLR2004 - a few names read well
                 node.can_run = [f"every {layer} component ({len(names)})"] + [n for n in node.can_run if n not in names]
 
 
-def scheduled(metamodel: MetaModel, model: DeploymentModel) -> Iterable[tuple[str, str, str, Any]]:
+def scheduled_components(metamodel: MetaModel, model: DeploymentModel) -> Iterable[tuple[str, str, str, Any]]:
     """The components Kubernetes schedules: (layer, name, type, deployment entry)."""
     for layer in HELM_LAYERS:
-        deployed = components(model, layer)
-        for name, component in components(metamodel, layer).items():
+        deployed = layer_components(model, layer)
+        for name, component in layer_components(metamodel, layer).items():
             yield layer, name, str(component.type), deployed[name]
     for name, ue in metamodel.ues.items():
         if ue.type is UEType.CONTAINERIZED:
             yield "ues", name, str(ue.type), model.ues[name]
 
 
-def _flavor(model: DeploymentModel, node: str) -> str | None:
+def _vm_flavor(model: DeploymentModel, node: str) -> str | None:
     """The VM flavor a BI provisioner would create for ``node``, merged as IFRAN merges it."""
     params = _provisioning_params(model, node)
     return getattr(params, "flavor", None) if params is not None else None
@@ -204,10 +204,10 @@ def _provisioning_params(model: DeploymentModel, node: str) -> Any:
     try:
         return type(provisioner.params).model_validate(_merged_params(model, resource, provisioner))
     except ValidationError:
-        return None  # reported by _own_checks
+        return None  # reported by _extra_checks
 
 
-def _settings(model: DeploymentModel, node: str) -> dict[str, Any] | None:
+def _provisioning_summary(model: DeploymentModel, node: str) -> dict[str, Any] | None:
     """What a node's provisioner will use, defaults included (IFRAN's saved model leaves defaults out)."""
     params = _provisioning_params(model, node)
     if params is None:
@@ -218,7 +218,7 @@ def _settings(model: DeploymentModel, node: str) -> dict[str, Any] | None:
     }
 
 
-def _unknown_params(model: DeploymentModel, raw: dict[str, Any]) -> list[str]:
+def _unknown_provisioner_params(model: DeploymentModel, raw: dict[str, Any]) -> list[str]:
     """Provisioner parameters, as written, that IFRAN does not know: it drops or ignores them without a word."""
     written: dict[str | None, set[str]] = defaultdict(set)  # by provisioner
     for name, provisioner in (raw.get("provisioners") or {}).items():
@@ -238,39 +238,43 @@ def _unknown_params(model: DeploymentModel, raw: dict[str, Any]) -> list[str]:
     return warnings
 
 
-def _own_checks(metamodel: MetaModel, model: DeploymentModel, nodes: list[PlannedNode]) -> tuple[list[str], list[str]]:
+def _extra_checks(
+    metamodel: MetaModel, model: DeploymentModel, nodes: list[PlannedNode]
+) -> tuple[list[str], list[str]]:
     """What IFRAN only checks while deploying, or not at all."""
     problems, warnings = [], []
-    problems += _provisioners(model)
+    problems += _check_provisioners(model)
     master = model.params.k8s.master_node
     if master is not None and master not in model.nodes:
         problems.append(f"params.k8s.master_node: {master!r} is not a node; nodes: {sorted(model.nodes)}")
     ran = metamodel.ran.components
-    problems += _same("gNBs, CUs and CU-CPs", {n: c.config.gnbId for n, c in ran.items() if c.type in N2}, "gnbId")
+    problems += _shared_values(
+        "gNBs, CUs and CU-CPs", {n: c.config.gnbId for n, c in ran.items() if c.type in AMF_CLIENTS}, "gnbId"
+    )
     dus_by_cu: dict[str, dict[str, Any]] = defaultdict(dict)
     for name, component in ran.items():
         if component.type is RANComponentType.DU:
             dus_by_cu[str(component.config.cu_cp)][name] = component.config  # type: ignore[union-attr]
     for cu, dus in dus_by_cu.items():
-        problems += _same(f"DUs of {cu}", {n: config.gnbDuId for n, config in dus.items()}, "gnbDuId")
-        problems += _same(f"DUs of {cu}", {n: config.nrCellId for n, config in dus.items()}, "nrCellId")
-    cells = {name: component.config.physicalCellId for name, component in ran.items() if component.type in CELLS}  # type: ignore[union-attr]
-    warnings += _same("cells", cells, "physicalCellId")
+        problems += _shared_values(f"DUs of {cu}", {n: config.gnbDuId for n, config in dus.items()}, "gnbDuId")
+        problems += _shared_values(f"DUs of {cu}", {n: config.nrCellId for n, config in dus.items()}, "nrCellId")
+    cells = {name: component.config.physicalCellId for name, component in ran.items() if component.type in CELL_TYPES}  # type: ignore[union-attr]
+    warnings += _shared_values("cells", cells, "physicalCellId")
     supis = {name: ue.config.supi for name, ue in metamodel.ues.items()}
-    problems += _same("UEs", supis, "supi")
+    problems += _shared_values("UEs", supis, "supi")
     for name, component in ran.items():
-        if component.type in CELLS:
-            tdd_problems, tdd_warnings = _tdd(name, component.config.radioConfiguration)  # type: ignore[union-attr]
+        if component.type in CELL_TYPES:
+            tdd_problems, tdd_warnings = _check_tdd(name, component.config.radioConfiguration)  # type: ignore[union-attr]
             problems += tdd_problems
             warnings += tdd_warnings
-    zmq_problems, zmq_warnings = _ocudu_zmq(metamodel, model, nodes)
+    zmq_problems, zmq_warnings = _check_ocudu_zmq(metamodel, model, nodes)
     problems += zmq_problems
-    warnings += zmq_warnings + _unused_ric(metamodel)
+    warnings += zmq_warnings + _unused_ric_warning(metamodel)
     warnings += _unserved_slices(metamodel, model) + _overlapping_dnns(metamodel) + _shared_guamis(metamodel)
     return problems, warnings
 
 
-def _served(config: Any, only: tuple[str, ...] = ()) -> dict[str, set[str]]:
+def _listed_slices(config: Any, only: tuple[str, ...] = ()) -> dict[str, set[str]]:
     """The slices a component's config lists, by field (``plmnList.snssaiList``...); ``only`` keeps these top keys."""
     served: dict[str, set[str]] = defaultdict(set)
 
@@ -297,7 +301,7 @@ def _served(config: Any, only: tuple[str, ...] = ()) -> dict[str, set[str]]:
 
 def _unserved_slices(metamodel: MetaModel, model: DeploymentModel) -> list[str]:
     """Each UE slice that a component on its path (gNB or CU-CP, AMF, NSSF, SMF, UPF) does not serve."""
-    core = components(metamodel, "core")
+    core = layer_components(metamodel, "core")
     ran = metamodel.ran.components
     by_type: dict[str, dict[str, Any]] = defaultdict(dict)
     for name, component in core.items():
@@ -310,8 +314,10 @@ def _unserved_slices(metamodel: MetaModel, model: DeploymentModel) -> list[str]:
         cus = [str(cu) for name in cells if (cu := getattr(ran[name].config, "cu_cp", None))]
         listing = {name: ran[name].config for name in cells + cus if name in ran} | by_type["amf"]
         for slice_name in dict.fromkeys(s.snssai for s in ue.config.subscriptions):
-            gaps = _not_listing(slice_name, listing) + _not_listing(slice_name, by_type["nssf"], nssf_fields)
-            gaps += _no_session(slice_name, by_type["smf"], core)
+            gaps = _lists_without_slice(slice_name, listing) + _lists_without_slice(
+                slice_name, by_type["nssf"], nssf_fields
+            )
+            gaps += _missing_for_session(slice_name, by_type["smf"], core)
             if gaps:
                 warnings.append(
                     f"UE {ue_name} subscribes to slice {slice_name!r}, which these do not serve, so it cannot "
@@ -321,17 +327,17 @@ def _unserved_slices(metamodel: MetaModel, model: DeploymentModel) -> list[str]:
     return warnings
 
 
-def _not_listing(slice_name: str, configs: dict[str, Any], only: tuple[str, ...] = ()) -> list[str]:
+def _lists_without_slice(slice_name: str, configs: dict[str, Any], only: tuple[str, ...] = ()) -> list[str]:
     """The slice lists of these configs that leave the slice out, such as ``gnb (plmnList.snssaiList)``."""
     return [
         f"{name} ({field})"
         for name, config in configs.items()
-        for field, names in _served(config, only).items()
+        for field, names in _listed_slices(config, only).items()
         if slice_name not in names
     ]
 
 
-def _no_session(slice_name: str, smfs: dict[str, Any], core: dict[str, Any]) -> list[str]:
+def _missing_for_session(slice_name: str, smfs: dict[str, Any], core: dict[str, Any]) -> list[str]:
     """What is missing for a session on the slice: an SMF that serves it, and one of its UPFs."""
     serving = [name for name, config in smfs.items() if slice_name in config.snssaiList]
     if not serving:
@@ -356,7 +362,7 @@ def _overlapping_dnns(metamodel: MetaModel) -> list[str]:
 def _shared_guamis(metamodel: MetaModel) -> list[str]:
     """AMFs with the same identity (GUAMI): each AMF gets IFRAN's default one unless guamiList says otherwise."""
     guamis: dict[tuple[Any, ...], list[str]] = defaultdict(list)
-    for name, component in components(metamodel, "core").items():
+    for name, component in layer_components(metamodel, "core").items():
         for guami in getattr(component.config, "guamiList", None) or []:
             key = (str(guami.plmnId.plmnId), guami.amfRegionId, guami.amfSetId, guami.amfPointer)
             guamis[key].append(name)
@@ -380,7 +386,7 @@ def _tdd_slots(radio: Any) -> tuple[float, int, int]:
     return exact, tdd.nrofDownlinkSlots + special + tdd.nrofUplinkSlots, special
 
 
-def _tdd(name: str, radio: Any) -> tuple[list[str], list[str]]:
+def _check_tdd(name: str, radio: Any) -> tuple[list[str], list[str]]:
     """Whether a cell's TDD pattern fits its period; IFRAN passes it as written, so a bad one fails at start."""
     tdd = radio.tddConfiguration
     if tdd is None:
@@ -411,7 +417,7 @@ def _tdd(name: str, radio: Any) -> tuple[list[str], list[str]]:
     return problems, warnings
 
 
-def _radio(radio: Any) -> str:
+def _describe_radio(radio: Any) -> str:
     """A cell's radio settings as IFRAN will configure them, defaults included: band, bandwidth, spacing, duplex."""
     text = f"n{radio.nrBand}, {radio.channelBandwidthMhz} MHz, {int(radio.subcarrierSpacingKhz.value)} kHz spacing"
     tdd = radio.tddConfiguration
@@ -427,7 +433,7 @@ def _radio(radio: Any) -> str:
     )
 
 
-def _provisioners(model: DeploymentModel) -> list[str]:
+def _check_provisioners(model: DeploymentModel) -> list[str]:
     """IFRAN's own check of each machine's provisioner, which it otherwise runs when provisioning it."""
     problems = []
     resources = {**model.nodes, **model.rus}
@@ -439,11 +445,11 @@ def _provisioners(model: DeploymentModel) -> list[str]:
             provisioner = resolve_provisioner(name, resource, model.provisioners)  # type: ignore[arg-type]
             type(provisioner.params).model_validate(_merged_params(model, resource, provisioner))
         except (ReferenceNotFoundError, ValidationError, ValueError, TypeError) as exc:
-            problems.append(f"{name}: {_error(exc)}")
+            problems.append(f"{name}: {_one_line(exc)}")
     return problems
 
 
-def _same(what: str, values: dict[str, Any], field: str) -> list[str]:
+def _shared_values(what: str, values: dict[str, Any], field: str) -> list[str]:
     """One line for each ``field`` value shared by several of ``what``."""
     counts = Counter(values.values())
     return [
@@ -453,11 +459,13 @@ def _same(what: str, values: dict[str, Any], field: str) -> list[str]:
     ]
 
 
-def _ocudu_zmq(metamodel: MetaModel, model: DeploymentModel, nodes: list[PlannedNode]) -> tuple[list[str], list[str]]:
+def _check_ocudu_zmq(
+    metamodel: MetaModel, model: DeploymentModel, nodes: list[PlannedNode]
+) -> tuple[list[str], list[str]]:
     """OCUDU with a simulated RU (ZMQ): IFRAN gives each gNB or DU a single UE address, and ZMQ needs CPU cores."""
     problems, warnings = [], []
     for name, component in metamodel.ran.components.items():
-        if component.type not in CELLS or str(model.ran.components[name].implementation) != "ocudu":
+        if component.type not in CELL_TYPES or str(model.ran.components[name].implementation) != "ocudu":
             continue
         ru = metamodel.rus.get(str(component.config.ru))  # type: ignore[union-attr]
         if ru is None or ru.type is not RUType.SIMULATED:
@@ -477,7 +485,7 @@ def _ocudu_zmq(metamodel: MetaModel, model: DeploymentModel, nodes: list[Planned
     return problems, warnings
 
 
-def _unused_ric(metamodel: MetaModel) -> list[str]:
+def _unused_ric_warning(metamodel: MetaModel) -> list[str]:
     """A RIC no RAN component connects to is still deployed by ifran_deploy(layer='network')."""
     rics = list(metamodel.ric.components)
     used = any(getattr(c.config, "ric", None) for c in metamodel.ran.components.values())
@@ -491,12 +499,12 @@ def _unused_ric(metamodel: MetaModel) -> list[str]:
     return []
 
 
-def _components(metamodel: MetaModel, model: DeploymentModel) -> list[PlannedComponent]:
+def _planned_components(metamodel: MetaModel, model: DeploymentModel) -> list[PlannedComponent]:
     """Each component, its implementation and what it references."""
     listed = []
     for layer in HELM_LAYERS:
-        deployed = components(model, layer)
-        for name, component in components(metamodel, layer).items():
+        deployed = layer_components(model, layer)
+        for name, component in layer_components(metamodel, layer).items():
             listed.append(
                 PlannedComponent(
                     name=name,
@@ -504,7 +512,9 @@ def _components(metamodel: MetaModel, model: DeploymentModel) -> list[PlannedCom
                     type=str(component.type),
                     implementation=str(deployed[name].implementation),
                     connects_to=_references(component.config),
-                    radio=_radio(component.config.radioConfiguration) if component.type in CELLS else None,  # type: ignore[union-attr]
+                    radio=_describe_radio(component.config.radioConfiguration)
+                    if component.type in CELL_TYPES
+                    else None,  # type: ignore[union-attr]
                 )
             )
     for name, ue in metamodel.ues.items():
@@ -530,7 +540,7 @@ def _references(config: Any) -> list[str]:
     return list(dict.fromkeys(str(name) for name in names if isinstance(name, str)))
 
 
-def _error(exc: BaseException) -> str:
+def _one_line(exc: BaseException) -> str:
     """An exception as one line: pydantic's errors with their paths, others as IFRAN wrote them."""
     if isinstance(exc, ValidationError):
         return "; ".join(_validation_errors(exc))
@@ -545,13 +555,14 @@ def _validation_errors(exc: ValidationError) -> list[str]:
 def blocked_changes(old: MetaModel, new: MetaModel, model: DeploymentModel) -> dict[str, list[str]]:
     """What a new metamodel would change in installed components, by layer: these layers must be removed first."""
     installed: dict[str, set[str]] = {
-        layer: {name for name, entry in components(model, layer).items() if entry.is_installed} for layer in HELM_LAYERS
+        layer: {name for name, entry in layer_components(model, layer).items() if entry.is_installed}
+        for layer in HELM_LAYERS
     }
     installed["ues"] = {name for name, ue in model.ues.items() if getattr(ue, "is_installed", False)}
     blocked: dict[str, list[str]] = defaultdict(list)
     for layer in (*HELM_LAYERS, "ues"):
-        before = old.ues if layer == "ues" else components(old, layer)
-        after = new.ues if layer == "ues" else components(new, layer)
+        before = old.ues if layer == "ues" else layer_components(old, layer)
+        after = new.ues if layer == "ues" else layer_components(new, layer)
         for name in sorted(installed[layer]):
             if name not in after:
                 blocked[layer].append(f"{name} would be removed")

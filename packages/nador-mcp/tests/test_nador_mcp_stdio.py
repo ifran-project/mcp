@@ -34,7 +34,7 @@ async def test_a_notebook_serves_its_live_deployment_over_http(tmp_path):
     running = await serve(build_server(tools, read_only=True), port=0)
     try:
         assert running.client_command() == f"claude mcp add --transport http nador {running.url}"
-        assert tools.actions.lines() == "No action yet"
+        assert tools.actions.summary_lines() == "No action yet"
         async with Client(running.url) as client:
             tools = {tool.name for tool in (await client.list_tools()).tools}
             actions = await client.call_tool("nador_get_actions", {})

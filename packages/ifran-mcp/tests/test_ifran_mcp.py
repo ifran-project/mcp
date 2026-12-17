@@ -401,7 +401,7 @@ async def test_a_notebook_serves_over_http_on_this_machine_only(tools):
     running = await serving.serve(build_server(tools, read_only=True), port=0)
     try:
         assert running.client_command().startswith("claude mcp add --transport http ifran http://127.0.0.1:")
-        assert tools.actions.lines() == "No action yet"
+        assert tools.actions.summary_lines() == "No action yet"
         async with Client(running.url) as client:
             names = [tool.name for tool in (await client.list_tools()).tools]
             status = (await client.call_tool("ifran_get_status", {})).structured_content
@@ -572,7 +572,7 @@ def test_the_files_default_to_one_folder_and_options_name_others(monkeypatch, tm
     monkeypatch.setenv("IFRAN_MCP_FILES", str(tmp_path / "files"))
     monkeypatch.setattr(mcp_server.IfranTools, "from_files", lambda *files: opened.append(files))
     monkeypatch.setattr(mcp_server, "build_server", lambda *args, **kwargs: None)
-    monkeypatch.setattr(mcp_server, "start", lambda server, args: None)
+    monkeypatch.setattr(mcp_server, "run_server", lambda server, args: None)
     mcp_server.main([])
     mcp_server.main(["--deployment-model", str(tmp_path / "other.yaml")])
     folder = tmp_path / "files"

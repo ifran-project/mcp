@@ -24,11 +24,11 @@ class HandoverTools(NadorBase):
         """Note the RAN containers before an F1 handover from source to target; trigger the handover after this."""
         try:
             watch = await HandoverWatch(
-                RANManagement(preceding=self._ifran()), source=source, target=target, cucp=cucp
+                RANManagement(preceding=self._ifran_network()), source=source, target=target, cucp=cucp
             ).start()
         except ValueError as error:
             raise ToolError(str(error)) from error
-        handle = _handle("watch")
+        handle = _new_handle("watch")
         self._watches[handle] = watch
         return results.HandoverWatchStarted(watch=handle, cucp=cucp, source=source, target=target)
 
@@ -68,6 +68,6 @@ class HandoverTools(NadorBase):
         )
 
 
-def _handle(kind: str) -> str:
+def _new_handle(kind: str) -> str:
     """A new handle: its kind and a random part (``watch-3f9a1c2b``)."""
     return f"{kind}-{secrets.token_hex(4)}"

@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
+- `nador-mcp`: `nador_search_logs` returns the LogQL query it ran as `query`, formerly `selector`.
 - `nador-mcp`: the instructions and the profile guide say to ask which metrics the user wants and to turn on nothing
   else, in which order to deploy the RAN, the monitoring and the UEs, and to ask before a step that redeploys any of
   them. An agent copied the guide's example and turned on every metric.
