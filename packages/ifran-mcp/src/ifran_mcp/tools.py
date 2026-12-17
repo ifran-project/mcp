@@ -93,7 +93,7 @@ class IfranTools:
             raise FileNotFoundError(f"{missing} does not exist: give both files, or neither for no network yet")
         return cls(
             MetaModel.from_yaml_file(str(metamodel_file)),
-            DeploymentModel.from_yaml_file(str(deployment_model_file)),
+            networks.read_deployment_model(Path(deployment_model_file)),
             deployment_model_file,
             metamodel_file,
         )
@@ -265,7 +265,8 @@ class IfranTools:
             """Keep the previous files, then save the new network."""
             kept = archive_with_time([self.metamodel_file, self.deployment_model_file])
             # As a notebook's first manager does: every component of the metamodel gets its deployment entry.
-            base = BaseManagement(metamodel=parsed_metamodel, deployment_model=parsed_deployment)
+            model = networks.run_ansible_next_to(parsed_deployment, self.deployment_model_file)
+            base = BaseManagement(metamodel=parsed_metamodel, deployment_model=model)
             self._save_models(base.metamodel, base.deployment_model)
             output = {"metamodel": str(self.metamodel_file), "deployment_model": str(self.deployment_model_file)}
             if kept:
@@ -537,7 +538,7 @@ class IfranTools:
             return
         try:
             metamodel = MetaModel.from_yaml_file(str(self.metamodel_file))
-            deployment_model = DeploymentModel.from_yaml_file(str(self.deployment_model_file))
+            deployment_model = networks.read_deployment_model(self.deployment_model_file)
         except (ValueError, OSError, yaml.YAMLError) as exc:  # pydantic's ValidationError, a file being written
             raise ToolError(f"The network's files changed on disk and do not read: {exc}") from exc
         self._metamodel, self._deployment_model, self._times_read = metamodel, deployment_model, mtimes

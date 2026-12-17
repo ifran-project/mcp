@@ -17,6 +17,11 @@ the folder that `IFRAN_MCP_FILES` names, and `nador-mcp` reads them from there t
 `--deployment-model` point to other files. When neither file exists yet, the server starts with no network, and the
 agent writes one, as described in "A new network" below.
 
+IFRAN runs Ansible for most of its actions and keeps the data and logs of each run in the folder that the deployment
+model's `params.ansible.runner_path` names. When the model does not name one, the server uses an `ansible-runner`
+folder next to the deployment model file, so the logs stay with the network's other files rather than in IFRAN's
+default, `~/ifran/ansible-runner`.
+
 ## Tools
 
 | Tool | What it does |

@@ -8,6 +8,7 @@ import ipaddress
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 import yaml
@@ -33,6 +34,19 @@ AMF_CLIENTS = (RANComponentType.GNB, RANComponentType.CU, RANComponentType.CU_CP
 CELL_TYPES = (RANComponentType.GNB, RANComponentType.DU)
 MAX_PARSE_ERRORS = 20
 SECRET = re.compile(r"password|token|secret|passphrase|key", re.IGNORECASE)  # provisioner settings not shown
+
+
+def read_deployment_model(file: Path) -> DeploymentModel:
+    """A deployment model file, with Ansible's runs kept next to it."""
+    return run_ansible_next_to(DeploymentModel.from_yaml_file(str(file)), file)
+
+
+def run_ansible_next_to(model: DeploymentModel, file: Path) -> DeploymentModel:
+    """Keep Ansible's runs in an ansible-runner folder next to the model's file, unless the model names a folder."""
+    ansible = model.params.ansible
+    if "runner_path" not in ansible.model_fields_set:
+        ansible.runner_path = str(file.resolve().parent / "ansible-runner")
+    return model
 
 
 def layer_components(model: MetaModel | DeploymentModel, layer: str) -> dict[str, Any]:

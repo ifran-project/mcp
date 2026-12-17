@@ -32,9 +32,10 @@ started from the desktop may not find the commands on its `PATH`; in that case, 
 `which ifran-mcp` prints.
 
 Both servers keep the network's files in one folder, `~/.ifran-mcp`, which they create on first start. It holds IFRAN's
-metamodel and deployment model, NADOR's monitoring model and the experiment runs. The environment variable
-`IFRAN_MCP_FILES` moves the folder elsewhere, for example to keep one folder per testbed, and each server's options can
-name single files instead. Keep the folder private, because the deployment model holds the cluster's join token.
+metamodel and deployment model, NADOR's monitoring model, the experiment runs, and, in `ansible-runner`, the logs of
+every Ansible run that either server starts. The environment variable `IFRAN_MCP_FILES` moves the folder elsewhere,
+for example to keep one folder per testbed, and each server's options can name single files instead. Keep the folder
+private, because the deployment model holds the cluster's join token.
 
 ## How the two servers work together
 

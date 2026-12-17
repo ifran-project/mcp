@@ -66,3 +66,5 @@ async def test_the_ran_settings_a_metric_needs_go_through_ifran_s_configure(tmp_
     started = await call(nador, "nador_set_metric", metric="ran_kpis", options=kpis)
     deployed = await ended(nador, "nador_get_actions", started)
     assert (deployed["state"], deployed["output"]) == ("done", {"before": "off", "after": "running"})
+    # Ansible's runs go next to IFRAN's file, as ifran-mcp's do.
+    assert tools.monitoring.deployment_model.params.ansible.runner_path == str(tmp_path.resolve() / "ansible-runner")

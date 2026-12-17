@@ -34,6 +34,9 @@ monitoring.output(
 )
 ```
 
+NADOR's own Ansible runs, which deploy the monitoring and collect an experiment's evidence, go to the same
+`ansible-runner` folder as IFRAN's, next to IFRAN's deployment model file, unless that model names another folder.
+
 The monitoring model holds the cluster's join token, so keep the folder private. The server never returns the token.
 
 | Option | Default | What it does |

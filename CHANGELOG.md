@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
+- Both servers: Ansible's runs and their logs go to an `ansible-runner` folder next to IFRAN's deployment model file,
+  by default `~/.ifran-mcp/ansible-runner`, instead of `~/ifran/ansible-runner`. A `params.ansible.runner_path` written
+  in the deployment model still wins.
 - `nador-mcp`: `nador_search_logs` returns the LogQL query it ran as `query`, formerly `selector`.
 - `nador-mcp`: the instructions and the profile guide say to ask which metrics the user wants and to turn on nothing
   else, in which order to deploy the RAN, the monitoring and the UEs, and to ask before a step that redeploys any of

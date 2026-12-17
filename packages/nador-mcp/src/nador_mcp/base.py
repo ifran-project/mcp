@@ -24,6 +24,7 @@ from nador.ran_setup import check_ran_logs, configure_ran_monitoring
 from pydantic import Field
 
 from ifran_mcp.actions import ActionRunner, Work, archive_with_time, write_atomically
+from ifran_mcp.networks import read_deployment_model
 from ifran_mcp.results import Action, ActionList
 from ifran_mcp.serving import Cursor, WaitSeconds
 
@@ -118,15 +119,15 @@ class NadorBase:
         if self._monitoring is None:
             raise ToolError(NO_MONITORING)
         mtimes = self._ifran_file_times()
-        if mtimes is not None and mtimes != self._ifran_times_read:
-            self._monitoring = self._monitoring_on_new_network(self._monitoring)
+        if self.ifran_model_file is not None and mtimes is not None and mtimes != self._ifran_times_read:
+            self._monitoring = self._monitoring_on_new_network(self._monitoring, self.ifran_model_file)
             self._ifran_times_read = mtimes
             self._iperf_setups.clear()  # a UE deployed again has a new address: set iperf3 up again
         return self._monitoring
 
-    def _monitoring_on_new_network(self, monitoring: MonitoringManagement) -> MonitoringManagement:
+    def _monitoring_on_new_network(self, monitoring: MonitoringManagement, ifran_file: Path) -> MonitoringManagement:
         """The same monitoring on IFRAN's network as read now; forgotten if the cluster is gone."""
-        network = DeploymentModel.from_yaml_file(str(self.ifran_model_file))
+        network = read_deployment_model(ifran_file)
         if _has_cluster(monitoring.deployment_model) and not _has_cluster(network):
             self._forget_monitoring()
             raise ToolError(
@@ -220,7 +221,7 @@ class NadorBase:
         try:
             return BaseManagement(
                 metamodel=MetaModel.from_yaml_file(str(self.metamodel_file)),
-                deployment_model=DeploymentModel.from_yaml_file(str(self.ifran_model_file)),
+                deployment_model=read_deployment_model(self.ifran_model_file),
             )
         except (ValueError, ReferenceNotFoundError) as error:
             raise ToolError(f"IFRAN's files do not read as a network: {error}") from error

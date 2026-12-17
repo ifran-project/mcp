@@ -488,3 +488,11 @@ def test_a_notebook_keeps_its_models_over_older_files_next_to_its_deployment_mod
     (tmp_path / "deployment_model.yaml").write_text(model.to_yaml())
     notebook = IfranTools(metamodel, model, tmp_path / "deployment_model.yaml")
     assert set(notebook.metamodel.ues) == set(metamodel.ues)
+
+
+def test_ansible_runs_next_to_the_deployment_model_file_unless_it_names_a_folder(deployed, tmp_path):
+    assert deployed.deployment_model.params.ansible.runner_path == str(tmp_path.resolve() / "ansible-runner")
+    deployment = yaml.safe_load(deployed.deployment_model_file.read_text())
+    deployment.setdefault("params", {})["ansible"] = {"runner_path": "/data/ansible-runner"}
+    deployed.deployment_model_file.write_text(yaml.safe_dump(deployment))
+    assert deployed.deployment_model.params.ansible.runner_path == "/data/ansible-runner"
