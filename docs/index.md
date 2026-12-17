@@ -29,6 +29,13 @@ reference/nador-mcp
 ```
 
 ```{toctree}
+:caption: API reference
+:maxdepth: 2
+
+reference/api/index
+```
+
+```{toctree}
 :caption: Project
 :maxdepth: 1
 

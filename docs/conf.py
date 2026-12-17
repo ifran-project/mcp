@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from sphinx.ext.apidoc import main as apidoc
 
 from ifran_mcp import IfranTools
 from ifran_mcp import server as ifran_server
@@ -19,6 +20,7 @@ from nador_mcp import NadorTools
 from nador_mcp import server as nador_server
 
 DOCS = Path(__file__).resolve().parent
+PACKAGES = DOCS.parent / "packages"
 
 # -- Project information -----------------------------------------------------
 project = "IFRAN MCP servers"
@@ -27,8 +29,10 @@ copyright = f"{date.today().year}, {author}"
 
 # -- General configuration ---------------------------------------------------
 root_doc = "index"
-extensions = ["myst_parser"]
-source_suffix = {".md": "markdown"}
+extensions = ["sphinx.ext.autodoc", "sphinx.ext.viewcode", "myst_parser"]
+autodoc_default_options = {"members": True, "undoc-members": True, "show-inheritance": True, "no-index": True}
+autodoc_member_order = "bysource"
+source_suffix = {".rst": "restructuredtext", ".md": "markdown"}
 myst_enable_extensions = ["colon_fence"]
 myst_heading_anchors = 3
 exclude_patterns = ["_build"]
@@ -149,6 +153,22 @@ def generate_reference(_: Any) -> None:
         (folder / f"{name}.md").write_text(asyncio.run(page), encoding="utf-8")
 
 
+def generate_api_reference(_: Any) -> None:
+    """Write the API reference of both packages, with their source, from their docstrings."""
+    folder = DOCS / "reference" / "api"
+    for package in ("ifran_mcp", "nador_mcp"):
+        source = PACKAGES / package.replace("_", "-") / "src" / package
+        options = ["--force", "--separate", "--module-first", "--tocfile", "index"]
+        apidoc([*options, "-o", str(folder / package), str(source)])
+    (folder / "index.rst").write_text(
+        "API reference\n=============\n\n"
+        "Generated from the docstrings of both packages; each module links to its source.\n\n"
+        ".. toctree::\n   :maxdepth: 2\n\n   ifran_mcp/index\n   nador_mcp/index\n",
+        encoding="utf-8",
+    )
+
+
 def setup(app: Any) -> None:
     """Generate the reference pages before Sphinx reads the sources."""
     app.connect("builder-inited", generate_reference)
+    app.connect("builder-inited", generate_api_reference)
