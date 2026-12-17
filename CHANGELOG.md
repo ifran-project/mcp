@@ -25,6 +25,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   before the UEs), asking which metrics first. The `new_network` prompt asks about monitoring.
 
 ### Fixed
+- `nador-mcp`: the README links to NADOR's guides on GitHub Pages, and to the repository's README by its address,
+  which also works on PyPI.
 - `ifran-mcp`: from a notebook, `IfranTools(metamodel, deployment_model, file)` keeps the models it is given. When
   older model files were already next to `file`, the first call replaced the models with those files.
 - `nador-mcp`: with no monitoring deployed and IFRAN's deployment model file missing, `nador_run_traffic` and the
@@ -61,6 +63,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Python's scripts folder, where it is installed with IFRAN, first on the PATH.
 
 ### Added
+- Both servers: a documentation site, <https://ifran-project.github.io/mcp/>, built with Sphinx like NADOR's and
+  published from `main`: the READMEs, the agent guides, and a reference of every tool, resource, prompt and option
+  generated from the servers themselves.
 - `nador-mcp`: `nador_remove_monitoring` removes the monitoring (refused while an experiment records) and keeps its
   model file aside with the time as a suffix. The `new_monitoring` prompt asks which metrics before writing a
   profile. `nador://network` gives each node's address.

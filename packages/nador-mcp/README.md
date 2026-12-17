@@ -7,6 +7,8 @@ NADOR does not change the 5G network itself: deploying or reconfiguring the core
 IFRAN's own MCP server (`ifran-mcp`). The two servers run side by side, and each works alone; see
 [With IFRAN's server](#with-ifrans-server).
 
+Documentation, with the reference of every tool: <https://ifran-project.github.io/mcp/>.
+
 ## Starting it
 
 ```bash
@@ -15,7 +17,7 @@ claude mcp add nador -- nador-mcp
 ```
 
 It installs `ifran-mcp` too: NADOR's server is built with its parts. Other clients take the same command in their
-`mcpServers` configuration (see the [repository's README](../../README.md)).
+`mcpServers` configuration (see the [repository's README](https://github.com/ifran-project/mcp#readme)).
 
 The server reads the network from IFRAN's files and keeps its own next to them, in `~/.ifran-mcp` (or the folder the
 environment variable `IFRAN_MCP_FILES` names). With no monitoring deployed yet, the agent writes a profile and deploys
@@ -76,11 +78,11 @@ Tools that only read:
 | `nador_get_monitoring` | at once, without querying anything: each metric of the profile (running, and whether it can be stopped and started without reinstalling), and the catalog metrics `nador_query_metric` reads, filtered by name: where to start |
 | `nador_check_monitoring` | whether data comes in: the scrape targets that fail, and which catalog metrics have data (one Prometheus query per metric checked) |
 | `nador_query_metric` | one catalog metric over the last minutes (at most 60), at most 120 points per series |
-| `nador_search_logs` | the last log lines of pods, in pages of at most 500, filtered by namespace, pod, container and text; `quiet_layers` leaves out RAN log layers below `keep_from`, as an experiment run's `loki_drop` does ([Logs](https://nador.readthedocs.io/en/latest/guide/logs.html)) |
+| `nador_search_logs` | the last log lines of pods, in pages of at most 500, filtered by namespace, pod, container and text; `quiet_layers` leaves out RAN log layers below `keep_from`, as an experiment run's `loki_drop` does ([Logs](https://ifran-project.github.io/nador/guide/logs.html)) |
 | `nador_get_ue_context` | the UEs of the UE mapper (IMSI, IP, slice, tunnels) and their RNTI in the RAN |
 | `nador_get_ran_settings` | the settings `ran_kpis` or `csi` need in the RAN, as the arguments of `ifran_configure`, and the steps in order, also on a deployed RAN (see below) |
 | `nador_check_profile` | checks a monitoring profile (YAML) against the network IFRAN deployed, without deploying anything: every metric and option written out, each target found, the RAN settings `ran_kpis` or `csi` need first (with an OAI RAN, NADOR's OAI charts for `ran_kpis`), UEs already attached |
-| `nador_watch_handover`, `nador_get_handover_report` | the step-by-step report of an F1 handover ([Handover report](https://nador.readthedocs.io/en/latest/guide/handover.html)): `nador_watch_handover` returns a `watch` handle for the report |
+| `nador_watch_handover`, `nador_get_handover_report` | the step-by-step report of an F1 handover ([Handover report](https://ifran-project.github.io/nador/guide/handover.html)): `nador_watch_handover` returns a `watch` handle for the report |
 | `nador_list_runs`, `nador_read_run` | the experiment runs, in pages: outcome, warnings (caveats about the collected data, such as an OAI pod with several cells), timeline, collection errors, iperf results, files |
 | `nador_get_timeline` | a recorded run's sections, UEs seen, lost or moved, error bursts in its logs and its largest shifts, in time order |
 | `nador_find_shifts` | where each series of a recorded run changes level, starts or stops, found in the series itself, largest first, with its evidence (query, medians before and after, samples, when) |
@@ -97,7 +99,7 @@ Tools that change something, marked as such for the client and left out by `--re
 | `nador_set_metric` | make a metric run, with its scope (UEs, slices, gNB/UPF), or stop it: a deployed probe metric is switched without reinstalling; a metric not deployed yet, or given `options`, is deployed on the running monitoring (Helm releases), in the background, with an `action` handle for `nador_get_actions` |
 | `nador_remove_metric` | undeploy a metric (Helm releases nothing else needs are uninstalled), in the background |
 | `nador_remove_monitoring` | remove all of NADOR's monitoring (every Helm release), in the background; recorded runs stay |
-| `nador_start_experiment`, `nador_finish_experiment` | record an experiment run and collect its evidence ([Experiments](https://nador.readthedocs.io/en/latest/guide/experiments.html)); `nador_start_experiment` returns an `experiment` handle, one experiment at a time; with `all_metrics`, the run also records every RAN, core and probe metric of NADOR's metric registry; with `max_minutes`, a run left recording is finished then, with a warning. When `nador-mcp` stops, it finishes the run still recording, so its evidence is collected |
+| `nador_start_experiment`, `nador_finish_experiment` | record an experiment run and collect its evidence ([Experiments](https://ifran-project.github.io/nador/guide/experiments.html)); `nador_start_experiment` returns an `experiment` handle, one experiment at a time; with `all_metrics`, the run also records every RAN, core and probe metric of NADOR's metric registry; with `max_minutes`, a run left recording is finished then, with a warning. When `nador-mcp` stops, it finishes the run still recording, so its evidence is collected |
 | `nador_run_traffic` | run iperf3 tests from UEs to a server node: for each UE, uplink, downlink or both, one test after the other (each at most 120 s); iperf3 is installed and the UEs' addresses found the first time, then reused. Tests lasting at most 60 s in all answer with their throughput; longer ones run in the background, with an `action` handle for `nador_get_actions`, whose output gives each test's throughput. With an `experiment`, each test is a section of the run and its report is saved there |
 | `nador_mark_section` | mark where a named part of an experiment starts (a handover, a load level); it ends at the next mark, or when the experiment ends |
 

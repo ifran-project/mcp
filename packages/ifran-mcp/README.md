@@ -11,6 +11,8 @@ ifran-mcp
 
 For example, with Claude Code: `claude mcp add ifran -- ifran-mcp`.
 
+Documentation, with the reference of every tool: <https://ifran-project.github.io/mcp/>.
+
 The network is two files, `metamodel.yaml` and `deployment_model.yaml`, in `~/.ifran-mcp` (or the folder
 `IFRAN_MCP_FILES` names), shared with `nador-mcp`; `--metamodel` and `--deployment-model` name other files. When
 neither file exists yet, the server starts with no network, and the agent writes one (see "A new network" below).

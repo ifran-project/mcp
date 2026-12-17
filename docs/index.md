@@ -1,0 +1,36 @@
+```{include} ../README.md
+:start-after: <!-- docs-start -->
+:end-before: <!-- docs-end -->
+```
+
+```{toctree}
+:caption: Servers
+:maxdepth: 2
+
+ifran-mcp
+nador-mcp
+```
+
+```{toctree}
+:caption: Agent guides
+:maxdepth: 2
+
+guides/networks
+guides/profiles
+```
+
+```{toctree}
+:caption: Tool reference
+:maxdepth: 2
+
+reference/ifran-mcp
+reference/nador-mcp
+```
+
+```{toctree}
+:caption: Project
+:maxdepth: 1
+
+contributing
+changelog
+```

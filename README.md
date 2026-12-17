@@ -1,4 +1,7 @@
+<!-- docs-start -->
 # IFRAN MCP servers
+
+[![Documentation](https://img.shields.io/badge/docs-GitHub%20Pages-blue?logo=github)](https://ifran-project.github.io/mcp/)
 
 [Model Context Protocol](https://modelcontextprotocol.io) servers, so AI agents (Claude, Copilot...) can work with a
 5G network deployed by [IFRAN](https://github.com/ifran-project/ifran) and monitored by
@@ -6,8 +9,8 @@
 
 | Package | What its server does | Depends on |
 | --- | --- | --- |
-| [`ifran-mcp`](packages/ifran-mcp) | deploys and acts on the network: machines, Kubernetes, core, RIC, RAN, UEs | `ifran` |
-| [`nador-mcp`](packages/nador-mcp) | monitors it: metrics, logs, UEs, handovers, iperf3 tests, experiment runs | `ifran-mcp`, `nador` |
+| [`ifran-mcp`](https://github.com/ifran-project/mcp/tree/main/packages/ifran-mcp) | deploys and acts on the network: machines, Kubernetes, core, RIC, RAN, UEs | `ifran` |
+| [`nador-mcp`](https://github.com/ifran-project/mcp/tree/main/packages/nador-mcp) | monitors it: metrics, logs, UEs, handovers, iperf3 tests, experiment runs | `ifran-mcp`, `nador` |
 
 IFRAN runs alone, and NADOR builds on IFRAN; the servers follow the same direction. `pip install ifran-mcp` installs
 IFRAN's server only; `pip install nador-mcp` installs NADOR's, and IFRAN's parts it is built with. An agent only sees
@@ -54,6 +57,10 @@ The servers never call each other: the agent connected to both does. They share 
   RAN component, the deployment-model fields to set); `ifran_configure` checks and keeps them before `ifran_deploy`
   deploys the RAN; `nador_set_metric` refuses those metrics, with the same call, until IFRAN's file has them.
 
+<!-- docs-end -->
+
+Documentation: <https://ifran-project.github.io/mcp/> (each server, its tools, the agent guides).
+
 ## Developing
 
 ```sh
@@ -61,6 +68,13 @@ python -m venv .venv && . .venv/bin/activate
 pip install -e packages/ifran-mcp -e packages/nador-mcp -r requirements-dev.txt
 ruff check . && ruff format --check . && pyright
 pytest -m ""
+```
+
+The documentation is built with Sphinx, as NADOR's; `-W` fails on a broken link:
+
+```sh
+pip install -r requirements-docs.txt
+sphinx-build -W -b html docs docs/_build/html
 ```
 
 `tests/` holds the tests of both servers together; each package's own tests are in `packages/*/tests`. See

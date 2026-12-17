@@ -21,6 +21,7 @@ dependencies = [
 ]
 
 [project.urls]
+Documentation = "https://ifran-project.github.io/mcp/"
 Repository = "https://github.com/ifran-project/mcp"
 
 [project.scripts]

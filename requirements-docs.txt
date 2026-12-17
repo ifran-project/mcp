@@ -1,0 +1,4 @@
+# The documentation tools: pip install -r requirements-docs.txt
+sphinx>=7.0.0
+furo>=2024.8.6
+myst-parser>=3.0.0
