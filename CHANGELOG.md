@@ -64,7 +64,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - Both servers: a documentation site, <https://ifran-project.github.io/mcp/>, built with Sphinx like NADOR's and
-  published from `main`: the READMEs, the agent guides, and a reference of every tool, resource, prompt and option
+  published from `develop`: the READMEs, the agent guides, and a reference of every tool, resource, prompt and option
   generated from the servers themselves.
 - `nador-mcp`: `nador_remove_monitoring` removes the monitoring (refused while an experiment records) and keeps its
   model file aside with the time as a suffix. The `new_monitoring` prompt asks which metrics before writing a

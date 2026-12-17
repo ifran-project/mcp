@@ -3,7 +3,7 @@ name: CI
 # The checks of both packages run on every push to main and develop and on every pull request into them, against the
 # released IFRAN and NADOR their pyproject.toml allow. Each week, and on demand, they also run against IFRAN's and
 # NADOR's develop branches, to see a change there that breaks a server before it is released. The documentation is
-# built each time and published to GitHub Pages from main only.
+# built each time and published to GitHub Pages from develop for now (from main once released).
 on:
   push:
     branches: [main, develop]
@@ -88,13 +88,13 @@ jobs:
           python -m pip install --no-deps -e packages/ifran-mcp -e packages/nador-mcp
       # -W: a broken link, reference or page fails the build.
       - run: sphinx-build -W --keep-going -b html docs docs/_build/html
-      - if: github.ref == 'refs/heads/main'
+      - if: github.ref == 'refs/heads/develop'
         uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:
           path: docs/_build/html
 
   pages:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/develop'
     needs: docs
     runs-on: ubuntu-latest
     permissions:
