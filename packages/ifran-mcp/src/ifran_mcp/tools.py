@@ -452,6 +452,39 @@ class IfranTools:
 
         return self._start_action("unprovision", {"resources": resources}, ProvisioningManagement, run)
 
+    async def ping(
+        self,
+        ues: Annotated[list[str], Field(min_length=1, description="The UEs to ping from")],
+        destination: Annotated[
+            str,
+            Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9.:-]*$", max_length=253, description="The address or name to ping"),
+        ],
+        interface: Annotated[
+            str,
+            Field(
+                pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+                max_length=15,
+                description="The UEs' tunnel interface (oaitun_ue1, tun_srsue...), so the ping crosses the 5G network",
+            ),
+        ],
+        count: Annotated[int, Field(ge=1, le=60, description="Echo requests to send, one a second")] = 5,
+    ) -> Action:
+        """Ping an address from UEs, through their 5G session: containerized UEs in their pod, COTS ones over SSH.
+
+        ifran_get_actions gives what ping printed on each UE, or says that it failed there.
+        """
+        over_ssh, in_pods = self._command_targets("ues", ues)
+        command = ["ping", "-I", interface, "-c", str(count), destination]
+
+        async def run(base: BaseManagement) -> dict[str, str]:
+            """Ping from every UE; one that fails does not hide the others."""
+            printed = await _run_on(base, command, over_ssh, in_pods, retries=1, ignore_failures=True)
+            failed = f"failed: no reply from {destination}, or ping could not run on {interface}"
+            return {ue: printed.get(ue, failed) for ue in ues}
+
+        arguments = {"ues": ues, "destination": destination, "interface": interface, "count": count}
+        return self._start_action("ping", arguments, BaseManagement, run)
+
     async def run_command(
         self,
         target: Annotated[
@@ -476,20 +509,8 @@ class IfranTools:
         over_ssh, in_pods = self._command_targets(target, names)
 
         async def run(base: BaseManagement) -> dict[str, str]:
-            """Run the command over SSH and in the pods; return the end of what each printed."""
-            printed: dict[str, Any] = {}
-            if over_ssh:
-                output = await ProvisioningManagement(preceding=base).run_command(
-                    command=command, resources=over_ssh, become=sudo, quiet=True, retries=1, flatten=False
-                )
-                printed |= cast("dict[str, str]", output)  # flatten=False: what each machine printed
-            for layer, components in in_pods.items():
-                if components:
-                    manager: Any = MANAGERS[layer](preceding=base)
-                    printed |= await manager.run_command(
-                        command=command, components=components, flatten=False, quiet=True
-                    )
-            return {name: str(text)[-MAX_OUTPUT:] for name, text in printed.items()}
+            """Run the command on every target."""
+            return await _run_on(base, command, over_ssh, in_pods, sudo=sudo)
 
         arguments = {"target": target, "names": names, "command": command, "sudo": sudo}
         return self._start_action("run_command", arguments, BaseManagement, run)
@@ -644,6 +665,32 @@ class IfranTools:
             self._times_read = self._file_times()
 
         return self.actions.start(tool, arguments, lambda: run(manager), when_done=save_model)
+
+
+async def _run_on(
+    base: BaseManagement,
+    command: list[str],
+    over_ssh: list[str],
+    in_pods: dict[HelmLayer, list[str]],
+    *,
+    sudo: bool = False,
+    **options: Any,
+) -> dict[str, str]:
+    """Run a command over SSH and in the pods, with IFRAN's ``options``; return the end of what each printed."""
+    printed: dict[str, Any] = {}
+    if over_ssh:
+        ssh_options: dict[str, Any] = {"retries": 1, **options}
+        output = await ProvisioningManagement(preceding=base).run_command(
+            command=command, resources=over_ssh, become=sudo, quiet=True, flatten=False, **ssh_options
+        )
+        printed |= cast("dict[str, str]", output)  # flatten=False: what each machine printed
+    for layer, components in in_pods.items():
+        if components:
+            manager: Any = MANAGERS[layer](preceding=base)
+            printed |= await manager.run_command(
+                command=command, components=components, flatten=False, quiet=True, **options
+            )
+    return {name: str(text)[-MAX_OUTPUT:] for name, text in printed.items()}
 
 
 def _install_state(installed: bool) -> str:

@@ -37,8 +37,8 @@ IFRAN only deploys and acts on the network. When another server (such as NADOR's
 network, it says which ones: apply them with ifran_configure before deploying the layer. If the user wants NADOR's
 monitoring, deploy layer by layer rather than the network at once: ask which metrics first (some need RAN settings),
 then provision, kubernetes, core, ran, NADOR's monitoring, and the UEs last, so it sees them attach.
-Commands on the machines or in the pods (a UE's ping) need ifran-mcp started with --allow-commands, which serves
-ifran_run_command; without it, say so to the user rather than looking for another way.
+ifran_ping pings from the UEs. Any other command on the machines or in the pods needs ifran-mcp started with
+--allow-commands, which serves ifran_run_command; without it, say so to the user rather than looking for another way.
 """
 
 
@@ -58,6 +58,7 @@ def ifran_tools(tools: IfranTools, *, allow_commands: bool = False) -> list[Tool
         Tool(tools.remove, "Remove the network or a layer", REMOVES),
         Tool(tools.manage_ues, "Configure, connect or disconnect COTS UEs", CHANGES),
         Tool(tools.manage_subscribers, "Register or unregister subscribers", CHANGES),
+        Tool(tools.ping, "Ping from UEs", CHANGES),
     ]
     if allow_commands:
         listed.append(Tool(tools.run_command, "Run a command on machines or in pods", RUNS))

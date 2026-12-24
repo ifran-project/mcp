@@ -37,6 +37,7 @@ default, `~/ifran/ansible-runner`.
 | `ifran_deploy`, `ifran_remove` | deploy or remove the whole `network`, in order (deploying it provisions its machines first), or one layer: `kubernetes`, `core`, `ric`, `ran` or `ues` (containerized UEs) |
 | `ifran_manage_ues` | configure, connect or disconnect COTS UEs |
 | `ifran_manage_subscribers` | register or unregister UEs in the core |
+| `ifran_ping` | ping an address from UEs, through their tunnel interface |
 | `ifran_run_command` | run a command on nodes or RUs over SSH, on UEs (COTS ones over SSH, containerized ones in their pod) or in the pods of core, RIC and RAN components; only with `--allow-commands` |
 
 Each tool's name starts with `ifran_`, so an agent connected to other servers, such as `nador-mcp`, can tell them

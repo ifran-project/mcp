@@ -90,7 +90,7 @@ async def test_tools_are_listed_in_order_with_titles_schemas_and_annotations(too
         listed = (await client.list_tools()).tools
     expected = [f"ifran_{tool.function.__name__}" for tool in mcp_server.ifran_tools(tools, allow_commands=True)]
     assert [tool.name for tool in listed] == expected
-    assert len(listed) == 14
+    assert len(listed) == 15
     assert all(tool.title and tool.description and tool.output_schema for tool in listed)
     remove = next(tool for tool in listed if tool.name == "ifran_remove")
     assert remove.annotations.destructive_hint is True
@@ -594,6 +594,49 @@ class FakeUEs(BaseManagement):
     async def run_command(self, command, components, flatten, **kwargs):
         CALLS.append(("run_command ues", command, components, flatten))
         return dict.fromkeys(components, "5 packets transmitted, 5 received")
+
+
+class FakePings(BaseManagement):
+    """IFRAN's UE manager when only ``sim_ue`` gets replies: a UE whose command failed has no output."""
+
+    async def run_command(self, **kwargs):
+        CALLS.append(("ping", kwargs))
+        return {ue: "5 received" for ue in kwargs["components"] if ue == "sim_ue"}
+
+
+async def test_ping_needs_no_allowed_commands_and_reports_each_ue(tools, monkeypatch):
+    monkeypatch.setitem(mcp_tools.MANAGERS, "ues", FakePings)
+    monkeypatch.setattr(tools, "_command_targets", lambda _target, names: ([], {"ues": names}))
+    arguments = {"ues": ["sim_ue", "sim_ue2"], "destination": "11.1.1.1", "interface": "oaitun_ue1"}
+    async with Client(build_server(tools)) as client:
+        started = await client.call_tool("ifran_ping", arguments)
+        ended = await until_ended(client, started.structured_content["action"])
+    command = ["ping", "-I", "oaitun_ue1", "-c", "5", "11.1.1.1"]
+    options = {"flatten": False, "quiet": True, "retries": 1, "ignore_failures": True}
+    assert [("ping", {"command": command, "components": ["sim_ue", "sim_ue2"], **options})] == CALLS
+    assert ended["state"] == "done"
+    assert ended["output"]["sim_ue"] == "5 received"
+    assert ended["output"]["sim_ue2"].startswith("failed: no reply from 11.1.1.1")
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"ues": ["ue9"]},
+        {"destination": "-f"},
+        {"destination": "11.1.1.1 -f"},
+        {"destination": "11.1.1.1;reboot"},
+        {"interface": "-f"},
+        {"interface": "tun0 -f"},
+        {"count": 61},
+    ],
+)
+async def test_ping_refuses_unknown_ues_and_anything_but_a_ping(tools, wrong):
+    arguments = {"ues": ["sim_ue"], "destination": "11.1.1.1", "interface": "oaitun_ue1"} | wrong
+    async with Client(build_server(tools)) as client:
+        refused = await client.call_tool("ifran_ping", arguments)
+    assert refused.is_error
+    assert CALLS == []
 
 
 async def test_run_command_runs_in_the_pods_of_installed_components_and_ues(tools, monkeypatch):

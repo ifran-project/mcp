@@ -66,6 +66,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Python's scripts folder, where it is installed with IFRAN, first on the PATH.
 
 ### Added
+- `ifran-mcp`: `ifran_ping` pings an address from UEs through their tunnel interface, without `--allow-commands`.
 - Both servers: every tool call is recorded, with its arguments and its result or error, in one file per start in
   `~/.ifran-mcp/sessions`. `ifran-mcp`'s new `ifran-mcp-export` command turns a session's files into a Python script
   that makes the same calls again without the agent, so a session can be published and rerun. The docs say how to
