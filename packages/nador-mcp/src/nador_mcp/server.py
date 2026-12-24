@@ -168,11 +168,12 @@ def build_server(
         read_only=read_only,
         max_calls_per_minute=max_calls_per_minute,
         lifespan=finish_experiments if finish_on_exit else None,
+        sessions=tools.runs.parent / "sessions",
     )
 
 
-def main(argv: list[str] | None = None) -> None:
-    """``nador-mcp``: serve NADOR's tools to an MCP client over stdio, or HTTP with ``--http``."""
+def parse_options(argv: list[str] | None = None) -> argparse.Namespace:
+    """The options of ``nador-mcp``, read from ``argv`` or the command line."""
     parser = argparse.ArgumentParser(
         prog="nador-mcp",
         description="Serve NADOR's tools to an MCP client. Its files are next to ifran-mcp's, in ~/.ifran-mcp or "
@@ -194,7 +195,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--loki-url", help="reach Loki at this URL instead of an SSH tunnel")
     parser.add_argument("--read-only", action="store_true", help="leave out the tools that change something")
     add_common_options(parser)
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
+
+
+def server_for(args: argparse.Namespace) -> MCPServer:
+    """The server that ``nador-mcp`` serves with these options."""
     metamodel = args.metamodel or shared_file_path("metamodel.yaml")
     model = Path(args.model or shared_file_path("monitoring_model.yaml"))
     monitoring = MonitoringManagement.from_yaml_files(metamodel, model) if model.is_file() else None
@@ -210,4 +215,10 @@ def main(argv: list[str] | None = None) -> None:
         prometheus_url=args.prometheus_url,
         loki_url=args.loki_url,
     )
-    run_server(build_server(tools, read_only=args.read_only, finish_on_exit=True), args)
+    return build_server(tools, read_only=args.read_only, finish_on_exit=True)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """``nador-mcp``: serve NADOR's tools to an MCP client over stdio, or HTTP with ``--http``."""
+    args = parse_options(argv)
+    run_server(server_for(args), args)

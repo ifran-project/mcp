@@ -10,6 +10,7 @@
 how-it-works
 ifran-mcp
 nador-mcp
+sessions
 ```
 
 ```{toctree}

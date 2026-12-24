@@ -7,8 +7,9 @@ from support import Ansible, HttpStub
 
 @pytest.fixture(autouse=True)
 def files_folder(monkeypatch: pytest.MonkeyPatch, tmp_path):
-    """The servers' default folder, in the test's own folder rather than the home folder."""
+    """The servers' default folder, and the working folder, in the test's own folder (runs default to ./results)."""
     monkeypatch.setenv("IFRAN_MCP_FILES", str(tmp_path / "files"))
+    monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture

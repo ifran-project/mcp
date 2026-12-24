@@ -26,6 +26,7 @@ Repository = "https://github.com/ifran-project/mcp"
 
 [project.scripts]
 ifran-mcp = "ifran_mcp.server:main"
+ifran-mcp-export = "ifran_mcp.rerun:main"
 
 [tool.poetry]
 packages = [{include = "ifran_mcp", from = "src"}]

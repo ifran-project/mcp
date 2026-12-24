@@ -101,12 +101,12 @@ def build_server(
         instructions=INSTRUCTIONS,
         read_only=read_only,
         max_calls_per_minute=max_calls_per_minute,
+        sessions=tools.deployment_model_file.with_name("sessions"),
     )
 
 
-def main(argv: list[str] | None = None) -> None:
-    """Run ``ifran-mcp``: serve the network's files to an agent over stdio, or HTTP with ``--http``."""
-
+def parse_options(argv: list[str] | None = None) -> argparse.Namespace:
+    """The options of ``ifran-mcp``, read from ``argv`` or the command line."""
     parser = argparse.ArgumentParser(
         prog="ifran-mcp",
         description="Serve an IFRAN deployment to an AI agent. Its files are in ~/.ifran-mcp, or the folder "
@@ -126,11 +126,22 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.read_only and args.allow_commands:
         parser.error("--read-only and --allow-commands cannot be used together")
+    return args
+
+
+def server_for(args: argparse.Namespace) -> MCPServer:
+    """The server that ``ifran-mcp`` serves with these options."""
     tools = IfranTools.from_files(
         args.metamodel or shared_file_path("metamodel.yaml"),
         args.deployment_model or shared_file_path("deployment_model.yaml"),
     )
-    run_server(build_server(tools, read_only=args.read_only, allow_commands=args.allow_commands), args)
+    return build_server(tools, read_only=args.read_only, allow_commands=args.allow_commands)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Run ``ifran-mcp``: serve the network's files to an agent over stdio, or HTTP with ``--http``."""
+    args = parse_options(argv)
+    run_server(server_for(args), args)
 
 
 if __name__ == "__main__":

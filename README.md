@@ -47,6 +47,14 @@ gives the `ifran_configure` call that applies them, and the agent makes that cal
 
 [How the two servers work together](https://ifran-project.github.io/mcp/how-it-works.html) gives the details.
 
+## Rerunning a session
+
+Both servers record every tool call they answer in `~/.ifran-mcp/sessions`, and `ifran-mcp-export` turns the record
+of a session into a Python script that makes the same calls again without the agent: publish that script, and anyone
+can rerun the experiment. Start the agent with its MCP tools only, so that the record holds everything it did; with
+Claude Code, `claude --tools "" --strict-mcp-config --mcp-config mcp.json`.
+[Rerunning an agent session](https://ifran-project.github.io/mcp/sessions.html) gives the details.
+
 <!-- docs-end -->
 
 The documentation, with each server, its tools and the agent guides, is at <https://ifran-project.github.io/mcp/>.

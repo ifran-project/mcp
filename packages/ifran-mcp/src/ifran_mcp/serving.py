@@ -25,6 +25,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field
 
+from ifran_mcp.sessions import SessionRecord
+
 # What a tool may do, for the client: only read, change, remove (hard to undo) or run anything.
 READS = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
 CHANGES = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
@@ -131,15 +133,19 @@ def make_server(
     read_only: bool = False,
     max_calls_per_minute: int = MAX_CALLS_PER_MINUTE,
     lifespan: Callable[[MCPServer], contextlib.AbstractAsyncContextManager[None]] | None = None,
+    sessions: Path | None = None,
 ) -> MCPServer:
-    """An MCP server of the package ``name``, whose tools are served as ``<name>_<function>``, in this order."""
+    """An MCP server of the package ``name``, whose tools are served as ``<name>_<function>``, in this order.
+
+    With ``sessions``, the tool calls are recorded in a new file of that folder (see ``ifran_mcp.sessions``).
+    """
     put_scripts_on_path()  # an MCP client starts the server without activating its Python environment
     server = MCPServer(
         name,
         title=name.upper(),
         version=version(name),
         instructions=instructions,
-        middleware=[RateLimit(max_calls_per_minute)],
+        middleware=[RateLimit(max_calls_per_minute), *([SessionRecord(name, sessions)] if sessions else [])],
         lifespan=lifespan,
     )
     for resource in resources:

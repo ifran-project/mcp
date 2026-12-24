@@ -66,6 +66,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Python's scripts folder, where it is installed with IFRAN, first on the PATH.
 
 ### Added
+- Both servers: every tool call is recorded, with its arguments and its result or error, in one file per start in
+  `~/.ifran-mcp/sessions`. `ifran-mcp`'s new `ifran-mcp-export` command turns a session's files into a Python script
+  that makes the same calls again without the agent, so a session can be published and rerun. The docs say how to
+  start an agent with the MCP tools only, so that the record holds everything it did.
+- Both servers: `parse_options` and `server_for` give the server that the command line describes, for a script or a
+  notebook.
 - Both servers: a documentation site, <https://ifran-project.github.io/mcp/>, built with Sphinx like NADOR's and
   published from `develop`: the READMEs, the agent guides, and a reference of every tool, resource, prompt and option
   generated from the servers themselves, and an API reference of both packages, with their source, generated from
