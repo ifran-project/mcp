@@ -29,7 +29,7 @@ from pydantic import Field
 from ifran_mcp.results import Action
 from ifran_mcp.serving import Cursor, log_lines, read_cursor
 from nador_mcp import results
-from nador_mcp.base import NadorBase, ran_changes_needed
+from nador_mcp.base import NO_MONITORING, NadorBase, charts_without_parser, peer_as_address, ran_changes_needed
 
 MAX_POINTS = 120  # per series
 MAX_LINE_CHARS = 500  # per log line
@@ -91,8 +91,11 @@ class MetricTools(NadorBase):
         """What is monitored and what can be read, at once and without querying anything.
 
         The profile's metrics (what nador_set_metric switches): whether each runs and can be stopped and started
-        without reinstalling. The catalog metrics: the names nador_query_metric reads.
+        without reinstalling. The catalog metrics: the names nador_query_metric reads. With no monitoring deployed yet,
+        both are empty and next says how to deploy it.
         """
+        if self._monitoring is None:
+            return results.Monitoring(profile=[], catalog=[], catalog_total=0, next=NO_MONITORING)
         metrics = self.monitoring.deployment_model.monitoring.metrics
         profile = [
             results.ProbeState(
@@ -269,10 +272,11 @@ class MetricTools(NadorBase):
                 metric, lambda m: m.start(metric, imsis=imsis, slices=slices, at=at, quiet=True)
             )
             return await self._run_now("set_metric", arguments, change)
-        options = self._peer_as_address(_options_with_defaults(metric, True if options is None else options))
-        self._profile_with_options(metric, options)  # refuses missing or wrong options now, not in the background
+        written = _options_with_defaults(metric, True if options is None else options)
+        complete = peer_as_address(written, self.monitoring.deployment_model)
+        self._profile_with_options(metric, complete)  # refuses missing or wrong options now, not in the background
         if metric in RAN_METRICS:
-            needed = self._ran_settings(metric, options)
+            needed = self._ran_settings(metric, complete)
             if needed.problems:
                 raise ToolError(f"{metric} needs what only you can fix in the RAN: " + "; ".join(needed.problems))
             if needed.ifran_configure:
@@ -280,7 +284,7 @@ class MetricTools(NadorBase):
 
         async def deploy(monitoring: MonitoringManagement) -> None:
             """Deploy the metric, then scope it if asked."""
-            await monitoring.deploy_probe(metric, options, quiet=True)
+            await self._deploy_probe(monitoring, metric, complete)
             if any(scope.values()):
                 await monitoring.start(metric, imsis=imsis, slices=slices, at=at, quiet=True)
 
@@ -305,21 +309,18 @@ class MetricTools(NadorBase):
 
         NADOR never changes the RAN: apply them with ifran_configure before IFRAN deploys the RAN, then
         nador_set_metric deploys the metric. satisfied says whether IFRAN's deployment model has them already; steps
-        says in which order, also when the RAN is deployed already.
+        says in which order, also when the RAN is deployed already. It needs no monitoring deployed. For csi, a gNB or
+        DU not pinned to a node gets the first one with the ran role: change node_name to choose another.
         """
         return self._ran_settings(metric, _options_with_defaults(metric, options))
 
-    def _peer_as_address(self, options: dict[str, Any] | bool) -> dict[str, Any] | bool:
-        """The options with a ``peer`` written as a node's name replaced by its address, as NADOR takes it."""
-        if not isinstance(options, dict) or not isinstance(options.get("peer"), str):
-            return options
-        node = self.monitoring.deployment_model.nodes.get(options["peer"])
-        address = node.ssh_info.hostname if node is not None and node.ssh_info is not None else None
-        return options | {"peer": address} if address else options
-
     def _profile_with_options(self, metric: str, options: dict[str, Any] | bool) -> Any:
-        """The monitoring profile with ``metric`` set to ``options``, as NADOR validates it."""
-        data = self.monitoring.deployment_model.monitoring.model_dump(mode="python")
+        """The monitoring profile (every metric off before any is deployed) with ``metric`` set to ``options``."""
+        if self._monitoring is None:
+            off = {group: dict.fromkeys(map(profile_key, names), False) for group, names in METRIC_GROUPS.items()}
+            data: dict[str, Any] = {"metrics": off}
+        else:
+            data = self.monitoring.deployment_model.monitoring.model_dump(mode="python")
         data["metrics"][GROUP_OF[metric]][profile_key(metric)] = options
         try:
             return validate_deployment(data, explicit=True)
@@ -338,13 +339,15 @@ class MetricTools(NadorBase):
             steps = f"ifran_configure with {json.dumps(arguments)}, then ifran_deploy(layer='ran')"
             if installed:  # the UEs go first, and come back after the metric, so its sniffers see them attach
                 steps = f"ifran_remove(layer='ues'), ifran_remove(layer='ran'), {steps}"
-            steps += f", then nador_set_metric({metric!r})" + (", then ifran_deploy(layer='ues')" if installed else "")
+            deploy = "nador_deploy_monitoring" if self._monitoring is None else f"nador_set_metric({metric!r})"
+            steps += f", then {deploy}" + (", then ifran_deploy(layer='ues')" if installed else "")
         return results.RanSettings(
             metric=metric,
             satisfied=not components and not problems,
             ifran_configure=arguments if components else None,
             steps=steps,
             problems=problems,
+            warnings=charts_without_parser(ran.deployment_model, config),
         )
 
 

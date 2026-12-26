@@ -11,7 +11,7 @@ from ifran.deployment import BaseManagement
 from ifran.models.k8s import K8SStatus
 from mcp.client import Client
 
-from ifran_mcp import IfranTools, build_server
+from ifran_mcp import IfranTools, build_server, fronthaul
 from ifran_mcp import tools as mcp_tools
 
 HERE = Path(__file__).parent
@@ -196,8 +196,8 @@ async def test_with_no_network_yet_the_tools_say_how_to_write_one(empty):
         guide = (await client.read_resource("ifran://guide/networks")).contents[0].text
         prompts = (await client.list_prompts()).prompts
         prompt = await client.get_prompt("new_network", {"request": "OCUDU ZMQ with 2 DUs"})
-    assert status.is_error
-    assert "No network yet: read ifran://guide/networks" in status.content[0].text
+    assert status.structured_content["next"].startswith("No network yet: read ifran://guide/networks")
+    assert status.structured_content["nodes"] == status.structured_content["components"] == []
     assert deployment["network"] is None
     assert guide.startswith("# Writing a network for IFRAN")
     assert [p.name for p in prompts] == ["new_network"]
@@ -496,3 +496,84 @@ def test_ansible_runs_next_to_the_deployment_model_file_unless_it_names_a_folder
     deployment.setdefault("params", {})["ansible"] = {"runner_path": "/data/ansible-runner"}
     deployed.deployment_model_file.write_text(yaml.safe_dump(deployment))
     assert deployed.deployment_model.params.ansible.runner_path == "/data/ansible-runner"
+
+
+def benetel_example():
+    """The metamodel and the deployment model of the network served as an example."""
+    return [(fronthaul.FILES / f"{name}.yaml").read_text() for name in mcp_tools.MODELS]
+
+
+async def test_a_real_ru_needs_its_model_its_fronthaul_and_a_whole_login(empty, monkeypatch):
+    monkeypatch.setenv("R2LAB_EMAIL", "me@example.org")
+    monkeypatch.setenv("R2LAB_PASSWORD", "hunter2")
+    metamodel, deployment_model = benetel_example()
+    login = "      reservation_params: {email: "
+    async with Client(build_server(empty)) as client:
+        by_default = await check(client, metamodel, changed(deployment_model, ", vendor: benetel, model: ran550", ""))
+        no_fronthaul = await check(client, metamodel, changed(deployment_model, 'local_rf: "no"', 'local_rf: "yes"'))
+        partial = changed(deployment_model, login, "      token_params: {input_body: {email: x}}\n" + login)
+        no_slice = await check(client, metamodel, partial)
+        no_login = await check(client, metamodel, changed(deployment_model, login, "      unknown: {email: "))
+    assert "RU benetel2: vendor or model not written, so IFRAN takes it for a usrp b210" in by_default["warnings"]
+    assert any("its advanced_config needs local_rf: no" in problem for problem in no_fronthaul["problems"])
+    assert any("R2Lab's login lacks password, slice" in problem for problem in no_slice["problems"])
+    assert any("write r2lab_slice and reservation_params" in problem for problem in no_login["problems"])
+
+
+async def test_a_wrong_role_lists_every_role_once_and_a_node_may_have_none(empty):
+    async with Client(build_server(empty)) as client:
+        wrong = await check(client, deployment_model=changed(DEPLOYMENT_MODEL, "[core]", "[monitoring]"))
+        none = await check(
+            client, deployment_model=changed(DEPLOYMENT_MODEL, "nodes:", "nodes:\n  vm-monitoring: {roles: []}")
+        )
+    (problem,) = wrong["problems"]
+    assert "nodes.vm-core.roles.0: Input should be one of 'core', 'ran', 'ue', 'ric', 'amf'" in problem
+    assert none["ok"], none["problems"]
+    assert not none["warnings"]
+
+
+async def test_the_model_ifran_saved_has_no_unknown_parameter(empty):
+    deployment_model = DEPLOYMENT_MODEL + "provisioners: {pos: {type: pos, params: {end_time: '2026-12-24T15:00'}}}\n"
+    deployment_model = changed(deployment_model, "vm-core: {", "vm-core: {provisioner: pos, ").replace(
+        "vm-ran: {", "vm-ran: {provisioner: pos, "
+    )
+    async with Client(build_server(empty)) as client:
+        result = await check(client, deployment_model=deployment_model)
+    assert not [warning for warning in result["warnings"] if "end_time" in warning]
+
+
+async def test_every_undefined_slice_is_reported_at_once_with_its_field(empty):
+    metamodel = METAMODEL + "slices: {one: {sst: 1, sd: 0x000001}}\n"
+    async with Client(build_server(empty)) as client:
+        problems = (await check(client, metamodel, DEPLOYMENT_MODEL))["problems"]
+    for place in (
+        "core: nssf: config.nsiInfoList.snssai",
+        "core: nssf: config.taInfoList.snssaiList",
+        "core: nssf: config.amfInfoList.amfList.supportedNssaiAvailabilityData.snssaiList",
+        "core: nrf: config.plmnList.snssaiList",
+        "ran: cucp: config.plmnList.snssaiList",
+    ):
+        assert f"{place}: undefined slices ['internet'] (its default); slices: one" in problems
+    assert "ues: ue1: subscriptions: undefined slice 'internet'; slices: one" in problems
+
+
+async def test_the_guide_s_slices_without_internet_pass_the_check(empty):
+    guide = (Path(mcp_tools.__file__).parent / "networks.md").read_text()
+    lists = yaml.safe_load(guide.split("```yaml\nnssf:")[1].split("```")[0].join(["nssf:", ""]))
+    core = {name: {"type": name} for name in ("ausf", "bsf", "pcf", "udm", "udr")} | lists
+    served = ["slice1", "slice2"]
+    core["amf"] = {"type": "amf", "config": {"plmnList": [{"snssaiList": served}]}}
+    core["smf"] = {"type": "smf", "config": {"snssaiList": served}}
+    core["upf"] = {"type": "upf", "config": {"snssaiList": served}}
+    metamodel = {
+        "ric": {"components": {}},
+        "slices": {name: {"sst": 1, "sd": sd, "dnns": {"internet": {}}} for sd, name in enumerate(served, 1)},
+        "core": {"components": core},
+        "ran": {"components": {"gnb": {"type": "gnb", "config": {"plmnList": [{"snssaiList": served}]}}}},
+        "ues": {"ue1": {"config": {"subscriptions": [{"snssai": "slice1", "dnn": "internet"}]}}},
+    }
+    deployment_model = DEPLOYMENT_MODEL.replace("  ue2: {type: containerized}\n", "")
+    async with Client(build_server(empty)) as client:
+        result = await check(client, yaml.safe_dump(metamodel), deployment_model)
+    assert result["ok"], result["problems"]
+    assert not any("subscribes to slice" in warning for warning in result["warnings"])

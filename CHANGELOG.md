@@ -7,7 +7,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+- `ifran-mcp`: a provisioner's parameters can refer to environment variables of the server, such as
+  `${R2LAB_PASSWORD}`. The value is only read when an action runs, so it is not in the conversation, the saved model,
+  the session record or the exported script. A password written in clear gives a warning.
+- `ifran-mcp`: the provisioners' passwords and tokens are removed from Ansible's files when an action ends, and from
+  its error and IFRAN's log messages. Ansible kept R2Lab's password in `ansible-runner`, and a refused login printed it.
+- Both servers: the session record hides the passwords and tokens written in a call's arguments.
+
+### Added
+- `ifran-mcp`: `ifran_prepare_fronthaul` prepares a Benetel RU and the machine of its gNB or DU with the Ansible roles of
+  IFRAN's `examples/benetel`. The RAN is refused until it is done.
+- `ifran-mcp`: an OAI gNB or DU on an O-RAN 7.2 RU gets a chart with the fronthaul of IFRAN's example and the metrics
+  parser of NADOR's charts.
+- `ifran-mcp`: `ifran://examples/benetel` is a whole network on a Benetel RU of R2Lab, and the guide explains it.
+- `ifran-mcp`: `ifran_check_network` finds an O-RAN 7.2 RU whose gNB or DU lacks its fronthaul settings, CPUs of its own
+  or hugepages, an R2Lab login without its email, password or slice, and an environment variable that is not set. It
+  warns about an RU without its vendor and model, which IFRAN takes for a USRP B210, and about COTS UEs left with
+  IFRAN's default SIM keys.
+- `nador-mcp`: the Kubernetes Secret that `tcp_flows` names is created when it is missing, and the check and the guide
+  say that `identity_secret` is a name.
+- `nador-mcp`: `nador_check_profile` and `nador_get_ran_settings` warn about an OAI component whose own chart has no
+  metrics parser, from which `ran_kpis` gets nothing.
+- `ifran-mcp`: `ifran_deploy` fails when the pods of a layer do not stay ready for 20 s, and names them. A gNB that
+  crashed at start was reported as deployed, because it had been ready for a second.
+
 ### Changed
+- Both servers: with no network, or no monitoring, `ifran_get_status` and `nador_get_monitoring` answer with an empty
+  state and what to do next, instead of an error. `nador_check_profile` and `nador_get_ran_settings` say to make a network
+  first, instead of naming a missing file.
+- `ifran-mcp`: `ifran_check_network` reports every undefined slice at once, with its field, and the guide says which lists
+  of the NSSF and the NRF a network without a slice named `internet` needs.
+- `ifran-mcp`: the guide and the `new_network` prompt say to leave the RIC out unless the user asks for one.
+- `nador-mcp`: `nador_get_ran_settings` works before any monitoring is deployed.
+- `nador-mcp`: for `csi`, the RAN settings pin a gNB or DU without a node to a RAN node, and come all at once.
 - Both servers: Ansible's runs and their logs go to an `ansible-runner` folder next to IFRAN's deployment model file,
   by default `~/.ifran-mcp/ansible-runner`, instead of `~/ifran/ansible-runner`. A `params.ansible.runner_path` written
   in the deployment model still wins.
@@ -28,6 +61,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   before the UEs), asking which metrics first. The `new_network` prompt asks about monitoring.
 
 ### Fixed
+- `ifran-mcp`: `ifran_check_network` accepts a network with a real RU. It said that the RU was not provisioned.
+- `ifran-mcp`: an action that fails says why, not only on which machine, and provisioning gives the reason of each
+  machine that failed instead of the first one's name.
+- `ifran-mcp`: the check lists every value a field accepts on one line, takes `end_time` as a known parameter, and does
+  not warn about a node with `roles: []`.
+- Both servers: `<server>_get_actions` still knows the actions of before a restart, and says which one a restart
+  interrupted.
+- Both servers: a call that the client cancels is in the session record.
+- `nador-mcp`: a profile can name a node as `peer`, as the guide says, and the check says when the node has no address.
+- `nador-mcp`: a profile that watches several gNBs or UPFs no longer needs `images.controller`.
+- `nador-mcp`: the check says that the core is not deployed, instead of "namespace is unresolved", and
+  `nador://network` says how to make a network when there is none.
 - `nador-mcp`: the README links to NADOR's guides on GitHub Pages, and to the repository's README by its address,
   which also works on PyPI.
 - `ifran-mcp`: from a notebook, `IfranTools(metamodel, deployment_model, file)` keeps the models it is given. When

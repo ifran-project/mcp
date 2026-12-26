@@ -22,6 +22,7 @@ from nador.handover.report import Step
 from support import TARGETS as PROFILE_TARGETS
 from support import manager, matrix, network, options, profile
 
+from ifran_mcp import fronthaul
 from ifran_mcp.serving import PAGE
 from nador_mcp import NadorTools, base, build_server, experiments, handover
 from nador_mcp import server as mcp_server
@@ -1027,7 +1028,7 @@ def undeployed(tmp_path, **kwargs):
 
 async def test_with_no_monitoring_yet_the_tools_say_how_to_deploy_it(tmp_path):
     server = build_server(undeployed(tmp_path, **ifran_files(tmp_path)))
-    assert "nador_deploy_monitoring" in await error(server, "get_monitoring")
+    assert (await call(server, "get_monitoring"))["next"].startswith("No monitoring deployed yet")
     assert yaml.safe_load(await resource(server, "nador://profile"))["next"].startswith("No monitoring deployed yet")
     assert sorted(json.loads(await resource(server, "nador://network"))["ran"]) == ["gnb"]
     assert "## Targets" in await resource(server, "nador://guide/profiles")
@@ -1162,7 +1163,7 @@ async def test_the_monitoring_is_removed_and_its_model_kept_aside(ansible, tmp_p
     assert removed["state"] == "done", removed["error"]
     assert removed["output"]["previous"].startswith(str(tmp_path / "monitoring_model."))
     assert not (tmp_path / "monitoring_model.yaml").exists()
-    assert "nador_deploy_monitoring" in await error(server, "get_monitoring")
+    assert "nador_deploy_monitoring" in (await call(server, "get_monitoring"))["next"]
     assert "nothing to remove" in await error(server, "remove_monitoring")
 
 
@@ -1178,3 +1179,116 @@ async def test_the_monitoring_is_forgotten_when_ifran_s_cluster_is_gone(ansible,
     files["ifran_model_file"].write_text(yaml.safe_dump(model))
     assert "no Kubernetes cluster any more" in await error(server, "get_monitoring")
     assert not (tmp_path / "monitoring_model.yaml").exists()
+
+
+async def test_the_ran_settings_are_given_before_any_monitoring_with_a_node_for_csi(tmp_path):
+    files = ifran_files(tmp_path, installed=False)
+    model = yaml.safe_load(files["ifran_model_file"].read_text())
+    model["ran"]["components"]["gnb"]["node_name"] = None
+    files["ifran_model_file"].write_text(yaml.safe_dump(model))
+    server = build_server(undeployed(tmp_path, **files))
+    kpis = await call(server, "get_ran_settings", metric="ran_kpis")
+    csi = await call(server, "get_ran_settings", metric="csi")
+    assert kpis["steps"].endswith("then ifran_deploy(layer='ran'), then nador_deploy_monitoring")
+    assert not csi["problems"]
+    gnb = csi["ifran_configure"]["components"]["gnb"]
+    assert gnb["node_name"] == "node1"
+    assert gnb["extra_env_vars"]["CSI_LOGGING_ENABLED"] == "1"
+
+
+async def test_a_profile_names_a_node_as_peer_once_it_has_an_address(tmp_path):
+    files = ifran_files(tmp_path)
+    transit = profile(metrics={"upf_transit": options("upf_transit", peer="node1", test_port=5201)})
+    server = build_server(undeployed(tmp_path, **files))
+    assert "node1 has no address yet" in await error(server, "check_profile", profile=yaml.safe_dump(transit))
+    model = yaml.safe_load(files["ifran_model_file"].read_text())
+    model["nodes"]["node1"]["ssh_info"]["hostname"] = "192.0.2.7"
+    files["ifran_model_file"].write_text(yaml.safe_dump(model))
+    checked = await call(server, "check_profile", profile=yaml.safe_dump(transit))
+    assert checked["ok"], checked["problems"]
+
+
+async def test_one_way_probes_at_several_anchors_need_no_image_in_the_profile(tmp_path):
+    files = ifran_files(tmp_path)
+    second = {**PROFILE_TARGETS["gnb"], "component": "gnb2"}
+    several = profile(metrics={"n3_one_way": options("n3_one_way")}, targets=[*PROFILE_TARGETS, second])
+    problems = (
+        await call(build_server(undeployed(tmp_path, **files)), "check_profile", profile=yaml.safe_dump(several))
+    )["problems"]
+    assert problems == ["targets: Unknown ran component 'gnb2'"]  # not images.controller
+
+
+async def test_a_missing_core_or_network_is_said_with_what_to_do(tmp_path):
+    files = ifran_files(tmp_path)
+    model = yaml.safe_load(files["ifran_model_file"].read_text())
+    for component in model["core"]["components"].values():
+        component |= {"namespace": None, "is_installed": False}
+    files["ifran_model_file"].write_text(yaml.safe_dump(model))
+    server = build_server(undeployed(tmp_path, **files))
+    (problem,) = (await call(server, "check_profile", profile=yaml.safe_dump(profile())))["problems"]
+    assert problem == "The core is not deployed (amf, smf, upf): ifran_deploy(layer='core') first"
+    files["ifran_model_file"].unlink()
+    network_resource = json.loads(await resource(server, "nador://network"))
+    assert network_resource["network"] is None
+    assert "ifran_new_network" in network_resource["next"]
+
+
+async def test_before_any_network_the_checks_say_to_make_one(tmp_path):
+    files = {"metamodel_file": tmp_path / "metamodel.yaml", "ifran_model_file": tmp_path / "deployment_model.yaml"}
+    server = build_server(undeployed(tmp_path, **files))
+    for tool, arguments in (
+        ("get_ran_settings", {"metric": "ran_kpis"}),
+        ("get_ran_settings", {"metric": "csi"}),
+        ("check_profile", {"profile": yaml.safe_dump(profile())}),
+    ):
+        assert "No network yet: IFRAN's server makes one" in await error(server, tool, **arguments)
+
+
+@pytest.fixture
+def fronthaul_files(tmp_path):
+    """IFRAN's files, with a chart of its own on a gNB that is not deployed."""
+
+    def written(**fields):
+        files = ifran_files(tmp_path, installed=False)
+        model = yaml.safe_load(files["ifran_model_file"].read_text())
+        model["ran"]["components"]["gnb"] |= fields
+        files["ifran_model_file"].write_text(yaml.safe_dump(model))
+        return files
+
+    return written
+
+
+async def test_the_o_ran_7_2_chart_gets_the_metrics_parser_and_the_user_s_own_one_a_warning(tmp_path, fronthaul_files):
+    server = build_server(undeployed(tmp_path, **fronthaul_files(custom_chart_path=str(fronthaul.CHART))))
+    ours = await call(server, "get_ran_settings", metric="ran_kpis")
+    changed = ours["ifran_configure"]["components"]["gnb"]
+    assert list(changed) == ["extra_env_vars"]  # its chart stays
+    assert "oai-gnb-metrics-parser" in changed["extra_env_vars"]["METRICS_PARSER_IMAGE"]
+    assert ours["warnings"] == []
+    server = build_server(undeployed(tmp_path, **fronthaul_files(custom_chart_path=str(fronthaul.CHART), **changed)))
+    assert (await call(server, "get_ran_settings", metric="ran_kpis"))["satisfied"]
+    (tmp_path / "templates").mkdir()
+    server = build_server(undeployed(tmp_path, **fronthaul_files(custom_chart_path=str(tmp_path))))
+    (warning,) = (await call(server, "get_ran_settings", metric="ran_kpis"))["warnings"]
+    assert warning.startswith("gnb: ran_kpis finds no metrics-parser container")
+
+
+async def test_tcp_flows_names_a_secret_that_is_created_when_missing(ansible, tmp_path, monkeypatch):
+    commands = []
+
+    async def run_node_command(self, *, command, nodes, **_):
+        commands.append((nodes, command))
+        return ""
+
+    monkeypatch.setattr(base.ProvisioningManagement, "run_node_command", run_node_command)
+    server = build_server(undeployed(tmp_path, **ifran_files(tmp_path)))
+    unwritten = await call(server, "check_profile", profile=yaml.safe_dump(profile(metrics={"tcp_flows": True})))
+    assert any("the name of a Kubernetes Secret, not its value" in problem for problem in unwritten["problems"])
+    flows = options("tcp_flows") | {"identity_secret": "packet-identity"}
+    text = yaml.safe_dump(profile(metrics={"tcp_flows": flows}))
+    deployed = await ended(server, await call(server, "deploy_monitoring", profile=text))
+    assert deployed["state"] == "done", deployed["error"]
+    ((nodes, (*_, script)),) = commands
+    assert nodes == ["node1"]
+    assert "kubectl create secret generic packet-identity -n monitoring --from-file=key=/dev/stdin" in script
+    assert "probe-tcp" in ansible.releases("install")

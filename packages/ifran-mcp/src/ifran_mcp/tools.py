@@ -3,7 +3,9 @@
 Each action builds an IFRAN manager from the server's two models, as a notebook does, and saves what it changed.
 """
 
-import re
+import asyncio
+import logging
+import traceback
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from importlib.resources import files
@@ -15,6 +17,7 @@ from ifran.deployment import (
     BaseManagement,
     CoreManagement,
     K8SManagement,
+    MiscellaneousManagement,
     ProvisioningManagement,
     RANManagement,
     RICManagement,
@@ -23,16 +26,24 @@ from ifran.deployment import (
 from ifran.models.deployment import DeploymentModel
 from ifran.models.k8s import K8SStatus
 from ifran.models.provisioning import ProvisionableUE
+from ifran.utils.provisioning import (
+    get_provisionable_resources,
+    run_parallel_provisioning_action,
+    run_parallel_reservation_action,
+)
 from ifran.utils.utils import deep_merge
 from mcp.server.mcpserver.exceptions import ToolError
 from metamodel_3gpp.models.metamodel import MetaModel
 from metamodel_3gpp.models.ue import UEType
 from pydantic import Field
 
-from ifran_mcp import networks
-from ifran_mcp.actions import ActionRunner, archive_with_time, write_atomically
+from ifran_mcp import credentials, fronthaul, networks
+from ifran_mcp.actions import ActionRunner, archive_with_time, why_it_failed, write_atomically
+from ifran_mcp.pods import SETTLE_SECONDS, failing_pods
 from ifran_mcp.results import Action, ActionList, Component, Logs, NetworkCheck, Node, Status
 from ifran_mcp.serving import Cursor, WaitSeconds, log_lines, next_cursor, read_cursor
+
+log = logging.getLogger(__name__)
 
 LAYERS = ("kubernetes", "core", "ric", "ran", "ues")  # in the order they are deployed
 Layer = Literal["network", "kubernetes", "core", "ric", "ran", "ues"]
@@ -44,12 +55,7 @@ MANAGERS: dict[str, type[BaseManagement]] = {
     "ran": RANManagement,
     "ues": UEManagement,
 }
-# Keys that hold credentials (SSH and provisioner passwords and tokens, the Kubernetes join command, TLS private
-# keys, the UEs' SIM keys): their values are hidden from the agent.
-SECRETS = re.compile(
-    r"password|token|secret|passphrase|privatekey|join_command|extra_ansible_vars|authenticationdata", re.IGNORECASE
-)
-
+MODELS = ("metamodel", "deployment_model")
 MAX_OUTPUT = 20_000  # characters of a command's output kept for each machine
 UENames = Annotated[list[str] | None, Field(default=None, description="The UEs to act on; all of them when not given")]
 MetamodelYAML = Annotated[str, Field(description="The metamodel (YAML): what the network is")]
@@ -122,19 +128,29 @@ class IfranTools:
         if self._metamodel is None:
             return {"network": None, "next": NO_NETWORK}
         merged = self._build_manager(BaseManagement).output_merged()
-        return _hide_secrets(merged)
+        return credentials.hide_secrets(merged)
 
     def guide(self) -> str:
         """How to write a network for IFRAN: the two models, their references, placement, rules per implementation."""
         return files("ifran_mcp").joinpath("networks.md").read_text(encoding="utf-8")
+
+    def benetel_example(self) -> str:
+        """A whole network on a Benetel RU of R2Lab: its metamodel and its deployment model, as two YAML documents."""
+        texts = [(fronthaul.FILES / f"{name}.yaml").read_text(encoding="utf-8") for name in MODELS]
+        return "---\n".join(f"# {name}\n{text}" for name, text in zip(MODELS, texts, strict=True))
 
     # Tools that only read.
 
     def get_status(self) -> Status:
         """The state of the deployment: nodes, Kubernetes, and each component, UE and RU.
 
-        It is IFRAN's record of what it deployed, updated when each action ends.
+        It is IFRAN's record of what it deployed, updated when each action ends, not a look at the pods: installed
+        says that the component was deployed, not that it still runs. ifran_get_logs reads the pods. With no network
+        yet, everything is empty and next says how to make one.
         """
+        self._reload_if_changed()
+        if self._deployment_model is None:
+            return Status(master_node=None, nodes=[], components=[], running_action=None, next=NO_NETWORK)
         model = self.deployment_model
         nodes = [
             Node(
@@ -267,6 +283,7 @@ class IfranTools:
             # As a notebook's first manager does: every component of the metamodel gets its deployment entry.
             model = networks.run_ansible_next_to(parsed_deployment, self.deployment_model_file)
             base = BaseManagement(metamodel=parsed_metamodel, deployment_model=model)
+            fronthaul.use_chart(base.metamodel, base.deployment_model)
             self._save_models(base.metamodel, base.deployment_model)
             output = {"metamodel": str(self.metamodel_file), "deployment_model": str(self.deployment_model_file)}
             if kept:
@@ -299,6 +316,7 @@ class IfranTools:
             """Keep the previous files, then save the new metamodel."""
             kept = archive_with_time([self.metamodel_file, self.deployment_model_file])
             base = BaseManagement(metamodel=parsed, deployment_model=current)
+            fronthaul.use_chart(base.metamodel, base.deployment_model)
             self._save_models(base.metamodel, base.deployment_model)
             output = {"metamodel": str(self.metamodel_file), "previous": ", ".join(kept)}
             if result.warnings:
@@ -314,7 +332,7 @@ class IfranTools:
 
         Layers are deployed in this order. network first provisions the machines that are not yet (nodes, RUs, COTS
         UEs), then deploys, in this order, every layer with something not deployed. COTS UEs are not deployed but
-        configured and connected (ifran_manage_ues).
+        configured and connected (ifran_manage_ues). A layer whose pods do not stay up fails, with their names.
         """
         return self._deploy_or_remove("deploy", layer, ("provision", *LAYERS) if layer == "network" else LAYERS)
 
@@ -423,18 +441,40 @@ class IfranTools:
     ) -> Action:
         """Reserve or provision machines (nodes, RUs, COTS UEs) through their provisioner: SLICES, R2Lab, POS...
 
-        Machines are provisioned before Kubernetes is deployed on them. Already provisioned ones are left alone.
+        Machines are provisioned before Kubernetes is deployed on them. Already provisioned ones are left alone. When
+        some fail, the error says why for each; the others are provisioned.
         """
         _refuse_unknown(resources, list(self._provisionable_machines()), "provisionable resource")
 
         async def run(manager: ProvisioningManagement) -> None:
             """Reserve or provision the machines."""
-            step = manager.reserve if operation == "reserve" else manager.provision
-            await step(resources=resources, quiet=True)
+            if operation == "reserve":
+                await manager.reserve(resources=resources, quiet=True)
+            else:
+                await provision_machines(manager, resources)
 
         return self._start_action(
             "provision", {"operation": operation, "resources": resources}, ProvisioningManagement, run
         )
+
+    async def prepare_fronthaul(
+        self, ru: Annotated[str, Field(description="An O-RAN 7.2 RU of the network, such as benetel2")]
+    ) -> Action:
+        """Prepare a Benetel RU and the machine of its gNB or DU: after Kubernetes, before the RAN.
+
+        Ask the user first: it changes the machine's network and CPU settings, and reboots the RU, which takes minutes
+        and cuts whoever else uses it. It runs the Ansible roles of IFRAN's examples/benetel: SR-IOV interfaces and
+        their Kubernetes plugin, interrupts, CPU settings and PTP on the machine, then the RU's configuration, from
+        miscellaneous.fronthaul in the deployment model and the cell's radio settings. Run it again after the cluster
+        or the machine is deployed again, or after a change of these settings.
+        """
+        _refuse_unknown([ru], list(self.deployment_model.rus), "RU")
+
+        async def run(manager: MiscellaneousManagement) -> dict[str, str]:
+            """Prepare the machine, then the RU."""
+            return await fronthaul.prepare(manager, ru)
+
+        return self._start_action("prepare_fronthaul", {"ru": ru}, MiscellaneousManagement, run)
 
     async def unprovision(
         self,
@@ -449,6 +489,7 @@ class IfranTools:
         async def run(manager: ProvisioningManagement) -> None:
             """Release the machines."""
             await manager.unprovision(resources=resources, quiet=True)
+            fronthaul.forget_preparation(manager.deployment_model, resources)
 
         return self._start_action("unprovision", {"resources": resources}, ProvisioningManagement, run)
 
@@ -576,23 +617,49 @@ class IfranTools:
         if not layers:
             done = "deployed" if operation == "deploy" else "removed"
             raise ToolError(f"Every layer is {done} already: ifran_get_status gives the state of each")
+        if operation == "deploy" and "ran" in layers:
+            self._refuse_unprepared_rus()
 
         async def run(base: BaseManagement) -> dict[str, str]:
             """Deploy or remove each layer in turn, from the model the previous one left."""
             for name in layers:
-                if name == "provision":
-                    manager: Any = ProvisioningManagement(preceding=base)
-                    step = manager.provision
-                else:
-                    manager = MANAGERS[name](preceding=base)
-                    step = manager.deploy if operation == "deploy" else manager.remove
+                manager: Any = (ProvisioningManagement if name == "provision" else MANAGERS[name])(preceding=base)
                 try:
-                    await step(quiet=True)
+                    if name == "provision":
+                        await provision_machines(manager)
+                    elif operation == "deploy":
+                        await manager.deploy(quiet=True)
+                    else:
+                        await manager.remove(quiet=True)
+                        if name == "kubernetes":
+                            fronthaul.forget_preparation(manager.deployment_model, list(manager.deployment_model.nodes))
                 finally:
                     base.deployment_model = manager.deployment_model
+                if operation == "deploy" and name not in ("provision", "kubernetes"):
+                    await self._refuse_failing_pods(base, cast("HelmLayer", name))
             return {operation: ", ".join(layers)}
 
         return self._start_action(operation, {"layer": layer}, BaseManagement, run)
+
+    def _refuse_unprepared_rus(self) -> None:
+        """Refuse to deploy a gNB or DU whose O-RAN 7.2 RU is not prepared: its pod would never start."""
+        rus = fronthaul.not_prepared(self.metamodel, self.deployment_model)
+        if rus:
+            raise ToolError(
+                f"O-RAN 7.2 RUs not prepared: {', '.join(rus)}. Deploy layer by layer: ifran_provision, then "
+                "ifran_deploy of kubernetes and core, then ifran_prepare_fronthaul of each RU, then ifran_deploy of ran"
+            )
+
+    async def _refuse_failing_pods(self, base: BaseManagement, layer: HelmLayer) -> None:
+        """Fail when pods of a layer just deployed are not ready or restart: IFRAN only waits for them once."""
+        components = self._layer_entries(layer, base.deployment_model)
+        failing = await failing_pods(base, components) if components else []
+        if failing:
+            raise ToolError(
+                f"The {layer} layer is installed, but its pods do not stay up {SETTLE_SECONDS} s: "
+                f"{'; '.join(failing)}. ifran_get_logs says why; to change their settings, "
+                f"ifran_remove(layer={layer!r}) first"
+            )
 
     def _layer_has_work(self, operation: str, layer: str) -> bool:
         """Whether deploying (or removing) ``layer`` would deploy (or remove) anything."""
@@ -655,16 +722,67 @@ class IfranTools:
         kind: type[Manager],
         run: Callable[[Manager], Awaitable[dict[str, str] | None]],
     ) -> Action:
-        """Start ``run(manager)`` as an action; when it ends, even failed, keep and save the model it changed."""
+        """Start ``run(manager)`` as an action; when it ends, even failed, keep and save the model it changed.
+
+        The action has the credentials of the environment; the saved model keeps the references to them.
+        """
         manager = self._build_manager(kind)
+        missing = credentials.missing_variables(manager.deployment_model)
+        if missing:
+            raise ToolError(f"{', '.join(missing)}: {credentials.HOW_TO_SET}")
+        as_written = manager.deployment_model.provisioners
+        manager.deployment_model = credentials.with_credentials(manager.deployment_model)
+        passwords = credentials.provisioner_passwords(manager.deployment_model)
+        ansible_folder = Path(manager.deployment_model.params.ansible.runner_path)
+
+        async def work() -> dict[str, str] | None:
+            """Run the action, keeping the passwords out of its error, its logs and Ansible's files."""
+            with credentials.passwords_hidden(passwords, ansible_folder):
+                try:
+                    return await run(manager)
+                except Exception as exc:
+                    failure = credentials.without_passwords(traceback.format_exc(), passwords)
+                    log.error("%s", failure)  # noqa: TRY400 - log.exception would write the passwords
+                    raise ToolError(credentials.without_passwords(why_it_failed(exc), passwords)) from None
 
         def save_model() -> None:
             """Keep and save the manager's deployment model."""
-            self._deployment_model = manager.deployment_model
-            write_atomically(self.deployment_model_file, manager.deployment_model.to_yaml())
-            self._times_read = self._file_times()
+            model = manager.deployment_model.model_copy(update={"provisioners": as_written})
+            write_atomically(self.deployment_model_file, model.to_yaml())
+            self._deployment_model, self._times_read = model, self._file_times()
 
-        return self.actions.start(tool, arguments, lambda: run(manager), when_done=save_model)
+        return self.actions.start(tool, arguments, work, when_done=save_model)
+
+
+async def provision_machines(manager: ProvisioningManagement, resources: list[str] | None = None) -> None:
+    """Reserve then provision the machines not provisioned yet, as IFRAN does, and say why each one that fails did.
+
+    IFRAN's own ``provision`` raises the first failure only.
+    """
+    model = manager.deployment_model
+    machines = {
+        name: machine
+        for name, machine in get_provisionable_resources(model, resources).items()
+        if not machine.is_provisioned
+    }
+    await run_parallel_reservation_action(machines, model.provisioners, model.params.ansible, quiet=True)
+    results = await asyncio.gather(
+        *(
+            run_parallel_provisioning_action(
+                {name: machine},
+                "provision",
+                model.provisioners,
+                model.params.provisioning,
+                model.params.ansible,
+                quiet=True,
+            )
+            for name, machine in machines.items()
+        ),
+        return_exceptions=True,
+    )
+    failures = [why_it_failed(result) for result in results if isinstance(result, BaseException)]
+    if failures:
+        raise ToolError("\n\n".join(failures))
 
 
 async def _run_on(
@@ -710,15 +828,3 @@ def _missing_files(component: Any) -> list[str]:
     paths = [component.custom_chart_path] if getattr(component, "custom_chart_path", None) else []
     paths += list(getattr(component, "custom_rendered_files", None) or [])
     return [str(path) for path in paths if not Path(path).exists()]
-
-
-def _hide_secrets(value: Any) -> Any:
-    """A copy of ``value`` where the values of credential keys are replaced by ``"<hidden>"``."""
-    if isinstance(value, dict):
-        return {
-            key: "<hidden>" if SECRETS.search(str(key)) and item is not None else _hide_secrets(item)
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [_hide_secrets(item) for item in value]
-    return value

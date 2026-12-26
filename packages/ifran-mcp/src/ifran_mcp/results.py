@@ -37,6 +37,7 @@ class Status(BaseModel):
     nodes: list[Node]
     components: list[Component]
     running_action: str | None = Field(description="The action being run, if any")
+    next: str | None = Field(default=None, description="With no network yet, how to make one")
 
 
 class Logs(BaseModel):
@@ -111,7 +112,7 @@ class NetworkCheck(BaseModel):
 
 
 class ActionList(BaseModel):
-    """A page of the actions started since the server started, newest first."""
+    """A page of the actions of this deployment, newest first, those of earlier runs of the server included."""
 
     actions: list[Action]
     next_cursor: str | None = Field(default=None, description="Pass it as cursor for older actions; None at the end")

@@ -14,9 +14,11 @@ from typing import Any
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ifran_mcp.results import Action, ActionList
-from ifran_mcp.serving import PAGE, next_cursor, read_cursor
+from ifran_mcp.serving import COLORS, PAGE, next_cursor, read_cursor
 
 log = logging.getLogger(__name__)
+
+MAX_ERROR = 3000  # characters kept of why an action failed
 
 # What an action runs: it may return what it reports, such as what a command printed on each machine.
 Work = Callable[[], Awaitable[dict[str, str] | None]]
@@ -31,6 +33,7 @@ class ActionRunner:
         self.record_file = Path(record_file)
         self.actions: dict[str, Action] = {}
         self._tasks: dict[str, asyncio.Task] = {}  # the running actions' tasks, by handle
+        self._read_record_file()
 
     def start(
         self, tool: str, arguments: dict[str, Any], work: Work, *, when_done: Callable[[], None] | None = None
@@ -132,7 +135,7 @@ class ActionRunner:
             if isinstance(exc, asyncio.CancelledError):
                 action.error = "The server stopped during the action"
             else:
-                action.error = str(exc) or type(exc).__name__
+                action.error = why_it_failed(exc)
             if isinstance(exc, Exception) and not isinstance(exc, ToolError):
                 log.exception("%s (%s) failed", action.action, action.tool)
             raise
@@ -143,11 +146,38 @@ class ActionRunner:
             self._append_to_record_file(action)
             log.info("%s (%s) %s in %s s", action.action, action.tool, action.state, action.seconds)
 
+    def _read_record_file(self) -> None:
+        """Take back the actions of the server's earlier runs; one that was running then did not finish."""
+        if not self.record_file.is_file():
+            return
+        for line in self.record_file.read_text(encoding="utf-8").splitlines():
+            with suppress(ValueError):  # a line cut short when the server was killed
+                action = Action.model_validate_json(line)
+                self.actions[action.action] = action
+        for action in self.actions.values():
+            if action.state == "running":
+                action.state = "failed"
+                action.error = "The server stopped during the action"
+
     def _append_to_record_file(self, action: Action) -> None:
         """Append the action's state to the record file."""
         self.record_file.parent.mkdir(parents=True, exist_ok=True)
         with self.record_file.open("a", encoding="utf-8") as f:
             f.write(json.dumps(action.model_dump(mode="json")) + "\n")
+
+
+def why_it_failed(exc: BaseException) -> str:
+    """An error with the errors that caused it: IFRAN's own names the resource, and its cause says why."""
+    if isinstance(exc, ToolError):  # written for the agent, whole
+        return str(exc)
+    reasons: list[str] = []
+    error: BaseException | None = exc
+    while error is not None:
+        text = COLORS.sub("", str(error)) or type(error).__name__
+        if not any(text in reason for reason in reasons):
+            reasons.append(text)
+        error = error.__cause__
+    return "\n".join(reasons)[:MAX_ERROR]
 
 
 def write_atomically(path: Path, text: str) -> None:

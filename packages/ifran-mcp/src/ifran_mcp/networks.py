@@ -23,6 +23,7 @@ from metamodel_3gpp.models.ru import RUType
 from metamodel_3gpp.models.ue import UEType
 from pydantic import BaseModel, ValidationError
 
+from ifran_mcp import credentials, fronthaul
 from ifran_mcp.results import NetworkCheck, NetworkSummary, PlannedComponent, PlannedNode
 
 # The address a component is given while it is marked installed for the check (TEST-NET-1, never routed).
@@ -33,7 +34,8 @@ LAYER_ROLE = {"core": "core", "ric": "ric", "ran": "ran", "ues": "ue"}  # the no
 AMF_CLIENTS = (RANComponentType.GNB, RANComponentType.CU, RANComponentType.CU_CP)  # what connects to the AMF
 CELL_TYPES = (RANComponentType.GNB, RANComponentType.DU)
 MAX_PARSE_ERRORS = 20
-SECRET = re.compile(r"password|token|secret|passphrase|key", re.IGNORECASE)  # provisioner settings not shown
+R2LAB_LOGIN = "write r2lab_slice and reservation_params: {email: ..., password: ...} in its params"
+ENUM_CHOICE = re.compile(r"^str-enum\[")  # pydantic's name, in an error's path, for each enum a field accepts
 
 
 def read_deployment_model(file: Path) -> DeploymentModel:
@@ -76,7 +78,12 @@ def check_models(metamodel: MetaModel, deployment_model: DeploymentModel) -> Net
         DeploymentModel.model_validate(base.deployment_model.model_dump(mode="json"))
     except (ValidationError, ValueError) as exc:
         return NetworkCheck(ok=False, problems=[f"deployment_model: {_one_line(exc)}"], warnings=[], summary=None)
-    problems, warnings = _dry_run_layers(base)
+    fronthaul.use_chart(base.metamodel, base.deployment_model)
+    undefined = _undefined_slices(base.metamodel)
+    if undefined:  # IFRAN would stop at the first one
+        problems, warnings = undefined, ["the other references are not checked yet: fix the slices first"]
+    else:
+        problems, warnings = _dry_run_layers(base)
     nodes, placement_problems = _place_components(base.metamodel, base.deployment_model)
     own_problems, own_warnings = _extra_checks(base.metamodel, base.deployment_model, nodes)
     problems += placement_problems + own_problems
@@ -107,6 +114,9 @@ def _dry_run_layers(base: BaseManagement) -> tuple[list[str], list[str]]:
     """Build each layer's manager in deployment order, as if the layers before it were installed."""
     previous = base
     for index, (layer, manager_class) in enumerate(LAYER_MANAGERS):
+        if layer == "ran":  # RUs are provisioned before; _check_provisioners checks that they can be
+            for ru in previous.deployment_model.rus.values():
+                ru.is_provisioned = True
         try:
             previous = manager_class(preceding=previous)
         except Exception as exc:  # IFRAN's error names the component and the reference
@@ -170,7 +180,7 @@ def _idle_nodes(nodes: list[PlannedNode]) -> list[str]:
         f"{node.name} runs nothing with the roles {node.roles}: a component needs its layer's role (core, ric, ran, "
         "ue), and also its type (cu, du, upf...) with force_type_scheduling"
         for node in nodes
-        if not node.can_run
+        if node.roles and not node.can_run  # with no role, a node is meant for something else, such as monitoring
     ]
 
 
@@ -226,10 +236,7 @@ def _provisioning_summary(model: DeploymentModel, node: str) -> dict[str, Any] |
     params = _provisioning_params(model, node)
     if params is None:
         return None
-    return {
-        key: "<hidden>" if SECRET.search(key) and value is not None else value
-        for key, value in params.model_dump(mode="json").items()
-    }
+    return credentials.hide_secrets(params.model_dump(mode="json"))
 
 
 def _unknown_provisioner_params(model: DeploymentModel, raw: dict[str, Any]) -> list[str]:
@@ -242,7 +249,8 @@ def _unknown_provisioner_params(model: DeploymentModel, raw: dict[str, Any]) -> 
     shared = set(((raw.get("params") or {}).get("provisioning")) or {})
     warnings, every = [], set()
     for name, provisioner in model.provisioners.items():
-        known = type(provisioner.params).model_fields
+        params = type(provisioner.params)
+        known = [*params.model_fields, *params.model_computed_fields]  # IFRAN's saved model holds the computed ones
         every |= set(known)
         unknown = sorted(written[name] - set(known))
         if unknown:
@@ -257,7 +265,18 @@ def _extra_checks(
 ) -> tuple[list[str], list[str]]:
     """What IFRAN only checks while deploying, or not at all."""
     problems, warnings = [], []
-    problems += _check_provisioners(model)
+    problems += _check_provisioners(model) + _check_r2lab_login(model)
+    missing = credentials.missing_variables(model)
+    if missing:
+        problems.append(f"provisioners: {', '.join(missing)}: {credentials.HOW_TO_SET}")
+    if credentials.provisioner_passwords(model):
+        warnings.append(
+            "provisioners: a password or token is written in clear, and is saved with the network; write ${NAME} and "
+            "set the variable NAME in ifran-mcp's environment"
+        )
+    fronthaul_problems, fronthaul_warnings = fronthaul.check(metamodel, model)
+    problems += fronthaul_problems
+    warnings += fronthaul_warnings + _default_ru_models(model) + _default_sim_keys(metamodel)
     master = model.params.k8s.master_node
     if master is not None and master not in model.nodes:
         problems.append(f"params.k8s.master_node: {master!r} is not a node; nodes: {sorted(model.nodes)}")
@@ -311,6 +330,28 @@ def _listed_slices(config: Any, only: tuple[str, ...] = ()) -> dict[str, set[str
 
     walk(config.model_dump(mode="json"), "")
     return served
+
+
+def _undefined_slices(metamodel: MetaModel) -> list[str]:
+    """Every reference to a slice or a DNN that the metamodel does not define, with where it is."""
+    defined = metamodel.slices
+    slices = f"slices: {', '.join(defined)}"
+    problems = []
+    for layer in ("core", "ran"):
+        for name, component in layer_components(metamodel, layer).items():
+            for field, names in _listed_slices(component.config).items():
+                unknown = sorted(names - defined.keys())
+                if unknown:
+                    written = field.split(".")[0] in component.config.model_fields_set
+                    default = "" if written else " (its default)"
+                    problems.append(f"{layer}: {name}: config.{field}: undefined slices {unknown}{default}; {slices}")
+    for name, ue in metamodel.ues.items():
+        for subscription in ue.config.subscriptions:
+            if subscription.snssai not in defined:
+                problems.append(f"ues: {name}: subscriptions: undefined slice {subscription.snssai!r}; {slices}")
+            elif subscription.dnn not in defined[subscription.snssai].dnns:
+                problems.append(f"ues: {name}: slice {subscription.snssai!r} has no DNN {subscription.dnn!r}")
+    return problems
 
 
 def _unserved_slices(metamodel: MetaModel, model: DeploymentModel) -> list[str]:
@@ -463,6 +504,44 @@ def _check_provisioners(model: DeploymentModel) -> list[str]:
     return problems
 
 
+def _check_r2lab_login(model: DeploymentModel) -> list[str]:
+    """What the R2Lab API refuses with a 422 error: a login without the email, the password or the slice."""
+    problems = []
+    for name, provisioner in model.provisioners.items():
+        params: Any = provisioner.params
+        if str(provisioner.type) != "r2lab" or params.token or not params.token_params:
+            continue
+        missing = [field for field in ("email", "password", "slice") if not params.token_params.input_body.get(field)]
+        if missing:
+            problems.append(f"provisioner {name}: R2Lab's login lacks {', '.join(missing)}; {R2LAB_LOGIN}")
+    return problems
+
+
+def _default_ru_models(model: DeploymentModel) -> list[str]:
+    """RUs left to IFRAN's default vendor and model."""
+    return [
+        f"RU {name}: vendor or model not written, so IFRAN takes it for a {ru.vendor} {ru.model}"
+        for name, ru in model.rus.items()
+        if not {"vendor", "model"} <= ru.model_fields_set
+    ]
+
+
+def _default_sim_keys(metamodel: MetaModel) -> list[str]:
+    """COTS UEs whose SIM keys are not written: the core then expects IFRAN's default ones."""
+    names = [
+        name
+        for name, ue in metamodel.ues.items()
+        if ue.type is UEType.COTS and "authenticationData" not in ue.config.model_fields_set
+    ]
+    if not names:
+        return []
+    warning = (
+        f"COTS UEs {', '.join(names)}: no authenticationData, so the core registers IFRAN's default k and opc; a SIM "
+        "with other keys cannot attach: ask the user"
+    )
+    return [warning]
+
+
 def _shared_values(what: str, values: dict[str, Any], field: str) -> list[str]:
     """One line for each ``field`` value shared by several of ``what``."""
     counts = Counter(values.values())
@@ -563,7 +642,16 @@ def _one_line(exc: BaseException) -> str:
 
 def _validation_errors(exc: ValidationError) -> list[str]:
     """Pydantic's errors, each with its path: ``ran.components.gnb.config: Extra inputs are not permitted``."""
-    return [f"{'.'.join(str(p) for p in e['loc']) or '(top)'}: {e['msg']}" for e in exc.errors(include_url=False)]
+    messages: list[str] = []
+    accepted: dict[str, list[str]] = defaultdict(list)  # by path: the values of every enum the field accepts
+    for error in exc.errors(include_url=False):
+        *parents, last = error["loc"] or ("(top)",)
+        if error["type"] == "enum" and ENUM_CHOICE.match(str(last)):
+            accepted[".".join(map(str, parents))].append(error.get("ctx", {})["expected"].replace(" or ", ", "))
+            continue
+        hint = f" {R2LAB_LOGIN}" if "token_params.input_body" in error["msg"] else ""
+        messages.append(f"{'.'.join(map(str, [*parents, last]))}: {error['msg']}{hint}")
+    return messages + [f"{path}: Input should be one of {', '.join(values)}" for path, values in accepted.items()]
 
 
 def blocked_changes(old: MetaModel, new: MetaModel, model: DeploymentModel) -> dict[str, list[str]]:

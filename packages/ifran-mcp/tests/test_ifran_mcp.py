@@ -90,7 +90,7 @@ async def test_tools_are_listed_in_order_with_titles_schemas_and_annotations(too
         listed = (await client.list_tools()).tools
     expected = [f"ifran_{tool.function.__name__}" for tool in mcp_server.ifran_tools(tools, allow_commands=True)]
     assert [tool.name for tool in listed] == expected
-    assert len(listed) == 15
+    assert len(listed) == 16
     assert all(tool.title and tool.description and tool.output_schema for tool in listed)
     remove = next(tool for tool in listed if tool.name == "ifran_remove")
     assert remove.annotations.destructive_hint is True

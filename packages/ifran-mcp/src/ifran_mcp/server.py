@@ -37,6 +37,8 @@ IFRAN only deploys and acts on the network. When another server (such as NADOR's
 network, it says which ones: apply them with ifran_configure before deploying the layer. If the user wants NADOR's
 monitoring, deploy layer by layer rather than the network at once: ask which metrics first (some need RAN settings),
 then provision, kubernetes, core, ran, NADOR's monitoring, and the UEs last, so it sees them attach.
+A gNB or DU on an O-RAN 7.2 RU (Benetel) also goes layer by layer: ifran_prepare_fronthaul comes between the core and
+the RAN, and reboots the RU, so ask the user first; ifran://examples/benetel is a whole network of this kind.
 ifran_ping pings from the UEs. Any other command on the machines or in the pods needs ifran-mcp started with
 --allow-commands, which serves ifran_run_command; without it, say so to the user rather than looking for another way.
 """
@@ -52,6 +54,7 @@ def ifran_tools(tools: IfranTools, *, allow_commands: bool = False) -> list[Tool
         Tool(tools.new_network, "Make a checked network the server's", CHANGES),
         Tool(tools.update_network, "Change the network's metamodel", CHANGES),
         Tool(tools.provision, "Reserve or provision machines", CHANGES),
+        Tool(tools.prepare_fronthaul, "Prepare an O-RAN 7.2 RU and its machine", REMOVES),
         Tool(tools.unprovision, "Unprovision machines", REMOVES),
         Tool(tools.configure, "Configure components", CHANGES),
         Tool(tools.deploy, "Deploy the network or a layer", CHANGES),
@@ -72,7 +75,8 @@ I want this network: {request}
 
 1. Read ifran://guide/networks, then ifran_get_status: if a network is still up, tell me and stop. Ask me whether I
    want NADOR's monitoring, and which metrics, if I said nothing about it.
-2. Write the metamodel and the deployment model for it. Keep IFRAN's defaults wherever I said nothing.
+2. Write the metamodel and the deployment model for it. Keep IFRAN's defaults wherever I said nothing, except the RIC:
+   leave it out unless I ask for one. Never ask me for a password: the guide says how to refer to one.
 3. Check them with ifran_check_network, and fix them until it finds no problem.
 4. Show me the summary in a few lines (machines, with flavor and what runs where; RAN components and their UEs), the
    warnings, and each choice you made that I did not ask for. Then wait for my go-ahead.
@@ -97,6 +101,7 @@ def build_server(
         resources=[
             Resource("ifran://deployment", tools.deployment),
             Resource("ifran://guide/networks", tools.guide, mime_type="text/markdown"),
+            Resource("ifran://examples/benetel", tools.benetel_example, mime_type="application/yaml"),
         ],
         prompts=[] if read_only else [Prompt(new_network, "Bring up a new network")],
         instructions=INSTRUCTIONS,

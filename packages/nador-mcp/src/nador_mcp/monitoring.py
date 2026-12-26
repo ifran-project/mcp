@@ -6,15 +6,18 @@ from typing import Annotated, Any
 import yaml
 from ifran.utils.utils import ReferenceNotFoundError
 from mcp.server.mcpserver.exceptions import ToolError
-from nador.config import Metrics, validate_deployment
+from nador.config import DEFAULT_IMAGES, Metrics, validate_deployment
 from nador.deployment import MonitoringManagement
 from pydantic import Field
 
+from ifran_mcp import fronthaul
 from ifran_mcp.results import Action
 from nador_mcp import results
-from nador_mcp.base import NadorBase, ran_changes_needed
+from nador_mcp.base import NadorBase, charts_without_parser, peer_as_address, ran_changes_needed
 
 ProfileYAML = Annotated[str, Field(description="The monitoring profile (YAML), as nador://guide/profiles describes")]
+
+TCP_FLOWS_HELP = "identity_secret is the name of a Kubernetes Secret, not its value; it is created when missing"
 
 
 class MonitoringTools(NadorBase):
@@ -45,7 +48,10 @@ class MonitoringTools(NadorBase):
 
         async def work() -> dict[str, str]:
             """Deploy the monitoring, then keep it and save its model."""
+            tcp_flows = monitoring.deployment_model.monitoring.metrics.tcp_flows
             try:
+                if tcp_flows:
+                    await self._create_identity_secret(monitoring, tcp_flows.identity_secret)
                 await monitoring.deploy(quiet=True)
             finally:
                 self._deploying = False
@@ -85,24 +91,29 @@ class MonitoringTools(NadorBase):
     def _check_and_build(self, profile: str) -> tuple[results.ProfileCheck, MonitoringManagement | None]:
         """The check of a profile, and the monitoring it would deploy when there is no problem."""
 
+        warnings: list[str] = []
+
         def refused(*problems: str) -> tuple[results.ProfileCheck, None]:
             """A check that found these problems."""
-            return results.ProfileCheck(ok=False, problems=list(problems), warnings=[], metrics=[], targets=[]), None
+            check = results.ProfileCheck(ok=False, problems=list(problems), warnings=warnings, metrics=[], targets=[])
+            return check, None
 
         config, parse_problems = self._parse_profile(profile)
         if config is None:
             return refused(*parse_problems)
         network = self._network_from_ifran_files()
         ran = network.deployment_model.ran.components
-        problems = self._ran_problems(config)
-        if not all(component.is_installed for component in ran.values()):
+        warnings += charts_without_parser(network.deployment_model, config)
+        core_problems = _core_problems(network, config)
+        problems = core_problems + self._ran_problems(config)
+        if core_problems or not all(component.is_installed for component in ran.values()):
             return refused(*problems)
         try:
             monitoring = MonitoringManagement(preceding=network, config=config)
             plan = monitoring.plan()
         except (ValueError, KeyError, ReferenceNotFoundError) as error:
             return refused(*problems, f"targets: {error}")
-        warnings = _attached_ues_warning(network, config) + _unserved_ports_warning(config, ran)
+        warnings += _attached_ues_warning(network, config) + _unserved_ports_warning(config, ran)
         metrics = [name for name in Metrics.model_fields if config.metrics.get(name) is not None]
         targets = [f"{target.component} ({target.role or 'scraped'})" for target in plan.targets]
         return (
@@ -143,10 +154,29 @@ class MonitoringTools(NadorBase):
             return None, [f"profile: not valid YAML: {error}"]
         if not isinstance(data, dict):
             return None, ["profile: a mapping, with namespace, metrics and targets (nador://guide/profiles)"]
+        # NADOR asks for this image, its default one, before it watches several gNBs or UPFs.
+        images = data.get("images") or {}
+        if isinstance(images, dict):
+            data["images"] = {"controller": DEFAULT_IMAGES["controller"]} | images
+        core = (data.get("metrics") or {}).get("core") if isinstance(data.get("metrics"), dict) else None
+        if isinstance(core, dict) and isinstance(core.get("upf_transit"), dict):
+            model = self._network_from_ifran_files().deployment_model
+            core["upf_transit"] = peer_as_address(core["upf_transit"], model)
         try:
             return validate_deployment(data, source="Invalid profile", explicit=True), []
         except ValueError as error:
-            return None, [line.strip(" -") for line in str(error).splitlines()[1:]] or [str(error)]
+            problems = [line.strip(" -") for line in str(error).splitlines()[1:]] or [str(error)]
+            return None, [f"{p} ({TCP_FLOWS_HELP})" if "identity_secret" in p else p for p in problems]
+
+
+def _core_problems(network: Any, config: Any) -> list[str]:
+    """The core components to watch that IFRAN has not deployed yet: they have no namespace."""
+    core = network.deployment_model.core.components
+    watched = [target.component for target in config.targets if target.category == "core"]
+    missing = [name for name in watched if name in core and not core[name].namespace]
+    if not missing:
+        return []
+    return [f"The core is not deployed ({', '.join(missing)}): ifran_deploy(layer='core') first"]
 
 
 def _attached_ues_warning(network: Any, config: Any) -> list[str]:
@@ -172,5 +202,5 @@ def _unserved_ports_warning(config: Any, ran: dict[str, Any]) -> list[str]:
         and not config.metrics.ran_kpis
         and target.component in ran
         and str(ran[target.component].implementation) == "oai"
-        and not ran[target.component].custom_chart_path
+        and (not ran[target.component].custom_chart_path or fronthaul.has_our_chart(ran[target.component]))
     ]

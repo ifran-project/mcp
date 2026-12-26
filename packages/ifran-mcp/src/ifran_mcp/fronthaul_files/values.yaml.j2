@@ -1,0 +1,58 @@
+{# IFRAN's values of an OAI gNB or DU, plus the O-RAN 7.2 fronthaul (examples/benetel) and, for NADOR, the metrics
+   parser and the CSI output. #}
+{% include 'ran/oai/oai-' ~ component.type ~ '/values.yaml.j2' %}
+
+nfType: {{ component.type }}
+
+{# nador-mcp asks for the parser with METRICS_PARSER_IMAGE; NADOR asks for CSI with the two CSI_ variables. #}
+{% set env = component.extra_env_vars or {} %}
+{% if env.get('METRICS_PARSER_IMAGE') %}
+metricsParser:
+  enabled: true
+  image: {{ env['METRICS_PARSER_IMAGE'] }}
+{% endif %}
+{% if env.get('CSI_LOGGING_ENABLED') | string == '1' %}
+csi:
+  enabled: true
+  outputDir: {{ env.get('CSI_OUTPUT_DIR', '/data/csi') }}
+{% endif %}
+
+{# SR-IOV VFs of the node, in 'fhi_72.dpdk_devices' order (ifran_prepare_fronthaul) #}
+{% set node = miscellaneous.derived_fhi72_params[component.node_name] %}
+fhi72:
+  hugepages1Gi: {{ node.hugepages_1gi }}
+  sriovResources: {{ node.sriov_resources | to_json }}
+  pciDeviceEnvVars: {{ node.pci_device_env_vars | to_json }}
+  yqImage: docker.io/mikefarah/yq:4.47.2
+  oaiConfig:
+    gnb:
+      min_rxtxtime: {{ component.advanced_config.min_rxtxtime | to_json }}
+{% for key in ["pdsch_AntennaPorts_XP", "pdsch_AntennaPorts_N1", "pusch_AntennaPorts", "do_CSIRS", "do_SRS"] %}
+{% if key in component.advanced_config and component.advanced_config[key] is not none %}
+      {{ key }}: {{ component.advanced_config[key] | to_json }}
+{% endif %}
+{% endfor %}
+    servingCell:
+{% for key in ["dl_offstToCarrier", "initialDLBWPcontrolResourceSetZero", "initialDLBWPsearchSpaceZero", "ul_offstToCarrier", "pMax", "prach_msg1_FDM", "zeroCorrelationZoneConfig", "preambleReceivedTargetPower", "preambleTransMax", "powerRampingStep", "ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR", "ssb_perRACH_OccasionAndCB_PreamblesPerSSB", "ra_ContentionResolutionTimer", "rsrp_ThresholdSSB", "prach_RootSequenceIndex_PR", "prach_RootSequenceIndex", "restrictedSetConfig", "msg3_DeltaPreamble", "p0_NominalWithGrant", "pucchGroupHopping", "hoppingId", "p0_nominal", "ssb_PositionsInBurst_Bitmap", "dmrs_TypeA_Position"] %}
+{% if key in component.advanced_config and component.advanced_config[key] is not none %}
+      {{ key }}: {{ component.advanced_config[key] | to_json }}
+{% endif %}
+{% endfor %}
+    macrlc:
+{% for key in ["pusch_TargetSNRx10", "pucch_TargetSNRx10", "dl_bler_target_lower", "dl_bler_target_upper", "ul_bler_target_lower", "ul_bler_target_upper", "pusch_RSSI_Threshold", "pucch_RSSI_Threshold", "pusch_FailureThres", "ul_max_mcs", "stats_max_ue"] %}
+{% if key in component.advanced_config and component.advanced_config[key] is not none %}
+      {{ key }}: {{ component.advanced_config[key] | to_json }}
+{% endif %}
+{% endfor %}
+    l1:
+{% for key in ["prach_dtx_threshold", "pucch0_dtx_threshold", "ofdm_offset_divisor", "pusch_dtx_threshold", "max_ldpc_iterations", "tx_amp_backoff_dB", "phase_compensation"] %}
+{% if key in component.advanced_config and component.advanced_config[key] is not none %}
+      {{ key }}: {{ component.advanced_config[key] | to_json }}
+{% endif %}
+{% endfor %}
+    rus:
+{% for key in ["max_pdschReferenceSignalPower", "do_precoding"] %}
+{% if key in component.advanced_config and component.advanced_config[key] is not none %}
+      {{ key }}: {{ component.advanced_config[key] | to_json }}
+{% endif %}
+{% endfor %}

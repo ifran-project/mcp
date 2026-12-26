@@ -11,12 +11,19 @@ Every other metric is `false`: with none on, NADOR deploys only its base (Promet
 
 ## When
 
-The order matters, so plan it with the user before IFRAN deploys anything:
+The order matters, so plan it with the user before IFRAN deploys anything. Checking a profile needs IFRAN's network, so
+`ifran_new_network` comes first; it deploys nothing.
 
 1. **`ran_kpis` and `csi` need settings in the RAN before IFRAN deploys it**: `nador_check_profile` (or
    `nador_get_ran_settings`) gives them as the arguments of `ifran_configure`. With an OAI RAN, `ran_kpis` needs
    NADOR's OAI charts (the metrics-parser sidecar), set the same way. On a deployed RAN, this means removing the UEs
    and the RAN, then deploying them again: ask the user first.
+   - **On a gNB or DU with an O-RAN 7.2 RU (Benetel)**, ifran-mcp's chart has the same sidecar, turned on by these
+     settings. A component with a `custom_chart_path` of the user's keeps it: the check warns when it has no parser.
+   - **`csi` on such a gNB or DU with OAI** needs the image that logs CSI, which NADOR does not know: set the
+     component's `image: {repository: ghcr.io/fit-r2lab/oai-gnb-fhi72-csi, image_tag: ...}` with `ifran_configure`.
+     Ask the user for the tag, from github.com/fit-r2lab/duranta-images: its OAI version may differ from IFRAN's. Do it
+     only with `csi` on: without, NADOR's settings rename the image to one that does not exist.
 2. **After the RAN is deployed** (`ifran_deploy(layer="ran")`): targets are found in the deployed network.
 3. **Before the UEs attach**: the NGAP and PFCP sniffers only see sessions set up after they start. So deploy IFRAN's
    layers one by one rather than `layer="network"`, and the UEs after the monitoring. If UEs are already attached,
@@ -47,7 +54,7 @@ option is a problem, and the check says what to write (`list every option, e.g. 
 | `core` | `ngap` | Session-setup times (AMF sniffer) | `{port: 9102}` |
 | `core` | `pfcp` | Session-establishment times (SMF sniffer) | `{port: 9104}` |
 | `core` | `throughput` | N3 throughput per UE and slice | `{on_demand: false}` |
-| `core` | `upf_transit` | One-way latency through the UPF to a test peer | `{on_demand: false, peer: ..., test_port: ...}`: `peer` is an IPv4 address, or a node of `nador://network`; both are required |
+| `core` | `upf_transit` | One-way latency through the UPF to a test peer | `{on_demand: false, peer: ..., test_port: ...}`: `peer` is an IPv4 address, or a provisioned node of `nador://network`; both are required |
 | `core` | `ue_mapper_coverage` | How many UEs the mapper resolved | `true` |
 | `core` | `logs` | Logs of the core's pods | `true` |
 | `e2e` | `rtt` | TCP round-trip time per UE and slice, on N3 (`debug: true` logs every packet the probes match or miss, to diagnose them) | `{on_demand: false, at: [gnb, upf], packet_pairing: false, debug: false, imsis: [], slices: []}` |
@@ -57,7 +64,7 @@ option is a problem, and the check says what to write (`list every option, e.g. 
 | `host` | `logs` | Logs of NADOR's own pods | `true` |
 | `host` | `scheduler_wait` | How long tasks wait for a CPU | `{on_demand: false, targets: []}` |
 | `host` | `kernel_drops`, `attributed_drops`, `network_queues`, `socket_counters` | Kernel drops, queueing, sockets | `{on_demand: false, targets: []}` |
-| `host` | `tcp_flows` | Per-flow TCP evidence | as the check says (needs `identity_secret`) |
+| `host` | `tcp_flows` | Per-flow TCP evidence | `{on_demand: false, targets: [], identity_secret: nador-packet-identity}`: the **name** of a Kubernetes Secret, never a secret value; it is created with a random key when missing |
 | `host` | `measurement_quality` | Freshness of chosen queries | `{on_demand: false, targets: [], queries: []}` |
 
 What each gives, to help the user choose: `rtt` and `throughput` per UE and slice, `ngap` and `pfcp` session-setup

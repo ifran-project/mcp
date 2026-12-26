@@ -1,0 +1,110 @@
+core: {implementation: open5gs}
+params:
+  k8s: {master_node: sopnode-f1}
+provisioners:
+  pos: {type: pos, params: {attempt_reservation: true}}
+  r2lab:
+    type: r2lab
+    params:
+      r2lab_slice: my_slice   # the user's
+      reservation_params: {email: "${R2LAB_EMAIL}", password: "${R2LAB_PASSWORD}"}
+nodes:
+  sopnode-f1: {provisioner: pos, roles: [core, ran]}
+  sopnode-f4:   # the DU's machine: real-time kernel, 1 GiB hugepages, and CPUs only the DU uses
+    provisioner: pos
+    roles: [ran]
+    provisioning_params:
+      image: "ubuntu-questing-rt@2025-10-29T19:34:30+00:00"
+      is_staged_image: true
+      boot_params: >-
+        net.ifnames=1 biosdevname=0 isolcpus=managed_irq,6-63 nohz_full=6-63 nohz=on rcu_nocbs=6-63
+        kthread_cpus=0-5 irqaffinity=0-5 rcu_nocb_poll selinux=0 enforcing=0 intel_pstate=disable nosoftlockup
+        hugepagesz=1G hugepages=40 hugepagesz=2M hugepages=0 default_hugepagesz=1G mitigations=off intel_iommu=on
+        processor.max_cstate=1 idle=poll intel_idle.max_cstate=0 iommu=pt skew_tick=1 tsc=nowatchdog
+        nmi_watchdog=0 softlockup_panic=0 audit=0 mce=off nosmt
+    k8s_params:
+      kubelet_params:
+        cpu_manager_policy: static
+        cpu_manager_policy_options: {full-pcpus-only: "true"}
+        topology_manager_policy: best-effort
+        reserved_system_cpus: 0-5
+rus:
+  benetel2: {provisioner: r2lab, vendor: benetel, model: ran550}
+ues:
+  qhat01: {type: cots, provisioner: r2lab}
+ran:
+  implementation: oai
+  components:
+    cucp: {type: cu_cp, node_name: sopnode-f1}
+    cuup: {type: cu_up, node_name: sopnode-f1}
+    du:
+      type: du
+      node_name: sopnode-f4
+      resources:   # requests equal to limits, in whole CPUs: they are then the DU's alone
+        define: true
+        requests: {nf: {cpu: 14, memory: 8Gi}}
+        limits: {nf: {cpu: 14, memory: 8Gi}}
+      advanced_config:
+        local_rf: "no"
+        useAdditionalOptions: "--log_config.global_log_options level,nocolor,time"
+        tr_preference: "raw_if4p5"
+        sl_ahead: 5
+        pdsch_AntennaPorts_XP: 2
+        pdsch_AntennaPorts_N1: 2
+        pusch_AntennaPorts: 4
+        do_CSIRS: 1
+        do_SRS: "periodic"
+        max_pdschReferenceSignalPower: -27
+        ssb_PositionsInBurst_Bitmap: 1
+        initialDLBWPlocationAndBandwidth: 1099
+        initialDLBWPcontrolResourceSetZero: 11
+        initialDLBWPsearchSpaceZero: 0
+        initialULBWPlocationAndBandwidth: 1099
+        prach_msg1_FDM: 0
+        zeroCorrelationZoneConfig: 0
+        preambleReceivedTargetPower: -100
+        ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR: 4
+        ssb_perRACH_OccasionAndCB_PreamblesPerSSB: 14
+        p0_NominalWithGrant: -96
+        p0_nominal: -96
+        pMax: 23
+        preambleTransMax: 8
+        powerRampingStep: 3
+        msg3_DeltaPreamble: 2
+        hoppingId: 0
+        pusch_TargetSNRx10: 150
+        pucch_TargetSNRx10: 220
+        pusch_RSSI_Threshold: -150
+        pucch_RSSI_Threshold: -150
+        dl_bler_target_lower: 0.15
+        dl_bler_target_upper: 0.35
+        ul_bler_target_lower: 0.15
+        ul_bler_target_upper: 0.35
+        pusch_FailureThres: 500
+        ul_max_mcs: 28
+        stats_max_ue: 32
+        prach_dtx_threshold: 140
+        pucch0_dtx_threshold: 10
+        pusch_dtx_threshold: 10
+        max_ldpc_iterations: 15
+        tx_amp_backoff_dB: 12
+        phase_compensation: 0
+        fhi_72:
+          dpdk_mem_size: 0
+          du_addr: ["00:11:22:33:44:67", "00:11:22:33:44:66"]
+          ru_addr: ["70:b3:d5:e1:5b:81", "70:b3:d5:e1:5b:81"]
+          mtu: 9600
+          file_prefix: fhi_72
+          fh_config:
+          - T1a_cp_dl: [419, 470]
+            T1a_cp_ul: [285, 336]
+            T1a_up: [294, 345]
+            Ta4: [0, 200]
+            ru_config: {iq_width: 9, iq_width_prach: 9}
+miscellaneous:
+  fronthaul:   # what ifran_prepare_fronthaul sets up, for each O-RAN 7.2 RU
+    benetel2:
+      interface: ens15f2np2
+      vlan: 802
+      ptp_interface: ens15f3np3
+      irq_pattern: "ice-|ens15f[0-3]np[0-3]"

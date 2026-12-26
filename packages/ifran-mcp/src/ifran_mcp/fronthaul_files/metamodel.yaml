@@ -1,0 +1,39 @@
+# Open5GS, an OAI CU-CP, CU-UP and DU, a Benetel RAN550 (4T4R) and one phone of R2Lab. A gnb takes the DU's settings.
+ric: {components: {}}
+rus:
+  benetel2:
+    type: real
+    timeSource: external
+    clockSource: external
+    numberOfTxPorts: 4
+    numberOfRxPorts: 4
+    txAttenuationDB: 0
+    rxAttenuationDB: 0
+    rxGainDB: 75
+ran:
+  components:
+    cucp: {type: cu_cp}
+    cuup: {type: cu_up, config: {cu_cp: cucp}}
+    du:
+      type: du
+      config:
+        ru: benetel2
+        cu_cp: cucp
+        cu_up: cuup
+        radioConfiguration:
+          nrBand: 78
+          channelBandwidthMhz: 100
+          pointAFrequencyArfcn: 646644
+          ssbArfcn: 649920
+          ssbPbchBlockPowerDbm: -15
+          prachConfigurationIndex: 152
+          msg1FrequencyStartPrb: 0
+          tddConfiguration:
+            periodicityMilliseconds: 2.5
+            nrofDownlinkSlots: 3
+            nrofDownlinkSymbols: 6
+            nrofUplinkSymbols: 4
+            nrofUplinkSlots: 1
+ues:
+  # Add authenticationData: {k: ..., opc: ...} when the SIM does not have IFRAN's default keys.
+  qhat01: {type: cots, config: {supi: "001010000000006", gnbs: [du]}}

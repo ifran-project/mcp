@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import shlex
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -19,10 +20,12 @@ from metamodel_3gpp.models.metamodel import MetaModel
 from nador.artifacts import ExperimentRun
 from nador.artifacts.prometheus_export import load_queries
 from nador.artifacts.ssh_tunnel import loki_connection, prometheus_connection
+from nador.config import DEFAULT_IMAGES
 from nador.deployment import MonitoringManagement
 from nador.ran_setup import check_ran_logs, configure_ran_monitoring
 from pydantic import Field
 
+from ifran_mcp import fronthaul
 from ifran_mcp.actions import ActionRunner, Work, archive_with_time, write_atomically
 from ifran_mcp.networks import read_deployment_model
 from ifran_mcp.results import Action, ActionList
@@ -40,6 +43,7 @@ NO_MONITORING = (
     "No monitoring deployed yet: read nador://guide/profiles and nador://network, write a profile, check it with "
     "nador_check_profile, then deploy it with nador_deploy_monitoring"
 )
+NO_NETWORK = "No network yet: IFRAN's server makes one (ifran://guide/networks, ifran_new_network)"
 
 
 @dataclass
@@ -172,6 +176,8 @@ class NadorBase:
 
     def network(self) -> dict[str, Any]:
         """The 5G network NADOR monitors: core and RAN components, nodes and their address, UEs (no credentials)."""
+        if self._monitoring is None and self.ifran_model_file and not self.ifran_model_file.is_file():
+            return {"network": None, "next": NO_NETWORK}
         manager: BaseManagement = self.monitoring if self._monitoring is not None else self._network_from_ifran_files()
         model = manager.deployment_model
 
@@ -215,6 +221,8 @@ class NadorBase:
         """The network as IFRAN's files have it now, before any monitoring."""
         if self.metamodel_file is None or self.ifran_model_file is None:
             raise ToolError("nador-mcp needs IFRAN's files (--metamodel and --ifran-model) to deploy monitoring")
+        if not self.metamodel_file.is_file() and not self.ifran_model_file.is_file():
+            raise ToolError(NO_NETWORK)
         for path in (self.metamodel_file, self.ifran_model_file):
             if not path.is_file():
                 raise ToolError(f"{path} does not exist: IFRAN writes it (ifran_new_network)")
@@ -330,6 +338,27 @@ class NadorBase:
         )
         return str(output)
 
+    async def _deploy_probe(self, monitoring: MonitoringManagement, metric: str, options: Any) -> None:
+        """Deploy one metric with these options, and first the Secret that tcp_flows needs."""
+        if metric == "tcp_flows":
+            await self._create_identity_secret(monitoring, options["identity_secret"])
+        await monitoring.deploy_probe(metric, options, quiet=True)
+
+    async def _create_identity_secret(self, monitoring: MonitoringManagement, name: str) -> None:
+        """Create the Kubernetes Secret tcp_flows needs, unless it exists; its random key never leaves the cluster."""
+        namespace, secret = shlex.quote(monitoring.deployment_model.monitoring.namespace), shlex.quote(name)
+        script = (
+            f"export KUBECONFIG={KUBECONFIG}; "
+            f"kubectl get secret {secret} -n {namespace} >/dev/null 2>&1 && exit 0; "
+            f"kubectl get namespace {namespace} >/dev/null 2>&1 || kubectl create namespace {namespace}; "
+            "head -c 32 /dev/urandom | base64 | "
+            f"kubectl create secret generic {secret} -n {namespace} --from-file=key=/dev/stdin"
+        )
+        master = str(monitoring.deployment_model.params.k8s.master_node)
+        await ProvisioningManagement(preceding=self._ifran_network()).run_node_command(
+            command=["sh", "-c", script], nodes=[master], become=True, quiet=True
+        )
+
 
 def _has_cluster(model: DeploymentModel) -> bool:
     """Whether a node of the deployment is in its Kubernetes cluster."""
@@ -343,6 +372,8 @@ def ran_changes_needed(ran: BaseManagement, config: Any) -> tuple[dict[str, dict
     before = {
         name: component.model_dump(mode="json") for name, component in ran.deployment_model.ran.components.items()
     }
+    if config.metrics.csi is not None:
+        _pin_csi_components(ran.deployment_model, config.metrics.csi.components)
     problems = []
     try:
         check_ran_logs(ran, config)
@@ -352,6 +383,8 @@ def ran_changes_needed(ran: BaseManagement, config: Any) -> tuple[dict[str, dict
         configure_ran_monitoring(ran, config)
     except ValueError as error:
         problems.append(str(error))
+    if config.metrics.ran_kpis:
+        _add_metrics_parser(ran.deployment_model)
     components = {}
     for name, component in ran.deployment_model.ran.components.items():
         after = component.model_dump(mode="json")
@@ -359,6 +392,49 @@ def ran_changes_needed(ran: BaseManagement, config: Any) -> tuple[dict[str, dict
         if changed:
             components[name] = changed
     return components, problems
+
+
+def _add_metrics_parser(model: DeploymentModel) -> None:
+    """Ask ifran-mcp's O-RAN 7.2 chart for NADOR's metrics parser: NADOR leaves a component's own chart as it is."""
+    for component in model.ran.components.values():
+        if fronthaul.has_our_chart(component):
+            parser = {"METRICS_PARSER_IMAGE": DEFAULT_IMAGES["oai_gnb_metrics_parser"]}
+            component.extra_env_vars = (component.extra_env_vars or {}) | parser
+
+
+def charts_without_parser(model: DeploymentModel, config: Any) -> list[str]:
+    """A warning for each OAI component whose own chart has no metrics parser: ran_kpis gets no radio KPI from it."""
+    if not config.metrics.ran_kpis:
+        return []
+    return [
+        f"{name}: ran_kpis finds no metrics-parser container in its custom_chart_path, so it exports no radio KPIs"
+        for name, component in model.ran.components.items()
+        if str(component.implementation) == "oai"
+        and component.custom_chart_path
+        and not any(
+            "metrics-parser" in file.read_text(encoding="utf-8")
+            for file in Path(component.custom_chart_path).glob("templates/*.yaml")
+        )
+    ]
+
+
+def _pin_csi_components(model: DeploymentModel, names: list[str]) -> None:
+    """Pin each gNB and DU that logs CSI, where its file is read, to a RAN node unless it is pinned already."""
+    ran_nodes = [name for name, node in model.nodes.items() if "ran" in map(str, node.roles)]
+    for name, component in model.ran.components.items():
+        logs_csi = str(component.type) in ("gnb", "du") and (not names or name in names)
+        if logs_csi and component.node_name is None and ran_nodes:
+            component.node_name = ran_nodes[0]
+
+
+def peer_as_address(options: Any, model: DeploymentModel) -> Any:
+    """A metric's options with a ``peer`` written as a node's name replaced by its address, as NADOR takes it."""
+    if not isinstance(options, dict) or options.get("peer") not in model.nodes:
+        return options
+    node = model.nodes[options["peer"]]
+    if node.ssh_info.hostname is None:
+        raise ToolError(f"peer: the node {options['peer']} has no address yet: ifran_provision it first")
+    return options | {"peer": node.ssh_info.hostname}
 
 
 def metric_state(monitoring: MonitoringManagement, metric: str) -> str:

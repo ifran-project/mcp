@@ -21,7 +21,7 @@ A section you write replaces IFRAN's default for that section:
 | metamodel `ran.components` | one gNB `gnb` | only your components |
 | metamodel `ues` | one containerized UE `sim_ue`, on `gnb`, with RU `sim_ru` | only your UEs |
 | metamodel `rus` | one simulated RU `sim_ru` | only your RUs: then set `config.ru` on every gNB, DU and containerized UE, because their default `sim_ru` is gone |
-| metamodel `ric.components` | one OAI RIC `ric`, deployed with the network | write `ric: {components: {}}` for no RIC |
+| metamodel `ric.components` | one OAI RIC `ric`, deployed with the network | write `ric: {components: {}}` unless the user asks for a RIC |
 | metamodel `slices` | `internet` (DNN `internet`) | only your slices |
 | metamodel `core.components` | Open5GS's full set: amf, ausf, bsf, nssf, nrf, pcf, smf, upf, udm, udr | rarely written |
 | deployment model `nodes` | four BI VMs `node1` to `node4`, each with every role | only your machines |
@@ -76,8 +76,23 @@ serves defaults to `[internet]`, so a new slice must also be added along the UE'
 - its gNB (or DU and CU-CP): `config.plmnList: [{snssaiList: [internet, mcp]}]`;
 - every AMF: `config.plmnList: [{snssaiList: [internet, mcp]}]`;
 - an SMF: `config.snssaiList`, and one of its `upfs`: `config.snssaiList`;
-- the NSSF: `config.nsiInfoList: [{snssai: internet}, {snssai: mcp}]`; with OAI CN and free5GC, also the
-  `snssaiList` of `taInfoList` and of `amfInfoList[].amfList[].supportedNssaiAvailabilityData`.
+- the NSSF: `config.nsiInfoList: [{snssai: internet}, {snssai: mcp}]`; with OAI CN and free5GC, also its two lists
+  below.
+
+**Without a slice named `internet`**, no default list is valid any more, whatever the core. Besides the lists above, two
+more must name your slices (here `slice1` and `slice2`):
+
+```yaml
+nssf:
+  type: nssf
+  config:
+    nsiInfoList: [{snssai: slice1}, {snssai: slice2}]
+    taInfoList: [{snssaiList: [slice1, slice2]}]
+    amfInfoList: [{amfList: [{supportedNssaiAvailabilityData: {snssaiList: [slice1, slice2]}}]}]
+nrf: {type: nrf, config: {plmnList: [{snssaiList: [slice1, slice2]}]}}
+```
+
+Every UE then also needs its `subscriptions`. The check lists every undefined slice at once, with its field.
 
 Writing a core component replaces `core.components`, so list all ten. Each DNN's `ipv4Network` defaults to
 `11.1.1.0/24`: give each DNN its own (`mcp: {ipv4Network: 11.1.2.0/24}`). The check warns about a slice not served
@@ -176,14 +191,18 @@ unless the user asks for something that needs it.
     `allow_created`.
   - Every provisioner also takes `extra_path`, added to PATH when it runs: where the `slices` CLI is, for `bi`.
   - `pos` and `legacy_pos` boot bare-metal machines.
-  - `r2lab` handles R2LAB's RUs and phones.
+  - `r2lab` handles R2Lab's RUs and phones (see [Real RUs](#real-rus-and-cots-ues)).
   - A machine that already exists has `provisioner: null`, `is_provisioned: true` and its `ssh_info`.
 - **Where parameters come from.** IFRAN merges `params.provisioning`, then the provisioner's `params`, then the node's
   `provisioning_params`. The node's own value wins. The saved deployment model leaves out values equal to their
   default; the check's summary shows each node's `provisioning` with the defaults, and warns about parameters IFRAN
   does not read.
+- **Passwords and tokens.** Never ask the user for one, nor write one: in a provisioner's `params`, write `${NAME}`,
+  which stands for the environment variable `NAME` of `ifran-mcp`. The user sets it where the MCP client starts the
+  server (`env` in `mcp.json`), and the check says when it is missing.
 - **Roles.** Kubernetes runs a component on a node whose `roles` hold its layer's role: `core`, `ran`, `ric` or `ue`
-  (containerized UEs).
+  (containerized UEs). The other values are component types. A node meant for something else, such as NADOR's
+  monitoring, has `roles: []`: a node whose `roles` you leave out gets every role.
 - **Pinning to a type of node.** With `force_type_scheduling: true`, the node also needs the component's type as a role,
   such as `du` or `cu_cp`. That's how a component goes on a chosen node among several with the `ran` role.
 - **Pinning to one node.** `node_name` pins a component to one node, which must still have the roles.
@@ -203,9 +222,38 @@ unless the user asks for something that needs it.
     - the UE: `srsue` with `advanced_config: {srate: "11.52e6"}` and `nrBands: [3]`;
     - the slice: `sd: 0xFFFFFF`;
     - separate simulated RUs for the DU (`txGainDB: 0, rxGainDB: 0`) and the UE (`txGainDB: 50, rxGainDB: 40`).
-- **Real RUs** (`type: real`) need their provisioner (`r2lab`), their vendor and model in the deployment model, and
-  often host tuning. Leave them to the user unless asked.
 - **COTS UEs** are provisioned, then configured and connected with `ifran_manage_ues`, not deployed.
+
+## Real RUs and COTS UEs
+
+- **Vendor and model.** Write both for each RU in the deployment model: IFRAN takes an RU without them for a USRP B210.
+  They are `usrp` (`b210`, `b205`, `n300`, `n320`), `aw2s` (`jaguar`, `panther`), `benetel` (`ran550`, `ran650`) and
+  `liteon` (`flexfi`).
+- **R2Lab's login.** The `r2lab` provisioner takes `r2lab_slice` and `reservation_params: {email, password}`, from which
+  IFRAN fills in the whole login. Don't write `token_params` yourself: without its `slice`, R2Lab refuses the login.
+- **SIM keys.** A COTS UE without `authenticationData: {k: ..., opc: ...}` is registered with IFRAN's default keys, which
+  are those of R2Lab's `qhat` phones in IFRAN's example. Another SIM cannot attach with them; the check names these UEs.
+
+### O-RAN 7.2 RUs (Benetel)
+
+**Start from `ifran://examples/benetel`**, a whole network with a Benetel RAN550 and a phone of R2Lab: IFRAN's own
+example, for `benetel2` on `sopnode-f4`. Keep what the user does not ask to change, and ask them for the values of
+another RU. Beyond a usual network, it has:
+
+- on the machine wired to the RU, a real-time image with its boot parameters (isolated CPUs, 1 GiB hugepages), and
+  `kubelet_params` with the static CPU manager;
+- on the gNB or DU, `node_name`, `resources` with the same whole CPUs as requests and limits, and the `advanced_config`
+  of an O-RAN 7.2 cell;
+- `miscellaneous.fronthaul`, by RU: the machine's `interface`, `vlan` and `ptp_interface`, and optionally
+  `irq_pattern`, `c_plane_mac`, `u_plane_mac` (as in `fhi_72.du_addr`), `tx_power_dbm` and `downlink_scaling`.
+
+The RU takes its frequency, bandwidth, TDD pattern and antennas (4T4R, or 4T2R with `numberOfRxPorts: 2`) from the
+metamodel. An OAI `gnb` or `du` gets a chart that drives the RU, unless you write a `custom_chart_path`; with OCUDU you
+need one. A monolithic `gnb` takes the example's DU settings, as they are.
+
+**Deploy it layer by layer**: `ifran_provision`, `kubernetes`, `core`, then `ifran_prepare_fronthaul(ru=...)`, then `ran`.
+Preparing changes the machine's network and CPU settings and reboots the RU, which takes minutes: ask the user first. The
+RAN is refused until it is done, and it is to do again after the machine or its cluster is deployed again.
 
 ## How to work
 
@@ -219,6 +267,7 @@ unless the user asks for something that needs it.
      NADOR's monitoring, then `ues`, so its sniffers see the UEs attach. Metrics that need RAN settings (NADOR's
      `ran_kpis`, `csi`) are applied with `ifran_configure` before the RAN is deployed: ask the user which metrics
      they want before deploying anything.
+   - **With an O-RAN 7.2 RU**, also layer by layer, with `ifran_prepare_fronthaul` between `core` and `ran`.
 5. Follow it with `ifran_get_actions(action=..., wait_seconds=100)`, which answers when the action ends or after
    100 s; call it again while it runs. If a layer fails, read the logs of its components with `ifran_get_logs`.
 

@@ -54,6 +54,7 @@ class Monitoring(BaseModel):
     profile: list[ProbeState] = Field(description="Each metric of the profile")
     catalog: list[str] = Field(description="Catalog metrics, for nador_query_metric, whose name has the text asked")
     catalog_total: int = Field(description="Catalog metrics in all")
+    next: str | None = Field(default=None, description="With no monitoring deployed yet, how to deploy it")
 
 
 class MonitoringCheck(BaseModel):
@@ -122,6 +123,7 @@ class RanSettings(BaseModel):
         default=None, description="The calls to make, in order, when settings are needed; None when none are"
     )
     problems: list[str] = Field(description="What only you can fix, such as OCUDU log settings, or the RAN order")
+    warnings: list[str] = Field(description="What may leave the metric without data")
 
 
 # --- traffic ---------------------------------------------------------------------------------------------------------

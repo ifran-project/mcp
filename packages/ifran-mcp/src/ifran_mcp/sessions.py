@@ -15,6 +15,8 @@ from typing import Any
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from pydantic import BaseModel
 
+from ifran_mcp.credentials import arguments_without_passwords
+
 
 class SessionRecord:
     """Middleware that records each tool call of the server ``server`` in a new file of ``folder``."""
@@ -31,11 +33,13 @@ class SessionRecord:
             return await call_next(ctx)
         params = ctx.params or {}
         start = time.time()
-        call = {"time": round(start, 3), "tool": params.get("name"), "arguments": params.get("arguments") or {}}
+        arguments = arguments_without_passwords(params.get("arguments") or {})
+        call = {"time": round(start, 3), "tool": params.get("name"), "arguments": arguments}
         try:
             result = await call_next(ctx)
-        except Exception as error:
-            self._record(call | {"seconds": round(time.time() - start, 3), "error": str(error)})
+        except BaseException as error:  # also a call the client cancels
+            error_text = str(error) or type(error).__name__
+            self._record(call | {"seconds": round(time.time() - start, 3), "error": error_text})
             raise
         self._record(call | {"seconds": round(time.time() - start, 3)} | outcome(result))
         return result

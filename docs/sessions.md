@@ -26,7 +26,12 @@ which is recorded like every other call.
 Each server writes one file per start in the `sessions` folder of its files, by default `~/.ifran-mcp/sessions`, such
 as `ifran-20261224T120431Z.jsonl` and `nador-20261224T120432Z.jsonl`. The first line gives the server and the versions
 of its packages. Each following line is one tool call: its time, how long it took, the tool, its arguments, and what it
-answered, either its result or its error. Calls refused by the rate limit never ran and are not recorded.
+answered, either its result or its error; a call that the client cancelled is recorded as an error. Calls refused by the
+rate limit never ran and are not recorded.
+
+A password or a token written in a call is recorded as `<hidden>`, so the script can be shared but needs the value put
+back before it runs. Written as a reference to an environment variable, such as `${R2LAB_PASSWORD}`, it is recorded as
+it is, and the script runs wherever that variable is set.
 
 ## Writing the script
 

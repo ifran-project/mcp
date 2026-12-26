@@ -6,6 +6,7 @@ import runpy
 import shutil
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from ifran.deployment import BaseManagement
@@ -13,6 +14,7 @@ from mcp.client import Client
 
 from ifran_mcp import rerun, server
 from ifran_mcp import tools as mcp_tools
+from ifran_mcp.sessions import SessionRecord
 
 HERE = Path(__file__).parent
 DEPLOYED = []
@@ -139,3 +141,19 @@ def test_the_script_reads_handles_from_results_keeps_pauses_and_waits_where_the_
     assert "failed in the session, so not made again: Input should be" in script
     assert "        # await call(ifran, 'ifran_deploy', {'layer': 'everything'})" in script
     assert "from nador_mcp import server as nador_server" in script
+
+
+async def test_a_call_the_client_cancels_is_recorded(tmp_path):
+    record = SessionRecord("ifran", tmp_path)
+    call = SimpleNamespace(method="tools/call", params={"name": "ifran_get_actions", "arguments": {}})
+
+    async def never(ctx):
+        await asyncio.Event().wait()
+
+    task = asyncio.create_task(record(call, never))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    (cancelled,) = calls_in(tmp_path)
+    assert (cancelled["tool"], cancelled["error"]) == ("ifran_get_actions", "CancelledError")

@@ -33,6 +33,7 @@ default, `~/ifran/ansible-runner`.
 | `ifran_new_network` | make a checked network the server's, while nothing of the current one is up |
 | `ifran_update_network` | change the network's metamodel, keeping its machines and what is installed: new components are accepted, changes to installed ones name the layers to remove first |
 | `ifran_provision`, `ifran_unprovision` | reserve or provision machines (nodes, RUs, COTS UEs), or release them |
+| `ifran_prepare_fronthaul` | prepare a Benetel O-RAN 7.2 RU and the machine of its gNB or DU, between the core and the RAN |
 | `ifran_configure` | set deployment-model fields of components before they are deployed, checked against IFRAN's models |
 | `ifran_deploy`, `ifran_remove` | deploy or remove the whole `network`, in order (deploying it provisions its machines first), or one layer: `kubernetes`, `core`, `ric`, `ran` or `ues` (containerized UEs) |
 | `ifran_manage_ues` | configure, connect or disconnect COTS UEs |
@@ -43,9 +44,9 @@ default, `~/ifran/ansible-runner`.
 Each tool's name starts with `ifran_`, so an agent connected to other servers, such as `nador-mcp`, can tell them
 apart.
 
-Two resources give the agent context. `ifran://deployment` is the merged metamodel and deployment model, with
+Three resources give the agent context. `ifran://deployment` is the merged metamodel and deployment model, with
 credentials such as passwords, tokens, the Kubernetes join command and SIM keys hidden. `ifran://guide/networks` tells
-the agent how to write a network.
+the agent how to write a network, and `ifran://examples/benetel` is a whole network on a Benetel RU of R2Lab.
 
 ## How it behaves
 
@@ -54,7 +55,8 @@ handle at once. `ifran_get_actions(action=..., wait_seconds=100)` answers when t
 why, or after 100 seconds if it is still running, in which case the agent calls it again. The wait is capped at 110
 seconds so that each call stays under the 120-second limit of MCP clients. Only one action runs at a time.
 `ifran_deploy(layer="network")` is a single action: it provisions the machines that are not provisioned yet, deploys
-every layer that is not deployed yet, and stops at the first layer that fails.
+every layer that is not deployed yet, and stops at the first layer that fails. A layer also fails when its pods
+do not stay ready for 20 seconds after their installation.
 
 The server reads its two files again whenever they change on disk, for example after a notebook or a hand edit,
 except while an action runs. After each action, it writes the updated deployment model back to its file and records
@@ -64,11 +66,28 @@ next page.
 
 Several options limit what an agent can do. `--read-only` leaves out every tool that acts on the network.
 `ifran_run_command` can change anything on the machines, so it is served only with `--allow-commands`.
-`ifran_unprovision`, `ifran_remove` and `ifran_run_command` are marked destructive, so clients ask before each call.
+`ifran_prepare_fronthaul`, `ifran_unprovision`, `ifran_remove` and `ifran_run_command` are marked destructive, so clients ask before each call.
 Tool calls are limited to 60 a minute.
 
 The server has no authentication. It talks over stdio to the client that started it or, with `--http PORT`, over HTTP
 on 127.0.0.1 only. It logs on stderr, at the level `--log-level` sets (`INFO` by default).
+
+## Passwords
+
+A provisioner's parameters can refer to an environment variable of the server, as in `password: ${R2LAB_PASSWORD}`.
+The server reads the value only when an action runs, so the password is never in the conversation, the saved model, the
+session record or the exported script. Set the variables in your shell, and pass them on in the client's configuration:
+
+```json
+"ifran": {
+  "command": "ifran-mcp",
+  "env": {"R2LAB_EMAIL": "${R2LAB_EMAIL}", "R2LAB_PASSWORD": "${R2LAB_PASSWORD}"}
+}
+```
+
+Claude Code replaces `${...}` in that file with your shell's values; with a client that does not, start it from a shell
+where they are set and leave `env` out. Ansible needs the password in its own files while an action runs. The server
+removes it from them when the action ends, unless the server is killed before.
 
 ## A new network
 
@@ -88,6 +107,18 @@ The `new_network` prompt guides it through four steps.
    with what they connect to.
 4. `ifran_new_network` saves both files, keeping the previous ones with the time as a suffix. Then
    `ifran_deploy(layer="network")` creates the machines and deploys every layer.
+
+## A Benetel RU
+
+IFRAN deploys a gNB or DU on an O-RAN 7.2 RU once its machine and the RU are prepared, which IFRAN's `examples/benetel`
+notebook does by hand. `ifran_prepare_fronthaul` runs the same Ansible roles: SR-IOV interfaces, interrupts, CPU settings
+and PTP on the machine, then the RU's configuration, followed by its reboot. It takes the interfaces and the VLAN from
+`miscellaneous.fronthaul` in the deployment model, and the radio settings from the metamodel, so that the RU and the DU
+always agree. An OAI gNB or DU then gets a chart that drives the RU, with the metrics parser that NADOR's `ran_kpis`
+needs. `ifran_deploy` refuses the RAN until the RU is prepared.
+
+The roles are copied from IFRAN's example, because IFRAN's package does not contain them. The chart renders, but has not
+run on the machines yet.
 
 ## From a notebook
 
