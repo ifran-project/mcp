@@ -108,8 +108,12 @@ These come from IFRAN's split tutorial ("each DU has its own Cell ID and PCI"). 
 - **SUPIs:** each UE has its own `config.supi` (15 digits).
 - **PCIs:** each cell (gnb or du) should have its own `config.physicalCellId` (default 0). The check only warns about
   this one.
-- **AMF identities:** each AMF should have its own `config.guamiList` (default region 2, set 1, pointer 0). The check
-  warns about AMFs that share one.
+- **One AMF per gNB:** a gNB, CU or CU-CP connects to the one AMF of its `config.amf`, whatever the slice. For several
+  slices on one gNB, use one AMF that serves them all, with an SMF and a UPF for each. The check warns about an AMF that
+  nothing connects to.
+- **AMF identities:** each AMF should have its own `amfSetId` or `amfRegionId` in `config.guamiList` (default region 2,
+  set 1). A pointer is not enough with Open5GS: IFRAN leaves it out of its configuration. The check warns about AMFs that
+  share an identity.
 
 ### Radio
 
@@ -198,8 +202,9 @@ unless the user asks for something that needs it.
   default; the check's summary shows each node's `provisioning` with the defaults, and warns about parameters IFRAN
   does not read.
 - **Passwords and tokens.** Never ask the user for one, nor write one: in a provisioner's `params`, write `${NAME}`,
-  which stands for the environment variable `NAME` of `ifran-mcp`. The user sets it where the MCP client starts the
-  server (`env` in `mcp.json`), and the check says when it is missing.
+  which stands for the environment variable `NAME` of `ifran-mcp`. The user exports it in the terminal before starting
+  the MCP client from there, or writes it as `env` in `.mcp.json`, a file then not to commit. A client already open does
+  not see it: quit and reopen it. The check says when it is missing.
 - **Roles.** Kubernetes runs a component on a node whose `roles` hold its layer's role: `core`, `ran`, `ric` or `ue`
   (containerized UEs). The other values are component types. A node meant for something else, such as NADOR's
   monitoring, has `roles: []`: a node whose `roles` you leave out gets every role.
@@ -231,6 +236,11 @@ unless the user asks for something that needs it.
   `liteon` (`flexfi`).
 - **R2Lab's login.** The `r2lab` provisioner takes `r2lab_slice` and `reservation_params: {email, password}`, from which
   IFRAN fills in the whole login. Don't write `token_params` yourself: without its `slice`, R2Lab refuses the login.
+- **R2Lab's booking.** `ifran_provision` books R2Lab from now, for `reservation_period` (two hours by default), in Paris
+  time. IFRAN powers off everything in R2Lab after it books, so a booking is refused while an RU or a phone is in use:
+  the user extends it on R2Lab's website.
+- **Phones after a change.** When a phone's slice or settings change, `ifran_get_status` says to configure it again, then
+  to connect it.
 - **SIM keys.** A COTS UE without `authenticationData: {k: ..., opc: ...}` is registered with IFRAN's default keys, which
   are those of R2Lab's `qhat` phones in IFRAN's example. Another SIM cannot attach with them; the check names these UEs.
 

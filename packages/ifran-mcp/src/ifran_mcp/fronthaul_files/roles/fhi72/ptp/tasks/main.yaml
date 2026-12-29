@@ -11,7 +11,6 @@
     repo: https://github.com/nwtime/linuxptp.git
     dest: /usr/local/src/linuxptp
     version: "{{ miscellaneous.fhi72_params[inventory_hostname].ptp.linuxptp_version }}"
-    depth: 1
     force: true
   register: fhi72_linuxptp_source
   notify: Restart PTP services

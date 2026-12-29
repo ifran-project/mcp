@@ -39,14 +39,20 @@ class ExperimentTools(NadorBase):
         """Start recording an experiment run: setup snapshot, UE context and, at the end, metrics and logs.
 
         One experiment is recorded at a time: pass its handle to nador_run_traffic and nador_mark_section, and end it
-        with nador_finish_experiment. With all_metrics, the run records every metric of NADOR's metric registry. With
-        max_minutes, a run left recording is finished then, with a warning.
+        with nador_finish_experiment. With all_metrics, the run records every metric of NADOR's metric registry. When
+        csi is monitored, the run also gets the CSI file. With max_minutes, a run left recording is finished then, with
+        a warning.
         """
         if self._experiments:
             (recording,) = self._experiments
             raise ToolError(f"The experiment {recording!r} is still recording: nador_finish_experiment first")
         directory = self.runs / f"{time.strftime('%Y%m%d-%H%M%S')}-{safe_name(name)}"
-        options: dict[str, Any] = {**self.run_options, **({"record_registry_metrics": True} if all_metrics else {})}
+        with_csi = self.monitoring.deployment_model.monitoring.metrics.csi is not None
+        options: dict[str, Any] = {
+            "collect_csi": with_csi,
+            **self.run_options,
+            **({"record_registry_metrics": True} if all_metrics else {}),
+        }
         run = ExperimentRun(directory, name=name, monitoring=self.monitoring, **options)
         handle = directory.name
 

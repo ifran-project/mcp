@@ -19,8 +19,8 @@ from ifran.models.deployment import DeploymentModel
 
 HIDDEN = "<hidden>"
 HOW_TO_SET = (
-    "not in ifran-mcp's environment; the user sets them where the client starts it, such as env in mcp.json, "
-    "then restarts it"
+    "not in ifran-mcp's environment; the user sets them where the client starts it, before the client itself starts: "
+    "exported in its terminal, or as env in .mcp.json, then quits and reopens the client"
 )
 REFERENCE = re.compile(r"\$\{(\w+)\}")
 PASSWORD = re.compile(r"password$|passphrase$|^token$", re.IGNORECASE)  # settings whose value is a credential
@@ -44,9 +44,12 @@ def hide_secrets(value: Any) -> Any:
 
 
 def missing_variables(model: DeploymentModel) -> list[str]:
-    """The environment variables the provisioners refer to that this server does not have."""
+    """The environment variables the provisioners refer to that this server does not have.
+
+    A client that does not know a variable gives the text ``${NAME}`` itself as its value.
+    """
     text = json.dumps(_provisioners_as_written(model))
-    return sorted({name for name in REFERENCE.findall(text) if name not in os.environ})
+    return sorted({name for name in REFERENCE.findall(text) if REFERENCE.search(os.environ.get(name, "${NAME}"))})
 
 
 def with_credentials(model: DeploymentModel) -> DeploymentModel:

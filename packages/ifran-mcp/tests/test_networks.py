@@ -370,7 +370,7 @@ core:
     amf: {type: amf, config: {plmnList: [{snssaiList: [internet, mcp]}]}}
     amf2:
       type: amf
-      config: {plmnList: [{snssaiList: [internet, mcp]}], guamiList: [{amfRegionId: 3}]}
+      config: {plmnList: [{snssaiList: [internet]}], guamiList: [{amfRegionId: 3}]}
     ausf: {type: ausf}
     bsf: {type: bsf}
     nssf: {type: nssf, config: {nsiInfoList: [{snssai: internet}, {snssai: mcp}]}}
@@ -399,6 +399,7 @@ async def test_a_ue_slice_not_served_along_its_path_and_shared_identities_are_wa
             ONE_NODE,
         )
         shared = await check(client, SLICED + SERVED.replace(", guamiList: [{amfRegionId: 3}]", ""), ONE_NODE)
+        pointer = await check(client, SLICED + SERVED.replace("amfRegionId: 3", "amfPointer: 3"), ONE_NODE)
         oai_core = await check(  # OAI CN has no BSF
             client, SLICED + SERVED.replace("    bsf: {type: bsf}\n", ""), ONE_NODE + "core: {implementation: oai}\n"
         )
@@ -409,12 +410,14 @@ async def test_a_ue_slice_not_served_along_its_path_and_shared_identities_are_wa
         "gnb (plmnList.snssaiList), amf (plmnList.snssaiList), nssf (nsiInfoList.snssai), every SMF (smf: snssaiList)"
     )
     assert any("DNNs internet/internet and mcp/mcp share UE addresses" in w for w in unserved["warnings"])
-    assert served["warnings"] == []
+    (unused,) = served["warnings"]  # amf2 does not serve mcp, but the UE's gNB does not use it either
+    assert unused.startswith("AMF amf2: no gNB, CU or CU-CP connects to it")
     assert no_upf["warnings"][0].endswith(
         "the UPFs of smf (snssaiList). Every slice list defaults to [internet]: add mcp to each"
     )
-    assert any(w.startswith("AMFs amf, amf2 share the GUAMI") for w in shared["warnings"])
-    (oai_warning,) = [w for w in oai_core["warnings"] if "slice" in w]  # OAI's NSSF reads more fields
+    for result in (shared, pointer):  # IFRAN leaves the pointer out of Open5GS's configuration
+        assert any(w.startswith("AMFs amf, amf2 share the GUAMI") for w in result["warnings"])
+    (oai_warning,) = [w for w in oai_core["warnings"] if "subscribes to slice" in w]  # OAI's NSSF reads more fields
     assert (
         "nssf (taInfoList.snssaiList), nssf (amfInfoList.amfList.supportedNssaiAvailabilityData.snssaiList)"
         in oai_warning

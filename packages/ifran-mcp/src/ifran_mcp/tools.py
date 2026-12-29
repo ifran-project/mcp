@@ -8,6 +8,7 @@ import logging
 import traceback
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar, cast
@@ -25,7 +26,7 @@ from ifran.deployment import (
 )
 from ifran.models.deployment import DeploymentModel
 from ifran.models.k8s import K8SStatus
-from ifran.models.provisioning import ProvisionableUE
+from ifran.models.provisioning import ProvisionableUE, UEConnectionStatus
 from ifran.utils.provisioning import (
     get_provisionable_resources,
     run_parallel_provisioning_action,
@@ -145,8 +146,8 @@ class IfranTools:
         """The state of the deployment: nodes, Kubernetes, and each component, UE and RU.
 
         It is IFRAN's record of what it deployed, updated when each action ends, not a look at the pods: installed
-        says that the component was deployed, not that it still runs. ifran_get_logs reads the pods. With no network
-        yet, everything is empty and next says how to make one.
+        says that the component was deployed, not that it still runs. ifran_get_logs reads the pods. next says what to
+        do now to bring the network up, in the right order, also when there is no network yet.
         """
         self._reload_if_changed()
         if self._deployment_model is None:
@@ -183,6 +184,7 @@ class IfranTools:
             nodes=nodes,
             components=components,
             running_action=running.action if running else None,
+            next=f"ifran_get_actions(action={running.action!r}, wait_seconds=100)" if running else self._next_step(),
         )
 
     async def get_logs(
@@ -311,14 +313,21 @@ class IfranTools:
             reasons = "; ".join(reason for reasons in blocked.values() for reason in reasons)
             removes = ", then ".join(f"ifran_remove(layer={layer!r})" for layer in reversed(LAYERS) if layer in blocked)
             raise ToolError(f"Installed components would change ({reasons}): {removes} first")
+        phones = networks.phones_to_configure_again(self.metamodel, parsed)
 
         async def work() -> dict[str, str]:
             """Keep the previous files, then save the new metamodel."""
             kept = archive_with_time([self.metamodel_file, self.deployment_model_file])
             base = BaseManagement(metamodel=parsed, deployment_model=current)
             fronthaul.use_chart(base.metamodel, base.deployment_model)
+            for name in phones:
+                base.deployment_model.ues[name].connection_status = UEConnectionStatus.NOT_CONFIGURED  # type: ignore[union-attr]
             self._save_models(base.metamodel, base.deployment_model)
             output = {"metamodel": str(self.metamodel_file), "previous": ", ".join(kept)}
+            if phones:
+                output["next"] = (
+                    f"their settings changed: ifran_manage_ues configure, then connect, {', '.join(phones)}"
+                )
             if result.warnings:
                 output["warnings"] = "; ".join(result.warnings)
             return output
@@ -352,16 +361,33 @@ class IfranTools:
         ],
         ues: UENames = None,
     ) -> Action:
-        """Configure, connect or disconnect COTS UEs (phones, modems), through their provisioner."""
+        """Configure, connect or disconnect COTS UEs (phones, modems), through their provisioner.
+
+        configure always sends the UE's settings (slices, DNNs) again; a UE that was connected must connect again after.
+        """
         cots = [name for name, ue in self.metamodel.ues.items() if ue.type is UEType.COTS]
         if not cots:
             raise ToolError("No COTS UEs here: containerized UEs are deployed with ifran_deploy(layer='ues')")
         _refuse_unknown(ues, cots, "COTS UE")
+        phones: dict[str, Any] = {name: self.deployment_model.ues[name] for name in ues or cots}
+        not_ready = [name for name, ue in phones.items() if not ue.is_provisioned]
+        if not_ready:
+            raise ToolError(f"Not provisioned: {', '.join(not_ready)}: ifran_provision first")
+        unset = [n for n, ue in phones.items() if ue.connection_status is UEConnectionStatus.NOT_CONFIGURED]
+        if operation == "connect" and unset:
+            raise ToolError(f"Not configured: {', '.join(unset)}: ifran_manage_ues(operation='configure') first")
+        before = {name: str(ue.connection_status) for name, ue in phones.items()}
 
-        async def run(manager: UEManagement) -> None:
-            """Run the operation on the UEs."""
-            steps = {"configure": manager.configure, "connect": manager.connect, "disconnect": manager.disconnect}
-            await steps[operation](ues=ues, quiet=True)
+        async def run(manager: UEManagement) -> dict[str, str]:
+            """Run the operation on the UEs, and say which ones IFRAN left as they were."""
+            if operation == "configure":  # forced, or IFRAN skips a UE configured before, with its old settings
+                await manager.configure(ues=ues, quiet=True, force=True)
+                return dict.fromkeys(phones, "configured")
+            await (manager.connect if operation == "connect" else manager.disconnect)(ues=ues, quiet=True)
+            after = {name: str(manager.deployment_model.ues[name].connection_status) for name in phones}  # type: ignore[union-attr]
+            return {
+                n: state if state != before[n] else f"{state} already, left as it was" for n, state in after.items()
+            }
 
         return self._start_action("manage_ues", {"operation": operation, "ues": ues}, UEManagement, run)
 
@@ -442,14 +468,25 @@ class IfranTools:
         """Reserve or provision machines (nodes, RUs, COTS UEs) through their provisioner: SLICES, R2Lab, POS...
 
         Machines are provisioned before Kubernetes is deployed on them. Already provisioned ones are left alone. When
-        some fail, the error says why for each; the others are provisioned.
+        some fail, the error says why for each; the others are provisioned. A booking lasts reservation_period (two
+        hours unless the provisioner's params say otherwise), and its times are in Paris time.
         """
-        _refuse_unknown(resources, list(self._provisionable_machines()), "provisionable resource")
+        machines = self._provisionable_machines()
+        _refuse_unknown(resources, list(machines), "provisionable resource")
+        in_use = _r2lab_in_use(self.deployment_model)
+        booked = [machine.provisioner for name, machine in machines.items() if name in (resources or machines)]
+        if operation == "reserve" and in_use.keys() & set(booked):
+            raise ToolError(
+                "Not booked: IFRAN powers off everything in R2Lab after a booking, which would cut "
+                f"{', '.join(name for names in in_use.values() for name in names)}. To extend a booking while they "
+                "run, the user does it on R2Lab's website"
+            )
 
         async def run(manager: ProvisioningManagement) -> None:
             """Reserve or provision the machines."""
             if operation == "reserve":
-                await manager.reserve(resources=resources, quiet=True)
+                _book_from_now(manager.deployment_model, always=True)
+                await manager.reserve(resources=resources, quiet=True, retries=1)
             else:
                 await provision_machines(manager, resources)
 
@@ -519,9 +556,16 @@ class IfranTools:
 
         async def run(base: BaseManagement) -> dict[str, str]:
             """Ping from every UE; one that fails does not hide the others."""
-            printed = await _run_on(base, command, over_ssh, in_pods, retries=1, ignore_failures=True)
-            failed = f"failed: no reply from {destination}, or ping could not run on {interface}"
-            return {ue: printed.get(ue, failed) for ue in ues}
+
+            async def ping_from(ue: str) -> str:
+                """What ping printed on this UE, or why it failed: unreachable, no such interface, no reply..."""
+                pods: dict[HelmLayer, list[str]] = {layer: [ue] for layer, names in in_pods.items() if ue in names}
+                try:
+                    return (await _run_on(base, command, [ue] if ue in over_ssh else [], pods, retries=1))[ue]
+                except Exception as exc:  # IFRAN's error has what Ansible or ping printed
+                    return f"failed: {why_it_failed(exc)}"
+
+            return dict(zip(ues, await asyncio.gather(*map(ping_from, ues)), strict=True))
 
         arguments = {"ues": ues, "destination": destination, "interface": interface, "count": count}
         return self._start_action("ping", arguments, BaseManagement, run)
@@ -641,6 +685,30 @@ class IfranTools:
 
         return self._start_action(operation, {"layer": layer}, BaseManagement, run)
 
+    def _next_step(self) -> str | None:
+        """What brings the network up from here, one step at a time; None when nothing is left to do."""
+        for layer, step in (
+            ("provision", "ifran_provision(operation='provision')"),
+            ("kubernetes", "ifran_deploy(layer='kubernetes')"),
+            ("core", "ifran_deploy(layer='core')"),
+            ("ric", "ifran_deploy(layer='ric')"),
+        ):
+            if self._layer_has_work("deploy", layer):
+                return step
+        rus = fronthaul.not_prepared(self.metamodel, self.deployment_model)
+        if rus:
+            return f"ifran_prepare_fronthaul(ru={rus[0]!r}): it reboots the RU, so ask the user first"
+        if self._layer_has_work("deploy", "ran"):
+            return (
+                "ifran_deploy(layer='ran'); if the user wants NADOR's ran_kpis or csi, apply the settings of "
+                "nador_get_ran_settings with ifran_configure before"
+            )
+        states = {ue.connection_status for ue in self.deployment_model.ues.values() if isinstance(ue, ProvisionableUE)}
+        steps = ["ifran_deploy(layer='ues')"] if self._layer_has_work("deploy", "ues") else []
+        steps += ["ifran_manage_ues(operation='configure')"] if UEConnectionStatus.NOT_CONFIGURED in states else []
+        steps += ["ifran_manage_ues(operation='connect')"] if states - {UEConnectionStatus.CONNECTED} else []
+        return f"NADOR's monitoring first, if the user wants it, then {', then '.join(steps)}" if steps else None
+
     def _refuse_unprepared_rus(self) -> None:
         """Refuse to deploy a gNB or DU whose O-RAN 7.2 RU is not prepared: its pod would never start."""
         rus = fronthaul.not_prepared(self.metamodel, self.deployment_model)
@@ -757,15 +825,19 @@ class IfranTools:
 async def provision_machines(manager: ProvisioningManagement, resources: list[str] | None = None) -> None:
     """Reserve then provision the machines not provisioned yet, as IFRAN does, and say why each one that fails did.
 
-    IFRAN's own ``provision`` raises the first failure only.
+    IFRAN's own ``provision`` raises the first failure only. R2Lab is not booked again while it is in use, which would
+    turn it off, and is asked once: a refused login tried again and again could lock the account.
     """
     model = manager.deployment_model
+    in_use = _r2lab_in_use(model)
     machines = {
         name: machine
         for name, machine in get_provisionable_resources(model, resources).items()
         if not machine.is_provisioned
     }
-    await run_parallel_reservation_action(machines, model.provisioners, model.params.ansible, quiet=True)
+    to_book = {name: machine for name, machine in machines.items() if machine.provisioner not in in_use}
+    _book_from_now(model)
+    await run_parallel_reservation_action(to_book, model.provisioners, model.params.ansible, quiet=True, retries=1)
     results = await asyncio.gather(
         *(
             run_parallel_provisioning_action(
@@ -775,6 +847,7 @@ async def provision_machines(manager: ProvisioningManagement, resources: list[st
                 model.params.provisioning,
                 model.params.ansible,
                 quiet=True,
+                retries=1 if _is_r2lab(model, machine) else 5,
             )
             for name, machine in machines.items()
         ),
@@ -783,6 +856,40 @@ async def provision_machines(manager: ProvisioningManagement, resources: list[st
     failures = [why_it_failed(result) for result in results if isinstance(result, BaseException)]
     if failures:
         raise ToolError("\n\n".join(failures))
+
+
+def _is_r2lab(model: DeploymentModel, machine: Any) -> bool:
+    """Whether R2Lab provides this machine."""
+    provisioner = model.provisioners.get(machine.provisioner or "")
+    return provisioner is not None and str(provisioner.type) == "r2lab"
+
+
+def _r2lab_in_use(model: DeploymentModel) -> dict[str, list[str]]:
+    """The provisioned RUs and UEs of R2Lab, by provisioner."""
+    in_use: dict[str, list[str]] = defaultdict(list)
+    for name, machine in get_provisionable_resources(model).items():
+        if machine.is_provisioned and _is_r2lab(model, machine):
+            in_use[str(machine.provisioner)].append(name)
+    return in_use
+
+
+def _book_from_now(model: DeploymentModel, *, always: bool = False) -> None:
+    """Make bookings start now, unless a later start is written: IFRAN's saved model keeps the time it was first read.
+
+    ``always`` books even where ``attempt_reservation`` is off: IFRAN then skips the booking without a word.
+    """
+    for name, provisioner in model.provisioners.items():
+        start: datetime | None = getattr(provisioner.params, "start_time", None)
+        if start is None:  # nothing to book there
+            continue
+        written = provisioner.model_dump(mode="json", exclude_unset=True)
+        params = written.setdefault("params", {})
+        params.pop("end_time", None)
+        if start < datetime.now(UTC):
+            params.pop("start_time", None)
+        if always:
+            params["attempt_reservation"] = True
+        model.provisioners[name] = type(provisioner).model_validate(written)
 
 
 async def _run_on(

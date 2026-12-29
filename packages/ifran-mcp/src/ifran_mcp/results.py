@@ -37,7 +37,9 @@ class Status(BaseModel):
     nodes: list[Node]
     components: list[Component]
     running_action: str | None = Field(description="The action being run, if any")
-    next: str | None = Field(default=None, description="With no network yet, how to make one")
+    next: str | None = Field(
+        default=None, description="What to do now to bring the network up; None when nothing is left"
+    )
 
 
 class Logs(BaseModel):

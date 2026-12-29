@@ -1,14 +1,16 @@
 """Tests of an O-RAN 7.2 RU: the example network, the preparation of its machine and RU, and the chart."""
 
 import json
+from datetime import UTC, datetime, timedelta
 
 import pytest
-from ifran.deployment import MiscellaneousManagement
+from ifran.deployment import MiscellaneousManagement, UEManagement
 from ifran.models.k8s import K8SStatus
-from ifran.models.provisioning import SSHInfo
+from ifran.models.provisioning import SSHInfo, UEConnectionStatus
 from mcp.client import Client
 
 from ifran_mcp import IfranTools, build_server, fronthaul
+from ifran_mcp import tools as mcp_tools
 
 
 @pytest.fixture(autouse=True)
@@ -141,3 +143,87 @@ async def test_a_ru_refuses_a_tdd_pattern_or_antennas_it_cannot_run(tmp_path):
     slots = await check(long, deployment_model, tmp_path)
     assert any("4T4R or 4T2R, not 4T1R" in problem for problem in ports["problems"])
     assert any("at most 5 slots" in problem for problem in slots["problems"])
+
+
+async def test_the_status_leads_through_every_step_up_to_the_phones(tmp_path):
+    tools = IfranTools(None, None, tmp_path / "deployment_model.yaml")
+
+    async with Client(build_server(tools)) as client:
+
+        async def next_step():
+            return (await client.call_tool("ifran_get_status", {})).structured_content["next"]
+
+        metamodel, deployment_model = await example(client)
+        await client.call_tool("ifran_new_network", {"metamodel": metamodel, "deployment_model": deployment_model})
+        model = tools.deployment_model
+        steps = [await next_step()]
+        for machine in (*model.nodes.values(), *model.rus.values(), *model.ues.values()):
+            machine.is_provisioned = True
+        steps.append(await next_step())
+        for node in model.nodes.values():
+            node.k8s_status = K8SStatus.IN_CLUSTER
+        steps.append(await next_step())
+        for component in model.core.components.values():
+            component.is_installed = True
+        steps.append(await next_step())
+        model.miscellaneous["derived_fhi72_params"] = {"sopnode-f4": {}}
+        steps.append(await next_step())
+        for component in model.ran.components.values():
+            component.is_installed = True
+        steps.append(await next_step())
+        for phone in model.ues.values():
+            phone.connection_status = UEConnectionStatus.CONNECTED
+        assert await next_step() is None
+    calls = ["ifran_provision", "ifran_deploy(layer='kubernetes')", "ifran_deploy(layer='core')"]
+    calls += ["ifran_prepare_fronthaul", "ifran_deploy(layer='ran')", "ifran_manage_ues(operation='configure')"]
+    for step, called in zip(steps, calls, strict=True):
+        assert called in step
+    assert steps[-1].startswith("NADOR's monitoring first")
+
+
+async def test_phones_are_configured_again_after_a_change_and_never_connected_before(tmp_path, monkeypatch):
+    forced = []
+
+    async def configure(self, *, ues, quiet, force=False):
+        forced.append(force)
+        for phone in self.deployment_model.ues.values():
+            phone.connection_status = UEConnectionStatus.CONFIGURED
+
+    monkeypatch.setattr(UEManagement, "configure", configure)
+    tools = IfranTools(None, None, tmp_path / "deployment_model.yaml")
+    async with Client(build_server(tools)) as client:
+        metamodel, deployment_model = await example(client)
+        await client.call_tool("ifran_new_network", {"metamodel": metamodel, "deployment_model": deployment_model})
+        early = await client.call_tool("ifran_manage_ues", {"operation": "configure"})
+        assert "Not provisioned: qhat01" in early.content[0].text
+        tools.deployment_model.ues["qhat01"].is_provisioned = True
+        early = await client.call_tool("ifran_manage_ues", {"operation": "connect"})
+        assert "Not configured: qhat01" in early.content[0].text
+        assert (await ended(client, "ifran_manage_ues", operation="configure"))["output"] == {"qhat01": "configured"}
+        changed = await ended(client, "ifran_update_network", metamodel=metamodel.replace("000006", "000007"))
+    assert changed["state"] == "done", changed["error"]
+    assert "configure, then connect, qhat01" in changed["output"]["next"]
+    assert tools.deployment_model.ues["qhat01"].connection_status is UEConnectionStatus.NOT_CONFIGURED
+    assert forced == [True]
+
+
+async def test_r2lab_is_booked_from_now_and_never_while_it_is_in_use(tmp_path, monkeypatch):
+    booked = []
+
+    async def reserve(self, **options):
+        params = self.deployment_model.provisioners["r2lab"].params
+        booked.append((params.attempt_reservation, params.start_time > datetime.now(UTC) - timedelta(minutes=1)))
+
+    monkeypatch.setattr(mcp_tools.ProvisioningManagement, "reserve", reserve)
+    tools = IfranTools(None, None, tmp_path / "deployment_model.yaml")
+    async with Client(build_server(tools)) as client:
+        metamodel, deployment_model = await example(client)
+        await client.call_tool("ifran_new_network", {"metamodel": metamodel, "deployment_model": deployment_model})
+        params = tools.deployment_model.provisioners["r2lab"].params
+        params.start_time, params.attempt_reservation = datetime(2026, 1, 1, tzinfo=UTC), False
+        done = await ended(client, "ifran_provision", operation="reserve", resources=["benetel2"])
+        assert done["state"] == "done", done["error"]
+        tools.deployment_model.ues["qhat01"].is_provisioned = True
+        refused = await client.call_tool("ifran_provision", {"operation": "reserve", "resources": ["benetel2"]})
+    assert "would cut qhat01" in refused.content[0].text
+    assert booked == [(True, True)]

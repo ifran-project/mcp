@@ -138,7 +138,7 @@ async def prepare(manager: MiscellaneousManagement, ru: str) -> dict[str, str]:
     has_netplan = (ROLES / "netplan" / "files" / f"{node}.netplan.yaml").is_file()  # R2Lab's machines
     roles = ["fhi72", *(["netplan"] if has_netplan else [])]
     plays = [{"hosts": node, "roles": [role]} for role in roles]
-    await manager.run_playbook(plays, roles_paths=[str(ROLES)], quiet=True)
+    await manager.run_playbook(plays, roles_paths=[str(ROLES)], quiet=True, retries=2)  # a try takes minutes
 
     # The RU has no Python, and is reached through its machine. With an address, IFRAN would take it for a USRP.
     radio.ssh_info.jumphost = machine.ssh_info

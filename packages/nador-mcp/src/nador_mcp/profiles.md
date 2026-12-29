@@ -70,6 +70,8 @@ option is a problem, and the check says what to write (`list every option, e.g. 
 What each gives, to help the user choose: `rtt` and `throughput` per UE and slice, `ngap` and `pfcp` session-setup
 times, `ran_kpis` the radio side, the logs for `nador_search_logs`. Host probes are for performance investigations.
 
+`upf_transit` measures one port, its `test_port`: `nador_run_traffic` then uses that port.
+
 ## Targets
 
 One target per network function to watch, by its name in `nador://network`:
@@ -85,7 +87,8 @@ targets:
 - `category`: `core`, `ran` or `ue`; `component`: its name in the network.
 - `role` (`amf`, `smf`, `upf`, `gnb`): where packets are captured. `ngap` needs an `amf` target, `pfcp` an `smf` one,
   `rtt` and `throughput` `gnb` and `upf` ones. With a role, `container` and `interface` are required: the container is
-  usually named after the component; `eth0` is the pod network without Multus.
+  named after the component's **type**, not its name: `smf` for an SMF named `smf1`, `cucp` and `cuup` in a split RAN,
+  with any core; the check refuses another name. `eth0` is the pod network without Multus.
 - `metrics_port`: scrape the component's own metrics. Open5GS network functions and NADOR's OAI gNB charts export on
   9090. **An OAI core exports none, and an OAI gNB only with `ran_kpis` on: leave `metrics_port` out of those
   targets**, or Prometheus reports them down.

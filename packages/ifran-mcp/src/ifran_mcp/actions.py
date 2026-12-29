@@ -18,7 +18,7 @@ from ifran_mcp.serving import COLORS, PAGE, next_cursor, read_cursor
 
 log = logging.getLogger(__name__)
 
-MAX_ERROR = 3000  # characters kept of why an action failed
+MAX_ERROR = 4000  # characters kept of why an action failed: a traceback says it at its end
 
 # What an action runs: it may return what it reports, such as what a command printed on each machine.
 Work = Callable[[], Awaitable[dict[str, str] | None]]
@@ -177,7 +177,9 @@ def why_it_failed(exc: BaseException) -> str:
         if not any(text in reason for reason in reasons):
             reasons.append(text)
         error = error.__cause__
-    return "\n".join(reasons)[:MAX_ERROR]
+    text = "\n".join(reasons)
+    half = MAX_ERROR // 2
+    return text if len(text) <= MAX_ERROR else f"{text[:half]}\n[...]\n{text[-half:]}"
 
 
 def write_atomically(path: Path, text: str) -> None:

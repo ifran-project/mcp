@@ -102,7 +102,6 @@ class NadorBase:
         self.ifran_model_file = Path(ifran_model_file) if ifran_model_file else None  # read again when it changes
         self.metamodel_file = Path(metamodel_file) if metamodel_file else None
         self.model_file = Path(model_file) if model_file else None  # the monitoring model, saved after each change
-        self._deploying = False
         self._ifran_times_read: tuple[int, int | None] | None = None  # IFRAN's files' mtimes, when last read
         self.prometheus_url = prometheus_url  # None: an SSH tunnel to the control node
         self.loki_url = loki_url

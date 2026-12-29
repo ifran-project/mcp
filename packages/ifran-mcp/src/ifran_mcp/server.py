@@ -23,7 +23,10 @@ from ifran_mcp.tools import IfranTools
 INSTRUCTIONS = """\
 IFRAN deploys a 5G network: it provisions the machines if needed, deploys a Kubernetes cluster on them, then the
 core, the RIC, the RAN and the containerized UEs; COTS UEs (phones, modems) are configured, then connected.
-Read ifran_get_status first; ifran://deployment is the whole model, long: read it only for what the status lacks.
+The user says what they want, not how: work out the steps and their order yourself. ifran_get_status says what to do
+next: read it first, and again after each action, and follow it. Ask the user only for what you cannot know (a choice
+between two networks, a machine's name) and before a step that removes or reboots something.
+ifran://deployment is the whole model, long: read it only for what the status lacks.
 A new network is written as two YAML models, following ifran://guide/networks: check them with ifran_check_network
 until it finds no problem, show the user its summary and warnings, then ifran_new_network makes them the network.
 To change it later (a slice, a UE, an SMF, a gNB), ifran_update_network takes the new metamodel and keeps the machines:
@@ -35,8 +38,8 @@ ifran_get_actions(action=..., wait_seconds=100), which answers when they end. On
 Long answers (logs, actions) come in pages: pass next_cursor back as cursor for the next one.
 IFRAN only deploys and acts on the network. When another server (such as NADOR's monitoring) needs settings in the
 network, it says which ones: apply them with ifran_configure before deploying the layer. If the user wants NADOR's
-monitoring, deploy layer by layer rather than the network at once: ask which metrics first (some need RAN settings),
-then provision, kubernetes, core, ran, NADOR's monitoring, and the UEs last, so it sees them attach.
+monitoring, deploy layer by layer rather than the network at once: ask which metrics first unless they said (some need
+RAN settings), then provision, kubernetes, core, ran, NADOR's monitoring, and the UEs last, so it sees them attach.
 A gNB or DU on an O-RAN 7.2 RU (Benetel) also goes layer by layer: ifran_prepare_fronthaul comes between the core and
 the RAN, and reboots the RU, so ask the user first; ifran://examples/benetel is a whole network of this kind.
 ifran_ping pings from the UEs. Any other command on the machines or in the pods needs ifran-mcp started with

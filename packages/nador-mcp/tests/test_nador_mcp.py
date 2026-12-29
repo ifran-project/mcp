@@ -13,6 +13,7 @@ import pytest
 import yaml
 from mcp.client import Client
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from nador.artifacts import collectors
 from nador.artifacts.loki_export import log_query, ran_log_filter
 from nador.config import validate_deployment
@@ -1200,7 +1201,11 @@ async def test_a_profile_names_a_node_as_peer_once_it_has_an_address(tmp_path):
     files = ifran_files(tmp_path)
     transit = profile(metrics={"upf_transit": options("upf_transit", peer="node1", test_port=5201)})
     server = build_server(undeployed(tmp_path, **files))
-    assert "node1 has no address yet" in await error(server, "check_profile", profile=yaml.safe_dump(transit))
+    transit["targets"][0]["container"] = "amf1"
+    no_address, container = (await call(server, "check_profile", profile=yaml.safe_dump(transit)))["problems"]
+    assert "node1 has no address yet" in no_address
+    assert container == "target amf: its container is named amf, not amf1"
+    transit["targets"][0]["container"] = "amf"
     model = yaml.safe_load(files["ifran_model_file"].read_text())
     model["nodes"]["node1"]["ssh_info"]["hostname"] = "192.0.2.7"
     files["ifran_model_file"].write_text(yaml.safe_dump(model))
@@ -1292,3 +1297,40 @@ async def test_tcp_flows_names_a_secret_that_is_created_when_missing(ansible, tm
     assert nodes == ["node1"]
     assert "kubectl create secret generic packet-identity -n monitoring --from-file=key=/dev/stdin" in script
     assert "probe-tcp" in ansible.releases("install")
+
+
+async def test_a_deployment_that_fails_can_be_read_then_removed(ansible, tmp_path):
+    server = build_server(undeployed(tmp_path, **ifran_files(tmp_path)))
+    text = yaml.safe_dump(profile(metrics={"rtt": options("rtt")}))
+    ansible.fail = ("install", "monitoring-controller")
+    failed = await ended(server, await call(server, "deploy_monitoring", profile=text))
+    assert failed["state"] == "failed"
+    assert "monitoring-controller failed" in failed["error"]
+    assert "nador_remove_monitoring, then nador_deploy_monitoring" in failed["error"]
+    assert "nador_remove_monitoring first" in await error(server, "deploy_monitoring", profile=text)
+    installed = set(ansible.releases("install")) - {"monitoring-controller"}
+    ansible.fail = None
+    assert (await ended(server, await call(server, "remove_monitoring")))["state"] == "done"
+    assert installed
+    assert installed <= set(ansible.releases("uninstall"))
+    assert (await ended(server, await call(server, "deploy_monitoring", profile=text)))["state"] == "done"
+
+
+async def test_traffic_uses_the_port_that_the_one_way_probes_watch():
+    transit = options("upf_transit", peer="192.0.2.7", test_port=5299)
+    assert NadorTools(manager(profile(metrics={"upf_transit": transit})))._port_watched() == 5299
+    assert NadorTools(manager(profile()))._port_watched() is None
+
+
+async def test_an_experiment_collects_the_csi_file_when_csi_is_monitored(tmp_path, monkeypatch):
+    asked = []
+
+    class Run:
+        def __init__(self, *_, **run_options):
+            asked.append(run_options["collect_csi"])
+            raise ToolError("stop here")
+
+    monkeypatch.setattr(experiments, "ExperimentRun", Run)
+    for metrics in ({"csi": options("csi")}, {}):
+        await error(nador(metrics, runs=tmp_path), "start_experiment", name="csi")
+    assert asked == [True, False]

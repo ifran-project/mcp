@@ -8,15 +8,26 @@ from ifran.utils.utils import ReferenceNotFoundError
 from mcp.server.mcpserver.exceptions import ToolError
 from nador.config import DEFAULT_IMAGES, Metrics, validate_deployment
 from nador.deployment import MonitoringManagement
+from nador.ran_kpis import OAI_CHARTS
 from pydantic import Field
 
 from ifran_mcp import fronthaul
+from ifran_mcp.actions import why_it_failed
+from ifran_mcp.networks import PLACEHOLDER_ADDRESS
 from ifran_mcp.results import Action
 from nador_mcp import results
 from nador_mcp.base import NadorBase, charts_without_parser, peer_as_address, ran_changes_needed
 
 ProfileYAML = Annotated[str, Field(description="The monitoring profile (YAML), as nador://guide/profiles describes")]
 
+DEPLOYED_ALREADY = (
+    "Monitoring is deployed already: nador_set_metric and nador_remove_metric change it; if its deployment failed, "
+    "nador_remove_monitoring first"
+)
+AFTER_A_FAILURE = (
+    "What was installed before stays, and its logs can be searched. To try again, nador_remove_monitoring, then "
+    "nador_deploy_monitoring, without the metric whose release failed"
+)
 TCP_FLOWS_HELP = "identity_secret is the name of a Kubernetes Secret, not its value; it is created when missing"
 
 
@@ -37,28 +48,34 @@ class MonitoringTools(NadorBase):
 
         Only when no monitoring is deployed yet; afterwards nador_set_metric and nador_remove_metric change it. Deploy
         it after the RAN and before the UEs attach, so the session sniffers see them. It runs in the background (Helm
-        releases, a few minutes): follow it with nador_get_actions(action=..., wait_seconds=100).
+        releases, a few minutes): follow it with nador_get_actions(action=..., wait_seconds=100). If it fails, what was
+        installed stays and can be read (nador_search_logs), until nador_remove_monitoring removes it.
         """
-        if self._monitoring is not None or self._deploying:
-            raise ToolError("Monitoring is deployed already: nador_set_metric and nador_remove_metric change it")
+        if self._monitoring is not None:
+            raise ToolError(DEPLOYED_ALREADY)
         result, monitoring = self._check_and_build(profile)
         if not result.ok or monitoring is None:
             raise ToolError("nador_check_profile finds problems: " + "; ".join(result.problems))
-        self._deploying = True
+        # Kept from the start: what is installed can then be read, and removed if the rest fails.
+        self._monitoring = monitoring
+        self._ifran_times_read = self._ifran_file_times()
+        saved = self._save_monitoring_model()
 
         async def work() -> dict[str, str]:
-            """Deploy the monitoring, then keep it and save its model."""
+            """Deploy the monitoring, and save its model again with what was installed."""
             tcp_flows = monitoring.deployment_model.monitoring.metrics.tcp_flows
             try:
                 if tcp_flows:
                     await self._create_identity_secret(monitoring, tcp_flows.identity_secret)
                 await monitoring.deploy(quiet=True)
+            except Exception as error:
+                raise ToolError(f"{why_it_failed(error)}\n{AFTER_A_FAILURE}") from error
             finally:
-                self._deploying = False
-            self._monitoring = monitoring
-            self._ifran_times_read = self._ifran_file_times()
+                if self._monitoring is not None:  # IFRAN's network may have been read again meanwhile
+                    self._monitoring.deployment_model.monitoring = monitoring.deployment_model.monitoring
+                    self._save_monitoring_model()
             output = {"metrics": ", ".join(result.metrics), "targets": ", ".join(result.targets)}
-            if self._save_monitoring_model():
+            if saved:
                 output["model"] = str(self.model_file)
             if result.warnings:
                 output["warnings"] = "; ".join(result.warnings)
@@ -98,14 +115,14 @@ class MonitoringTools(NadorBase):
             check = results.ProfileCheck(ok=False, problems=list(problems), warnings=warnings, metrics=[], targets=[])
             return check, None
 
-        config, parse_problems = self._parse_profile(profile)
+        config, parse_problems, no_address = self._parse_profile(profile)
         if config is None:
             return refused(*parse_problems)
         network = self._network_from_ifran_files()
         ran = network.deployment_model.ran.components
         warnings += charts_without_parser(network.deployment_model, config)
         core_problems = _core_problems(network, config)
-        problems = core_problems + self._ran_problems(config)
+        problems = no_address + _wrong_containers(network, config) + core_problems + self._ran_problems(config)
         if core_problems or not all(component.is_installed for component in ran.values()):
             return refused(*problems)
         try:
@@ -144,29 +161,37 @@ class MonitoringTools(NadorBase):
             )
         return problems
 
-    def _parse_profile(self, profile: str) -> tuple[Any, list[str]]:
-        """The profile as NADOR reads it (every metric and option written out), or why it cannot be read."""
+    def _parse_profile(self, profile: str) -> tuple[Any, list[str], list[str]]:
+        """The profile as NADOR reads it (every metric and option written out), or why it cannot be read.
+
+        The last list says that upf_transit's peer has no address yet, which leaves the rest of the profile to check.
+        """
         if self._monitoring is not None:
-            return None, ["Monitoring is deployed already: nador_set_metric and nador_remove_metric change it"]
+            return None, [DEPLOYED_ALREADY], []
         try:
             data = yaml.safe_load(profile)
         except yaml.YAMLError as error:
-            return None, [f"profile: not valid YAML: {error}"]
+            return None, [f"profile: not valid YAML: {error}"], []
         if not isinstance(data, dict):
-            return None, ["profile: a mapping, with namespace, metrics and targets (nador://guide/profiles)"]
+            return None, ["profile: a mapping, with namespace, metrics and targets (nador://guide/profiles)"], []
         # NADOR asks for this image, its default one, before it watches several gNBs or UPFs.
         images = data.get("images") or {}
         if isinstance(images, dict):
             data["images"] = {"controller": DEFAULT_IMAGES["controller"]} | images
+        no_address = []
         core = (data.get("metrics") or {}).get("core") if isinstance(data.get("metrics"), dict) else None
         if isinstance(core, dict) and isinstance(core.get("upf_transit"), dict):
             model = self._network_from_ifran_files().deployment_model
-            core["upf_transit"] = peer_as_address(core["upf_transit"], model)
+            try:
+                core["upf_transit"] = peer_as_address(core["upf_transit"], model)
+            except ToolError as error:
+                no_address = [str(error)]
+                core["upf_transit"]["peer"] = str(PLACEHOLDER_ADDRESS)
         try:
-            return validate_deployment(data, source="Invalid profile", explicit=True), []
+            return validate_deployment(data, source="Invalid profile", explicit=True), [], no_address
         except ValueError as error:
             problems = [line.strip(" -") for line in str(error).splitlines()[1:]] or [str(error)]
-            return None, [f"{p} ({TCP_FLOWS_HELP})" if "identity_secret" in p else p for p in problems]
+            return None, [f"{p} ({TCP_FLOWS_HELP})" if "identity_secret" in p else p for p in problems], no_address
 
 
 def _core_problems(network: Any, config: Any) -> list[str]:
@@ -177,6 +202,23 @@ def _core_problems(network: Any, config: Any) -> list[str]:
     if not missing:
         return []
     return [f"The core is not deployed ({', '.join(missing)}): ifran_deploy(layer='core') first"]
+
+
+def _wrong_containers(network: Any, config: Any) -> list[str]:
+    """The targets whose container is not the one of IFRAN's charts, which name it after the component's type."""
+    model = network.deployment_model
+    problems = []
+    for target in config.targets:
+        components = {"core": model.core.components, "ran": model.ran.components}.get(target.category, {})
+        component = components.get(target.component)
+        if component is None or not target.container:
+            continue
+        chart = component.custom_chart_path
+        known_chart = not chart or fronthaul.has_our_chart(component) or chart.startswith(str(OAI_CHARTS))
+        name = str(component.type).replace("_", "")
+        if target.container != name and known_chart:
+            problems.append(f"target {target.component}: its container is named {name}, not {target.container}")
+    return problems
 
 
 def _attached_ues_warning(network: Any, config: Any) -> list[str]:

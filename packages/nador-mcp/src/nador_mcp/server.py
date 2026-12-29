@@ -28,6 +28,8 @@ from nador_mcp.tools import NadorTools
 INSTRUCTIONS = """\
 NADOR monitors a 5G network deployed by IFRAN (core, RAN, UEs). It never changes the network: IFRAN's MCP server
 deploys and changes it. Read the nador://network and nador://profile resources first.
+The user says what they want to see, not how: work out the steps and their order yourself, and ask only for what you
+cannot know, such as which metrics.
 With no monitoring deployed yet, ask the user which metrics to collect (or take them from the experiment they
 describe): never turn metrics on that nobody asked for. Write a profile following nador://guide/profiles for the
 network of nador://network, with those metrics and every other off, check it with nador_check_profile until it finds

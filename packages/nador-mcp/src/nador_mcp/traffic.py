@@ -87,6 +87,13 @@ class TrafficTools(NadorBase):
             self._iperf_setups[key] = iperf
         return iperf
 
+    def _port_watched(self) -> int | None:
+        """The one port that NADOR's one-way probes measure while upf_transit is monitored."""
+        if self._monitoring is None:
+            return None
+        transit = self.monitoring.deployment_model.monitoring.metrics.upf_transit
+        return transit.test_port if transit else None
+
     async def _run_iperf_test(
         self,
         iperf: Iperf,
@@ -100,7 +107,7 @@ class TrafficTools(NadorBase):
         """Run one iperf3 test; in an experiment, record it as a section timed by iperf3's report."""
         self._tests_run += 1
         name = f"{client}_{direction}_{self._tests_run}"
-        port = next(PORTS)
+        port = self._port_watched() or next(PORTS)
         await iperf.serve(port)
         called = time.time()
         report = await iperf.client(client, direction, seconds, port)

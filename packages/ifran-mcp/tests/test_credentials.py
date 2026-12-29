@@ -78,14 +78,17 @@ async def test_a_variable_that_is_not_set_is_a_problem_and_a_password_in_clear_a
     async with Client(server_on(server_files)) as client:
         models = {"metamodel": METAMODEL, "deployment_model": DEPLOYMENT_MODEL}
         missing = (await client.call_tool("ifran_check_network", models)).structured_content
+        monkeypatch.setenv("R2LAB_PASSWORD", "${R2LAB_PASSWORD}")  # what a client gives that does not know it either
+        unexpanded = (await client.call_tool("ifran_check_network", models)).structured_content
         models["deployment_model"] = DEPLOYMENT_MODEL.replace("${R2LAB_PASSWORD}", "hunter2")
         clear = (await client.call_tool("ifran_check_network", models)).structured_content
-    assert any("R2LAB_PASSWORD: not in ifran-mcp's environment" in problem for problem in missing["problems"])
+    for result in (missing, unexpanded):
+        assert any("R2LAB_PASSWORD: not in ifran-mcp's environment" in problem for problem in result["problems"])
     assert clear["ok"], clear["problems"]
     assert any("written in clear" in warning for warning in clear["warnings"])
     (record,) = (server_files / "sessions").iterdir()
     assert "hunter2" not in record.read_text()
-    recorded = json.loads(record.read_text().splitlines()[2])["arguments"]["deployment_model"]
+    recorded = json.loads(record.read_text().splitlines()[3])["arguments"]["deployment_model"]
     expected = yaml.safe_load(DEPLOYMENT_MODEL.replace("${R2LAB_PASSWORD}", "<hidden>"))
     assert yaml.safe_load(recorded) == expected  # only the password is replaced
 

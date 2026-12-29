@@ -31,8 +31,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   metrics parser, from which `ran_kpis` gets nothing.
 - `ifran-mcp`: `ifran_deploy` fails when the pods of a layer do not stay ready for 20 s, and names them. A gNB that
   crashed at start was reported as deployed, because it had been ready for a second.
+- `ifran-mcp`: `ifran_check_network` warns about an AMF that no gNB connects to, and asks for the slices of a UE only on
+  the AMF of its gNB.
+- `nador-mcp`: `nador_check_profile` refuses a target whose container is not the one of IFRAN's charts.
+- `nador-mcp`: an experiment collects the CSI file when `csi` is monitored.
 
 ### Changed
+- `ifran-mcp`: `ifran_get_status` always says what to do next (`next`), not only without a network, and both servers'
+  instructions tell the agent to work out the steps itself from what the user wants.
+- `ifran-mcp`: `ifran_manage_ues` refuses a phone that is not provisioned, or not configured before it connects, and says
+  which phones it left as they were.
+- `nador-mcp`: `nador_run_traffic` uses the `test_port` of `upf_transit` when it is monitored, the only one it measures.
 - Both servers: with no network, or no monitoring, `ifran_get_status` and `nador_get_monitoring` answer with an empty
   state and what to do next, instead of an error. `nador_check_profile` and `nador_get_ran_settings` say to make a network
   first, instead of naming a missing file.
@@ -61,6 +70,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   before the UEs), asking which metrics first. The `new_network` prompt asks about monitoring.
 
 ### Fixed
+- `ifran-mcp`: `ifran_provision` no longer books R2Lab while an RU or a phone is in use, because IFRAN powers them off
+  after a booking. It books from now, not from the past time in the saved model, and tries a refused login once.
+- `ifran-mcp`: configuring a phone again sends its new settings, and `ifran_update_network` says which phones need it.
+  IFRAN skipped a phone configured before, which kept its old slice.
+- `ifran-mcp`: `ifran_prepare_fronthaul` can run again on a machine; cloning linuxptp failed the second time.
+- `ifran-mcp`: `ifran_ping` says why a ping failed on each UE, and a long error keeps its end, where the reason is.
+- `ifran-mcp`: an environment variable that the client passed on as the text `${NAME}` counts as missing.
+- `ifran-mcp`: the check says that two Open5GS AMFs share an identity when only their pointers differ.
+- `nador-mcp`: when `nador_deploy_monitoring` fails, what it installed can be read and `nador_remove_monitoring` removes
+  it. The server forgot it. The logs can also be read while it deploys.
+- `nador-mcp`: `nador_check_profile` lists a `peer` without an address with the other problems, not alone as an error.
 - `ifran-mcp`: `ifran_check_network` accepts a network with a real RU. It said that the RU was not provisioned.
 - `ifran-mcp`: an action that fails says why, not only on which machine, and provisioning gives the reason of each
   machine that failed instead of the first one's name.

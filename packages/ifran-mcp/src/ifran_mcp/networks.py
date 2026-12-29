@@ -303,7 +303,8 @@ def _extra_checks(
     zmq_problems, zmq_warnings = _check_ocudu_zmq(metamodel, model, nodes)
     problems += zmq_problems
     warnings += zmq_warnings + _unused_ric_warning(metamodel)
-    warnings += _unserved_slices(metamodel, model) + _overlapping_dnns(metamodel) + _shared_guamis(metamodel)
+    warnings += _unserved_slices(metamodel, model) + _overlapping_dnns(metamodel)
+    warnings += _unused_amfs(metamodel) + _shared_guamis(metamodel, model)
     return problems, warnings
 
 
@@ -367,7 +368,9 @@ def _unserved_slices(metamodel: MetaModel, model: DeploymentModel) -> list[str]:
     for ue_name, ue in metamodel.ues.items():
         cells = [name for name in ue.config.gnbs if name in ran]
         cus = [str(cu) for name in cells if (cu := getattr(ran[name].config, "cu_cp", None))]
-        listing = {name: ran[name].config for name in cells + cus if name in ran} | by_type["amf"]
+        served_by = {name: ran[name].config for name in cells + cus if name in ran}
+        amfs = {str(amf) for config in served_by.values() if (amf := getattr(config, "amf", None))}
+        listing = served_by | {name: config for name, config in by_type["amf"].items() if name in amfs or not amfs}
         for slice_name in dict.fromkeys(s.snssai for s in ue.config.subscriptions):
             gaps = _lists_without_slice(slice_name, listing) + _lists_without_slice(
                 slice_name, by_type["nssf"], nssf_fields
@@ -414,16 +417,30 @@ def _overlapping_dnns(metamodel: MetaModel) -> list[str]:
     ]
 
 
-def _shared_guamis(metamodel: MetaModel) -> list[str]:
-    """AMFs with the same identity (GUAMI): each AMF gets IFRAN's default one unless guamiList says otherwise."""
+def _unused_amfs(metamodel: MetaModel) -> list[str]:
+    """AMFs that no gNB, CU or CU-CP connects to: each of these connects to one AMF only."""
+    used = {str(getattr(c.config, "amf", None)) for c in metamodel.ran.components.values() if c.type in AMF_CLIENTS}
+    amfs = [name for name, c in layer_components(metamodel, "core").items() if str(c.type) == "amf"]
+    return [
+        f"AMF {name}: no gNB, CU or CU-CP connects to it. Each connects to one AMF (config.amf): with a single gNB, "
+        "one AMF serves every slice, with an SMF and a UPF for each"
+        for name in amfs
+        if name not in used
+    ]
+
+
+def _shared_guamis(metamodel: MetaModel, model: DeploymentModel) -> list[str]:
+    """AMFs with the same identity (GUAMI) once deployed: IFRAN's default one unless guamiList says otherwise."""
+    ignores_pointer = str(model.core.implementation) == "open5gs"  # IFRAN leaves it out of Open5GS's configuration
     guamis: dict[tuple[Any, ...], list[str]] = defaultdict(list)
     for name, component in layer_components(metamodel, "core").items():
         for guami in getattr(component.config, "guamiList", None) or []:
-            key = (str(guami.plmnId.plmnId), guami.amfRegionId, guami.amfSetId, guami.amfPointer)
+            pointer = "not used" if ignores_pointer else guami.amfPointer
+            key = (str(guami.plmnId.plmnId), guami.amfRegionId, guami.amfSetId, pointer)
             guamis[key].append(name)
     return [
         f"AMFs {', '.join(names)} share the GUAMI (region {key[1]}, set {key[2]}, pointer {key[3]}): give each its own "
-        "config.guamiList"
+        "amfSetId or amfRegionId in config.guamiList"
         for key, names in guamis.items()
         if len(names) > 1
     ]
@@ -676,3 +693,17 @@ def blocked_changes(old: MetaModel, new: MetaModel, model: DeploymentModel) -> d
                 if installed[layer]:
                     blocked[layer].append(f"{part} change, and {layer} runs with the current ones")
     return dict(blocked)
+
+
+def phones_to_configure_again(old: MetaModel, new: MetaModel) -> list[str]:
+    """The COTS UEs whose settings or slices differ in the new metamodel."""
+    return [
+        name
+        for name, ue in new.ues.items()
+        if ue.type is UEType.COTS
+        and name in old.ues
+        and (
+            ue != old.ues[name]
+            or any(old.slices.get(s.snssai) != new.slices[s.snssai] for s in ue.config.subscriptions)
+        )
+    ]

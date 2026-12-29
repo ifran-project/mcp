@@ -304,7 +304,7 @@ async def test_provision_and_unprovision_run_as_actions_on_known_machines(tools,
     assert unknown.is_error
     assert "Unknown provisionable resources: ['node9']" in unknown.content[0].text
     assert everything.is_error  # unprovision names its machines
-    assert CALLS == [("reserve", None, {"quiet": True}), ("unprovision", ["node2"], {"quiet": True})]
+    assert CALLS == [("reserve", None, {"quiet": True, "retries": 1}), ("unprovision", ["node2"], {"quiet": True})]
     assert {node["name"]: node["provisioner"] for node in status["nodes"]}["node1"] == "bi"
 
 
@@ -597,11 +597,13 @@ class FakeUEs(BaseManagement):
 
 
 class FakePings(BaseManagement):
-    """IFRAN's UE manager when only ``sim_ue`` gets replies: a UE whose command failed has no output."""
+    """IFRAN's UE manager when only ``sim_ue`` gets replies: the command fails on the others."""
 
     async def run_command(self, **kwargs):
         CALLS.append(("ping", kwargs))
-        return {ue: "5 received" for ue in kwargs["components"] if ue == "sim_ue"}
+        if kwargs["components"] != ["sim_ue"]:
+            raise RuntimeError("ping: SO_BINDTODEVICE oaitun_ue1: No such device")
+        return {"sim_ue": "5 received"}
 
 
 async def test_ping_needs_no_allowed_commands_and_reports_each_ue(tools, monkeypatch):
@@ -612,11 +614,11 @@ async def test_ping_needs_no_allowed_commands_and_reports_each_ue(tools, monkeyp
         started = await client.call_tool("ifran_ping", arguments)
         ended = await until_ended(client, started.structured_content["action"])
     command = ["ping", "-I", "oaitun_ue1", "-c", "5", "11.1.1.1"]
-    options = {"flatten": False, "quiet": True, "retries": 1, "ignore_failures": True}
-    assert [("ping", {"command": command, "components": ["sim_ue", "sim_ue2"], **options})] == CALLS
+    options = {"command": command, "flatten": False, "quiet": True, "retries": 1}
+    assert [("ping", {"components": [ue], **options}) for ue in ("sim_ue", "sim_ue2")] == CALLS
     assert ended["state"] == "done"
     assert ended["output"]["sim_ue"] == "5 received"
-    assert ended["output"]["sim_ue2"].startswith("failed: no reply from 11.1.1.1")
+    assert ended["output"]["sim_ue2"] == "failed: ping: SO_BINDTODEVICE oaitun_ue1: No such device"
 
 
 @pytest.mark.parametrize(
