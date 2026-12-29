@@ -100,9 +100,10 @@ and about DNN pools that overlap.
 
 ### Identities that must differ
 
-These come from IFRAN's split tutorial ("each DU has its own Cell ID and PCI"). The check refuses the first three:
+These come from IFRAN's split tutorial ("each DU has its own Cell ID and PCI"). The check refuses the next two, and warns
+about the others:
 
-- **gNB IDs:** each gnb, cu and cu_cp has its own `config.gnbId` (default 1).
+- **gNB IDs:** each gnb, cu and cu_cp should have its own `config.gnbId` (default 1).
 - **DU IDs and cells:** the DUs of one CU or CU-CP each have their own `config.gnbDuId` (default 1) and
   `config.nrCellId` (default 1).
 - **SUPIs:** each UE has its own `config.supi` (15 digits).
@@ -263,7 +264,8 @@ need one. A monolithic `gnb` takes the example's DU settings, as they are.
 
 **Deploy it layer by layer**: `ifran_provision`, `kubernetes`, `core`, then `ifran_prepare_fronthaul(ru=...)`, then `ran`.
 Preparing changes the machine's network and CPU settings and reboots the RU, which takes minutes: ask the user first. The
-RAN is refused until it is done, and it is to do again after the machine or its cluster is deployed again.
+RAN is refused until it is done, and it is to do again after the machine or its cluster is deployed again, or after a
+change of the radio settings (frequency, bandwidth, TDD pattern, antennas) or of `miscellaneous.fronthaul`.
 
 ## How to work
 

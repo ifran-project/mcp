@@ -175,6 +175,14 @@ async def test_identities_roles_and_provisioners_are_checked(empty):
     assert any(w.startswith("vm-ues runs nothing with the roles ['ric']") for w in result["warnings"])
 
 
+async def test_gnbs_with_the_same_id_are_a_warning(empty):
+    metamodel = changed(METAMODEL, "    cucp: {type: cu_cp}\n", "    cucp: {type: cu_cp}\n    gnb: {type: gnb}\n")
+    async with Client(build_server(empty)) as client:
+        result = await check(client, metamodel)
+    assert result["ok"], result["problems"]
+    assert "gNBs, CUs and CU-CPs must differ in gnbId: cucp, gnb share 1" in result["warnings"]
+
+
 async def test_ocudu_over_zmq_takes_one_ue_per_du_and_bigger_vms(empty):
     async with Client(build_server(empty)) as client:
         two = await check(client, ZMQ_METAMODEL, ZMQ_DEPLOYMENT_MODEL)

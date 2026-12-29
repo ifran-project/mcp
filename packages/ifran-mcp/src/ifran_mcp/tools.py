@@ -5,11 +5,13 @@ Each action builds an IFRAN manager from the server's two models, as a notebook 
 
 import asyncio
 import logging
+import re
 import traceback
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from importlib.resources import files
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar, cast
 
@@ -503,7 +505,7 @@ class IfranTools:
         and cuts whoever else uses it. It runs the Ansible roles of IFRAN's examples/benetel: SR-IOV interfaces and
         their Kubernetes plugin, interrupts, CPU settings and PTP on the machine, then the RU's configuration, from
         miscellaneous.fronthaul in the deployment model and the cell's radio settings. Run it again after the cluster
-        or the machine is deployed again, or after a change of these settings.
+        or the machine is deployed again, or after a change of these settings: the RAN is refused until then.
         """
         _refuse_unknown([ru], list(self.deployment_model.rus), "RU")
 
@@ -538,21 +540,22 @@ class IfranTools:
             Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9.:-]*$", max_length=253, description="The address or name to ping"),
         ],
         interface: Annotated[
-            str,
+            str | None,
             Field(
                 pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$",
                 max_length=15,
-                description="The UEs' tunnel interface (oaitun_ue1, tun_srsue...), so the ping crosses the 5G network",
+                description="Only to choose among a UE's several sessions: the interface to ping through, such as "
+                "oaitun_ue1; found on each UE when not given",
             ),
-        ],
+        ] = None,
         count: Annotated[int, Field(ge=1, le=60, description="Echo requests to send, one a second")] = 5,
     ) -> Action:
         """Ping an address from UEs, through their 5G session: containerized UEs in their pod, COTS ones over SSH.
 
+        Each UE pings through the interface that has an address of its DNN, so the ping crosses the 5G network.
         ifran_get_actions gives what ping printed on each UE, or says that it failed there.
         """
         over_ssh, in_pods = self._command_targets("ues", ues)
-        command = ["ping", "-I", interface, "-c", str(count), destination]
 
         async def run(base: BaseManagement) -> dict[str, str]:
             """Ping from every UE; one that fails does not hide the others."""
@@ -560,8 +563,16 @@ class IfranTools:
             async def ping_from(ue: str) -> str:
                 """What ping printed on this UE, or why it failed: unreachable, no such interface, no reply..."""
                 pods: dict[HelmLayer, list[str]] = {layer: [ue] for layer, names in in_pods.items() if ue in names}
+
+                async def on_ue(*command: str) -> str:
+                    """What the command printed on this UE."""
+                    return (await _run_on(base, list(command), [ue] if ue in over_ssh else [], pods, retries=1))[ue]
+
                 try:
-                    return (await _run_on(base, command, [ue] if ue in over_ssh else [], pods, retries=1))[ue]
+                    through = interface or _session_interface(
+                        await on_ue("ip", "-o", "-4", "addr"), networks.ue_address_pools(base.metamodel, ue)
+                    )
+                    return await on_ue("ping", "-I", through, "-c", str(count), destination)
                 except Exception as exc:  # IFRAN's error has what Ansible or ping printed
                     return f"failed: {why_it_failed(exc)}"
 
@@ -710,12 +721,13 @@ class IfranTools:
         return f"NADOR's monitoring first, if the user wants it, then {', then '.join(steps)}" if steps else None
 
     def _refuse_unprepared_rus(self) -> None:
-        """Refuse to deploy a gNB or DU whose O-RAN 7.2 RU is not prepared: its pod would never start."""
+        """Refuse to deploy a gNB or DU whose O-RAN 7.2 RU is not prepared with its settings: it would not work."""
         rus = fronthaul.not_prepared(self.metamodel, self.deployment_model)
         if rus:
             raise ToolError(
-                f"O-RAN 7.2 RUs not prepared: {', '.join(rus)}. Deploy layer by layer: ifran_provision, then "
-                "ifran_deploy of kubernetes and core, then ifran_prepare_fronthaul of each RU, then ifran_deploy of ran"
+                f"O-RAN 7.2 RUs not prepared with the network's settings: {', '.join(rus)}. Deploy layer by layer: "
+                "ifran_provision, then ifran_deploy of kubernetes and core, then ifran_prepare_fronthaul of each RU, "
+                "then ifran_deploy of ran"
             )
 
     async def _refuse_failing_pods(self, base: BaseManagement, layer: HelmLayer) -> None:
@@ -916,6 +928,14 @@ async def _run_on(
                 command=command, components=components, flatten=False, quiet=True, **options
             )
     return {name: str(text)[-MAX_OUTPUT:] for name, text in printed.items()}
+
+
+def _session_interface(addresses: str, pools: list[IPv4Network]) -> str:
+    """The interface with an address in one of the UE's ``pools``, in what ``ip -o -4 addr`` printed."""
+    for interface, address in re.findall(r"^\d+: (\S+)\s+inet ([\d.]+)", addresses, re.MULTILINE):
+        if any(IPv4Address(address) in pool for pool in pools):
+            return interface
+    raise ToolError(f"no 5G session: no interface has an address in {', '.join(map(str, pools))}")
 
 
 def _install_state(installed: bool) -> str:

@@ -621,6 +621,35 @@ async def test_ping_needs_no_allowed_commands_and_reports_each_ue(tools, monkeyp
     assert ended["output"]["sim_ue2"] == "failed: ping: SO_BINDTODEVICE oaitun_ue1: No such device"
 
 
+ADDRESSES = """\
+1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
+3: eth0    inet 10.244.1.7/24 brd 10.244.1.255 scope global eth0\\       valid_lft forever preferred_lft forever
+"""
+
+
+async def test_ping_finds_the_interface_of_each_ue_s_session(tools, monkeypatch):
+    class FakeSessions(BaseManagement):
+        """IFRAN's UE manager when only ``sim_ue`` has a session."""
+
+        async def run_command(self, command, components, **_):
+            CALLS.append(command)
+            (ue,) = components
+            session = "4: tun_srsue    inet 11.1.1.2/24 scope global tun_srsue\n" if ue == "sim_ue" else ""
+            return {ue: ADDRESSES + session if command[0] == "ip" else "5 received"}
+
+    monkeypatch.setitem(mcp_tools.MANAGERS, "ues", FakeSessions)
+    monkeypatch.setattr(tools, "_command_targets", lambda _target, names: ([], {"ues": names}))
+    tools.metamodel.ues["sim_ue2"] = tools.metamodel.ues["sim_ue"].model_copy(deep=True)
+    async with Client(build_server(tools)) as client:
+        started = await client.call_tool("ifran_ping", {"ues": ["sim_ue", "sim_ue2"], "destination": "11.1.1.1"})
+        ended = await until_ended(client, started.structured_content["action"])
+    assert ended["output"]["sim_ue"] == "5 received"
+    assert ended["output"]["sim_ue2"] == "failed: no 5G session: no interface has an address in 11.1.1.0/24"
+    assert [command for command in CALLS if command[0] == "ping"] == [
+        ["ping", "-I", "tun_srsue", "-c", "5", "11.1.1.1"]
+    ]
+
+
 @pytest.mark.parametrize(
     "wrong",
     [

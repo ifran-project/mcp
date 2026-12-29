@@ -38,7 +38,7 @@ default, `~/ifran/ansible-runner`.
 | `ifran_deploy`, `ifran_remove` | deploy or remove the whole `network`, in order (deploying it provisions its machines first), or one layer: `kubernetes`, `core`, `ric`, `ran` or `ues` (containerized UEs) |
 | `ifran_manage_ues` | configure, connect or disconnect COTS UEs |
 | `ifran_manage_subscribers` | register or unregister UEs in the core |
-| `ifran_ping` | ping an address from UEs, through their tunnel interface |
+| `ifran_ping` | ping an address from UEs, through the interface of their 5G session, which it finds |
 | `ifran_run_command` | run a command on nodes or RUs over SSH, on UEs (COTS ones over SSH, containerized ones in their pod) or in the pods of core, RIC and RAN components; only with `--allow-commands` |
 
 Each tool's name starts with `ifran_`, so an agent connected to other servers, such as `nador-mcp`, can tell them
@@ -115,9 +115,10 @@ notebook does by hand. `ifran_prepare_fronthaul` runs the same Ansible roles: SR
 and PTP on the machine, then the RU's configuration, followed by its reboot. It takes the interfaces and the VLAN from
 `miscellaneous.fronthaul` in the deployment model, and the radio settings from the metamodel, so that the RU and the DU
 always agree. An OAI gNB or DU then gets a chart that drives the RU, with the metrics parser that NADOR's `ran_kpis`
-needs. `ifran_deploy` refuses the RAN until the RU is prepared.
+needs. `ifran_deploy` refuses the RAN until the RU is prepared, and again when these settings change after it.
 
-The roles are copied from IFRAN's example, because IFRAN's package does not contain them. The chart renders, but has not
+The roles are copied from IFRAN's example, because IFRAN's package does not contain them. This is temporary, until IFRAN has a
+design for the preparation of radios. The chart renders, but has not
 run on the machines yet.
 
 ## From a notebook

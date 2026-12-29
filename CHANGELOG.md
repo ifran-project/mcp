@@ -16,8 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Both servers: the session record hides the passwords and tokens written in a call's arguments.
 
 ### Added
+- `nador-mcp`: a profile can be as short as `metrics: [rtt, throughput]`. The other metrics are off, the options left out
+  take their defaults, and the targets are found in the network.
 - `ifran-mcp`: `ifran_prepare_fronthaul` prepares a Benetel RU and the machine of its gNB or DU with the Ansible roles of
-  IFRAN's `examples/benetel`. The RAN is refused until it is done.
+  IFRAN's `examples/benetel`. The RAN is refused until it is done, and again when the radio settings change after it.
 - `ifran-mcp`: an OAI gNB or DU on an O-RAN 7.2 RU gets a chart with the fronthaul of IFRAN's example and the metrics
   parser of NADOR's charts.
 - `ifran-mcp`: `ifran://examples/benetel` is a whole network on a Benetel RU of R2Lab, and the guide explains it.
@@ -37,6 +39,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `nador-mcp`: an experiment collects the CSI file when `csi` is monitored.
 
 ### Changed
+- `ifran-mcp`: `ifran_ping` finds the interface of each UE's 5G session, so `interface` is optional.
+- `ifran-mcp`: gNBs that share a `gnbId` are a warning of `ifran_check_network`, no longer a problem.
 - `ifran-mcp`: `ifran_get_status` always says what to do next (`next`), not only without a network, and both servers'
   instructions tell the agent to work out the steps itself from what the user wants.
 - `ifran-mcp`: `ifran_manage_ues` refuses a phone that is not provisioned, or not configured before it connects, and says
@@ -74,6 +78,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   after a booking. It books from now, not from the past time in the saved model, and tries a refused login once.
 - `ifran-mcp`: configuring a phone again sends its new settings, and `ifran_update_network` says which phones need it.
   IFRAN skipped a phone configured before, which kept its old slice.
+- `ifran-mcp`: `ifran_prepare_fronthaul` keeps the MAC addresses of the SR-IOV interfaces it creates, as IFRAN's branch
+  `benetel-vf-mac` does. udev could rewrite them, which left the DU without uplink from the RU.
 - `ifran-mcp`: `ifran_prepare_fronthaul` can run again on a machine; cloning linuxptp failed the second time.
 - `ifran-mcp`: `ifran_ping` says why a ping failed on each UE, and a long error keeps its end, where the reason is.
 - `ifran-mcp`: an environment variable that the client passed on as the text `${NAME}` counts as missing.

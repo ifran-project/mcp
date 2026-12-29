@@ -281,9 +281,8 @@ def _extra_checks(
     if master is not None and master not in model.nodes:
         problems.append(f"params.k8s.master_node: {master!r} is not a node; nodes: {sorted(model.nodes)}")
     ran = metamodel.ran.components
-    problems += _shared_values(
-        "gNBs, CUs and CU-CPs", {n: c.config.gnbId for n, c in ran.items() if c.type in AMF_CLIENTS}, "gnbId"
-    )
+    gnb_ids = {name: component.config.gnbId for name, component in ran.items() if component.type in AMF_CLIENTS}
+    warnings += _shared_values("gNBs, CUs and CU-CPs", gnb_ids, "gnbId")
     dus_by_cu: dict[str, dict[str, Any]] = defaultdict(dict)
     for name, component in ran.items():
         if component.type is RANComponentType.DU:
@@ -415,6 +414,12 @@ def _overlapping_dnns(metamodel: MetaModel) -> list[str]:
         for b, net_b in pools[i + 1 :]
         if net_a.overlaps(net_b)
     ]
+
+
+def ue_address_pools(metamodel: MetaModel, ue: str) -> list[ipaddress.IPv4Network]:
+    """The address pools of the DNNs a UE subscribes to: its 5G sessions have their addresses there."""
+    subscriptions = metamodel.ues[ue].config.subscriptions
+    return [metamodel.slices[s.snssai].dnns[s.dnn].ipv4Network for s in subscriptions]
 
 
 def _unused_amfs(metamodel: MetaModel) -> list[str]:

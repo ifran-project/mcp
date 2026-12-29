@@ -1,12 +1,14 @@
 """Deploying NADOR's monitoring on a network IFRAN brought up, from a profile checked first."""
 
 import json
+from collections import defaultdict
 from typing import Annotated, Any
 
 import yaml
+from ifran.models.deployment import DeploymentModel
 from ifran.utils.utils import ReferenceNotFoundError
 from mcp.server.mcpserver.exceptions import ToolError
-from nador.config import DEFAULT_IMAGES, Metrics, validate_deployment
+from nador.config import DEFAULT_IMAGES, GROUP_OF, Metrics, profile_key, validate_deployment
 from nador.deployment import MonitoringManagement
 from nador.ran_kpis import OAI_CHARTS
 from pydantic import Field
@@ -28,6 +30,7 @@ AFTER_A_FAILURE = (
     "What was installed before stays, and its logs can be searched. To try again, nador_remove_monitoring, then "
     "nador_deploy_monitoring, without the metric whose release failed"
 )
+METRICS_PORT = 9090  # where Open5GS and the parser of NADOR's OAI charts export their metrics
 TCP_FLOWS_HELP = "identity_secret is the name of a Kubernetes Secret, not its value; it is created when missing"
 
 
@@ -37,9 +40,10 @@ class MonitoringTools(NadorBase):
     def check_profile(self, profile: ProfileYAML) -> results.ProfileCheck:
         """Check a monitoring profile against the network IFRAN deployed, without deploying anything.
 
-        It parses the profile as NADOR does (every metric written out, every option), finds each target in the
-        network, and says which RAN settings ran_kpis or csi need first (as ifran_configure arguments). It answers
-        with the problems to fix, warnings, and the metrics and targets it would deploy. Read nador://guide/profiles.
+        The profile can be as short as metrics: [rtt, throughput]: the other metrics are off, the options left out take
+        their defaults, and the targets are found in the network. It parses the profile as NADOR does, and says which
+        RAN settings ran_kpis or csi need first (as ifran_configure arguments). It answers with the problems to fix,
+        warnings, and the metrics and targets it would deploy. Read nador://guide/profiles.
         """
         return self._check_and_build(profile)[0]
 
@@ -162,7 +166,7 @@ class MonitoringTools(NadorBase):
         return problems
 
     def _parse_profile(self, profile: str) -> tuple[Any, list[str], list[str]]:
-        """The profile as NADOR reads it (every metric and option written out), or why it cannot be read.
+        """The profile as NADOR reads it, with the targets it leaves out, or why it cannot be read.
 
         The last list says that upf_transit's peer has no address yet, which leaves the rest of the profile to check.
         """
@@ -174,10 +178,10 @@ class MonitoringTools(NadorBase):
             return None, [f"profile: not valid YAML: {error}"], []
         if not isinstance(data, dict):
             return None, ["profile: a mapping, with namespace, metrics and targets (nador://guide/profiles)"], []
-        # NADOR asks for this image, its default one, before it watches several gNBs or UPFs.
-        images = data.get("images") or {}
-        if isinstance(images, dict):
-            data["images"] = {"controller": DEFAULT_IMAGES["controller"]} | images
+        try:
+            self._complete(data)
+        except ValueError as error:
+            return None, [str(error)], []
         no_address = []
         core = (data.get("metrics") or {}).get("core") if isinstance(data.get("metrics"), dict) else None
         if isinstance(core, dict) and isinstance(core.get("upf_transit"), dict):
@@ -188,10 +192,62 @@ class MonitoringTools(NadorBase):
                 no_address = [str(error)]
                 core["upf_transit"]["peer"] = str(PLACEHOLDER_ADDRESS)
         try:
-            return validate_deployment(data, source="Invalid profile", explicit=True), [], no_address
+            return validate_deployment(data, source="Invalid profile"), [], no_address
         except ValueError as error:
             problems = [line.strip(" -") for line in str(error).splitlines()[1:]] or [str(error)]
             return None, [f"{p} ({TCP_FLOWS_HELP})" if "identity_secret" in p else p for p in problems], no_address
+
+    def _complete(self, profile: dict[str, Any]) -> None:
+        """Write in a profile what it may leave out: the groups of its metrics, its targets, the controller's image."""
+        if isinstance(profile.get("metrics"), list):
+            profile["metrics"] = _by_group(profile["metrics"])
+        if "targets" not in profile:
+            model = self._network_from_ifran_files().deployment_model
+            profile["targets"] = _usual_targets(model, profile.get("metrics"))
+        # NADOR asks for this image, its default one, before it watches several gNBs or UPFs.
+        images = profile.get("images") or {}
+        if isinstance(images, dict):
+            profile["images"] = {"controller": DEFAULT_IMAGES["controller"]} | images
+
+
+def _by_group(metrics: list[Any]) -> dict[str, dict[str, Any]]:
+    """The metrics of a short profile, names or ``{name: options}``, written by group as NADOR reads them."""
+    groups: dict[str, dict[str, Any]] = defaultdict(dict)
+    for item in metrics:
+        for name, options in (item if isinstance(item, dict) else {str(item): True}).items():
+            if name not in GROUP_OF:
+                raise ValueError(f"metrics: unknown metric {name!r}; metrics: {', '.join(GROUP_OF)}")
+            groups[GROUP_OF[name]][profile_key(name)] = options
+    return dict(groups)
+
+
+def _usual_targets(model: DeploymentModel, metrics: Any) -> list[dict[str, Any]]:
+    """What a profile without targets watches: the AMFs, SMFs, UPFs and the RAN's end of N3, and OAI's RAN KPIs."""
+    ran_metrics = metrics.get("ran") if isinstance(metrics, dict) else None
+    ran_kpis = isinstance(ran_metrics, dict) and ran_metrics.get("ran_kpis") not in (None, False)
+    targets = [
+        _target("core", name, component, role=str(component.type), exports=str(component.implementation) == "open5gs")
+        for name, component in model.core.components.items()
+        if str(component.type) in ("amf", "smf", "upf")
+    ]
+    for name, component in model.ran.components.items():
+        role = "gnb" if str(component.type) in ("gnb", "cu", "cu_up") else None
+        exports = ran_kpis and str(component.implementation) == "oai"
+        if role or exports:
+            targets.append(_target("ran", name, component, role=role, exports=exports))
+    return targets
+
+
+def _target(category: str, name: str, component: Any, *, role: str | None, exports: bool) -> dict[str, Any]:
+    """The target of one component: where its packets are captured, if it has a role, and where it exports metrics."""
+    target: dict[str, Any] = {"category": category, "component": name}
+    if role:
+        if component.multus.enabled:
+            raise ValueError(f"targets: {name} uses Multus: write the targets, with the interface to capture on")
+        target |= {"role": role, "container": str(component.type).replace("_", ""), "interface": "eth0"}
+    if exports:
+        target["metrics_port"] = METRICS_PORT
+    return target
 
 
 def _core_problems(network: Any, config: Any) -> list[str]:

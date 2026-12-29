@@ -71,7 +71,7 @@ async def test_the_example_is_prepared_before_its_ran_is_deployed(tmp_path, play
         await client.call_tool("ifran_new_network", {"metamodel": metamodel, "deployment_model": deployment_model})
         for layer in ("ran", "network"):
             refused = await client.call_tool("ifran_deploy", {"layer": layer})
-            assert "O-RAN 7.2 RUs not prepared: benetel2" in refused.content[0].text
+            assert "O-RAN 7.2 RUs not prepared with the network's settings: benetel2" in refused.content[0].text
         early = await ended(client, "ifran_prepare_fronthaul", ru="benetel2")
         assert "sopnode-f4 is not in the Kubernetes cluster" in early["error"]
 
@@ -145,7 +145,42 @@ async def test_a_ru_refuses_a_tdd_pattern_or_antennas_it_cannot_run(tmp_path):
     assert any("at most 5 slots" in problem for problem in slots["problems"])
 
 
-async def test_the_status_leads_through_every_step_up_to_the_phones(tmp_path):
+async def test_a_ru_is_prepared_again_after_its_radio_settings_change(tmp_path, playbooks, monkeypatch):
+    tools = IfranTools(None, None, tmp_path / "deployment_model.yaml")
+
+    async def not_prepared():
+        """The RUs to prepare, for a server that starts now, from the saved files."""
+        restarted = IfranTools.from_files(tools.metamodel_file, tools.deployment_model_file)
+        return fronthaul.not_prepared(restarted.metamodel, restarted.deployment_model)
+
+    async with Client(build_server(tools)) as client:
+        metamodel, deployment_model = await example(client)
+        await client.call_tool("ifran_new_network", {"metamodel": metamodel, "deployment_model": deployment_model})
+        tools.deployment_model.nodes["sopnode-f4"].k8s_status = K8SStatus.IN_CLUSTER
+        tools.deployment_model.rus["benetel2"].is_provisioned = True
+        assert (await ended(client, "ifran_prepare_fronthaul", ru="benetel2"))["state"] == "done"
+        assert await not_prepared() == []
+        same_radio = metamodel.replace("prachConfigurationIndex: 152", "prachConfigurationIndex: 151")
+        await ended(client, "ifran_update_network", metamodel=same_radio)
+        assert await not_prepared() == []  # the RU's configuration does not hold it
+        fewer_antennas = metamodel.replace("numberOfRxPorts: 4", "numberOfRxPorts: 2")
+        await ended(client, "ifran_update_network", metamodel=fewer_antennas)
+        assert await not_prepared() == ["benetel2"]
+        refused = await client.call_tool("ifran_deploy", {"layer": "ran"})
+        assert "not prepared with the network's settings: benetel2" in refused.content[0].text
+
+        async def broken(self, playbook, **options):
+            raise RuntimeError("unreachable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(MiscellaneousManagement, "run_playbook", broken)
+            assert (await ended(client, "ifran_prepare_fronthaul", ru="benetel2"))["state"] == "failed"
+        assert await not_prepared() == ["benetel2"]  # a preparation that fails does not count
+        assert (await ended(client, "ifran_prepare_fronthaul", ru="benetel2"))["state"] == "done"
+        assert await not_prepared() == []
+
+
+async def test_the_status_leads_through_every_step_up_to_the_phones(tmp_path, playbooks):
     tools = IfranTools(None, None, tmp_path / "deployment_model.yaml")
 
     async with Client(build_server(tools)) as client:
@@ -166,7 +201,8 @@ async def test_the_status_leads_through_every_step_up_to_the_phones(tmp_path):
         for component in model.core.components.values():
             component.is_installed = True
         steps.append(await next_step())
-        model.miscellaneous["derived_fhi72_params"] = {"sopnode-f4": {}}
+        await ended(client, "ifran_prepare_fronthaul", ru="benetel2")
+        model = tools.deployment_model
         steps.append(await next_step())
         for component in model.ran.components.values():
             component.is_installed = True

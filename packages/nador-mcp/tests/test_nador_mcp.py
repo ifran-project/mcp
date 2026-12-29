@@ -26,6 +26,7 @@ from support import manager, matrix, network, options, profile
 from ifran_mcp import fronthaul
 from ifran_mcp.serving import PAGE
 from nador_mcp import NadorTools, base, build_server, experiments, handover
+from nador_mcp import monitoring as monitoring_tools
 from nador_mcp import server as mcp_server
 from nador_mcp import tools as mcp_tools
 from nador_mcp import traffic as traffic_tools
@@ -953,7 +954,7 @@ async def test_only_the_last_run_read_is_kept_in_memory(tmp_path):
 def test_the_example_profile_of_the_guide_is_one_nador_accepts():
     guide = (Path(mcp_tools.__file__).parent / "profiles.md").read_text()
     example = re.search(r"## Example.*?```yaml\n(.*?)```", guide, re.DOTALL).group(1)
-    validate_deployment(yaml.safe_load(example), explicit=True)  # every metric and option written out
+    validate_deployment(yaml.safe_load(example))
 
 
 async def test_windows_are_summarized_and_compared_as_the_agent_chooses(tmp_path):
@@ -1041,14 +1042,65 @@ async def test_a_profile_is_checked_against_the_network_before_anything_is_deplo
     assert good["ok"], good["problems"]
     assert good["metrics"] == ["rtt"]
     assert "gnb (gnb)" in good["targets"]
-    unwritten = profile(metrics={"ngap": True})
-    del unwritten["metrics"]["host"]["logs"]
-    missing = await call(server, "check_profile", profile=yaml.safe_dump(unwritten))
-    assert any("ngap: list every option" in p for p in missing["problems"])
-    assert any("metrics.host.logs: write true, false or its options" in p for p in missing["problems"])
     unknown = profile(targets=[{**PROFILE_TARGETS["gnb"], "component": "gnb9"}])
     assert not (await call(server, "check_profile", profile=yaml.safe_dump(unknown)))["ok"]
     assert "not valid YAML" in (await call(server, "check_profile", profile="metrics: ["))["problems"][0]
+
+
+async def test_a_short_profile_names_its_metrics_and_the_targets_are_found(ansible, tmp_path):
+    tools = undeployed(tmp_path, **ifran_files(tmp_path))
+    server = build_server(tools)
+    short = "metrics: [throughput, ran_logs, {rtt: {packet_pairing: true}}]"
+    checked = await call(server, "check_profile", profile=short)
+    assert checked["ok"], checked["problems"]
+    assert checked["metrics"] == ["ran_logs", "throughput", "rtt"]
+    assert sorted(checked["targets"]) == ["amf (amf)", "gnb (gnb)", "smf (smf)", "upf (upf)"]
+    deployed = await ended(server, await call(server, "deploy_monitoring", profile=short))
+    assert deployed["state"] == "done", deployed["error"]
+    deployed_profile = tools.monitoring.deployment_model.monitoring
+    assert deployed_profile.metrics.rtt.packet_pairing
+    assert deployed_profile.metrics.ngap is None
+    assert {target.component: target.metrics_port for target in deployed_profile.targets} == {
+        "amf": 9090,
+        "smf": 9090,
+        "upf": 9090,
+        "gnb": None,  # an OAI gNB exports nothing without ran_kpis
+    }
+
+
+@pytest.mark.parametrize(
+    ("ran", "layout", "metrics", "targets"),
+    [
+        (
+            "oai",
+            "cucp-cuup-2du",
+            {"ran": {"ran_kpis": True}},
+            {"cucp": None, "cuup": "gnb", "du01": None, "du02": None},
+        ),
+        ("oai", "cucp-cuup-2du", {"ran": {"ran_kpis": False}}, {"cuup": "gnb"}),
+        ("ocudu", "cu-du", {"ran": {"ran_kpis": {}}}, {"cu": "gnb"}),  # NADOR finds OCUDU's KPIs by itself
+    ],
+)
+def test_the_usual_targets_follow_the_ran_s_split(ran, layout, metrics, targets):
+    model = network(ran=ran, layout=layout).deployment_model
+    found = [target for target in monitoring_tools._usual_targets(model, metrics) if target["category"] == "ran"]
+    assert {target["component"]: target.get("role") for target in found} == targets
+    assert all(
+        target.get("metrics_port") == (9090 if ran == "oai" and metrics["ran"]["ran_kpis"] else None)
+        for target in found
+    )
+
+
+async def test_a_short_profile_says_what_it_cannot_do(tmp_path):
+    files = ifran_files(tmp_path)
+    server = build_server(undeployed(tmp_path, **files))
+    (unknown,) = (await call(server, "check_profile", profile="metrics: [latency]"))["problems"]
+    assert unknown.startswith("metrics: unknown metric 'latency'; metrics: ran_kpis, csi")
+    model = yaml.safe_load(files["ifran_model_file"].read_text())
+    model["core"]["components"]["upf"]["multus"] = {"enabled": True}
+    files["ifran_model_file"].write_text(yaml.safe_dump(model))
+    (multus,) = (await call(server, "check_profile", profile="metrics: [throughput]"))["problems"]
+    assert multus == "targets: upf uses Multus: write the targets, with the interface to capture on"
 
 
 async def test_ran_kpis_on_an_oai_ran_deployed_without_nador_s_charts_asks_to_deploy_it_again_with_them(tmp_path):

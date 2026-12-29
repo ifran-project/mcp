@@ -1,7 +1,8 @@
 ---
+# -e fails when the VF has no driver, while -f prints the path anyway
 - name: Read current VF driver
   ansible.builtin.command:
-    argv: [readlink, -f, "{{ fhi72_vf.stdout }}/driver"]
+    argv: [readlink, -e, "{{ fhi72_vf.stdout }}/driver"]
   register: fhi72_driver
   changed_when: false
   failed_when: false

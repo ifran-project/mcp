@@ -2,6 +2,9 @@
 
 The settings are in the deployment model, under ``miscellaneous.fronthaul``, by RU. ``prepare`` runs the example's
 Ansible roles with what it derives from them and from the network; the chart then reads ``derived_fhi72_params``.
+
+TEMPORARY: this method will change. The preparation is here, with a copy of the example's roles, only because IFRAN's
+package does not have it; it leaves this server once IFRAN has a design for it.
 """
 
 from collections.abc import Iterator
@@ -104,13 +107,28 @@ def check(metamodel: MetaModel, model: DeploymentModel) -> tuple[list[str], list
 
 
 def not_prepared(metamodel: MetaModel, model: DeploymentModel) -> list[str]:
-    """The RUs to prepare before the RAN is deployed: our chart reads what ``prepare`` derives."""
-    prepared = (model.miscellaneous or {}).get("derived_fhi72_params") or {}
+    """The RUs to prepare before the RAN is deployed: never prepared, or prepared before their settings changed."""
     return [
         component.config.ru
         for _, component, deployed in cells(metamodel, model)
-        if has_our_chart(deployed) and not deployed.is_installed and deployed.node_name not in prepared
+        if has_our_chart(deployed)
+        and not deployed.is_installed
+        and not _is_prepared(metamodel, model, component.config.ru)
     ]
+
+
+def _is_prepared(metamodel: MetaModel, model: DeploymentModel, ru: str) -> bool:
+    """Whether ``prepare`` succeeded for the RU, with the settings that the network has now."""
+    done = model.miscellaneous or {}
+    try:
+        node = _cell_of(metamodel, model, ru)[2].node_name
+        return (
+            node in (done.get("derived_fhi72_params") or {})
+            and done["fhi72_params"][node] == host_params(metamodel, model, ru)
+            and done["ru_config"][ru] == ru_config(metamodel, model, ru)
+        )
+    except (ToolError, KeyError):  # settings that prepare refuses, or that it never saved
+        return False
 
 
 def forget_preparation(model: DeploymentModel, nodes: list[str]) -> None:
@@ -130,6 +148,7 @@ async def prepare(manager: MiscellaneousManagement, ru: str) -> dict[str, str]:
         raise ToolError(f"{node} is not in the Kubernetes cluster: ifran_deploy(layer='kubernetes') first")
     if not radio.is_provisioned:
         raise ToolError(f"{ru} is not provisioned: ifran_provision it first")
+    forget_preparation(model, [node])  # until this one succeeds
     kept = model.miscellaneous or {}
     model.miscellaneous = kept | {
         "fhi72_params": (kept.get("fhi72_params") or {}) | {node: host_params(metamodel, model, ru)},

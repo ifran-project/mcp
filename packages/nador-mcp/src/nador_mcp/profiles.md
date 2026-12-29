@@ -6,7 +6,7 @@ A profile says what NADOR collects and from which network functions. Write it as
 ## Which metrics
 
 **Ask the user which metrics they want**, or take them from the experiment they describe, and turn on only those.
-Every other metric is `false`: with none on, NADOR deploys only its base (Prometheus, Grafana and their wiring), and
+With none on, NADOR deploys only its base (Prometheus, Grafana and their wiring), and
 `nador_set_metric` adds a metric later, when asked. Don't copy the example's choice.
 
 ## When
@@ -29,23 +29,39 @@ The order matters, so plan it with the user before IFRAN deploys anything. Check
    layers one by one rather than `layer="network"`, and the UEs after the monitoring. If UEs are already attached,
    the check warns: removing and deploying them again recreates their pods, so ask the user first.
 
+## The short profile
+
+The metrics are enough, by name:
+
+```yaml
+metrics: [rtt, throughput, ran_kpis]
+```
+
+- **Every other metric is off**, and the options left out take their defaults. To set some, write
+  `- rtt: {packet_pairing: true}` in the list.
+- **Without `targets`**, NADOR watches every AMF, SMF and UPF, and the gNB, CU or CU-UP that carries N3, plus the whole
+  OAI RAN with `ran_kpis`. Write the targets for anything else, such as components with Multus.
+- `ran_logs`, `core_logs` and `host_logs` are the three `logs` metrics below.
+
+The check answers with the metrics and the targets it would deploy: show them to the user.
+
 ## Layout
+
+The rest of a profile is optional:
 
 ```yaml
 namespace: monitoring                    # where NADOR's releases go
-node_name: node4                         # optional: the node for Prometheus, Grafana and Loki
+node_name: node4                         # the node for Prometheus, Grafana and Loki
 kubeconfig: /etc/kubernetes/admin.conf
-metrics: {...}                           # what to collect, by group: every metric written out
+metrics: {...}                           # what to collect: names, or by group as below
 targets: [...]                           # the network functions to watch
 ```
 
 ## Metrics
 
-**Every metric is written out**, under its group. `false` leaves it out; a metric without options is turned on with
-`true`; a metric with options is turned on by writing **all** its options, defaults included. A missing metric or
-option is a problem, and the check says what to write (`list every option, e.g. ngap: {port: 9102}`).
+Metrics can also be written by group: `true` or its options turn a metric on, and `false` or nothing leaves it off.
 
-| Group | Metric | What | Options to write |
+| Group | Metric | What | Options, with their defaults |
 | --- | --- | --- | --- |
 | `ran` | `ran_kpis` | OAI or OCUDU RAN KPIs (needs RAN settings) | `{ocudu_port: 8001}`: the port is OCUDU's only; OAI's KPIs come from NADOR's parser, with the default |
 | `ran` | `csi` | Uplink channel per UE, RB, antenna (needs RAN settings) | `{components: [], srs_period_ms: 40, granularity: rb, subcarrier_sampling: 1, antennas: all, ports: all, output_dir: null}` |
@@ -95,42 +111,25 @@ targets:
 - Split RANs: the `gnb` role goes on the component that carries N3 (the CU, or the CU-UP); several gNB or UPF targets
   are fine.
 
-## Example: Open5GS core, monolithic OAI gNB in RFsim, metrics the user asked for
+## Example: everything written
 
-An example of the format, not a choice to copy: here the user asked for session-setup times, throughput, RTT,
-the RAN's KPIs, the logs and the nodes' metrics. With `ran_kpis` on, the OAI gNB's target has `metrics_port: 9090`.
+An example of the format, not a choice to copy: an Open5GS core and a monolithic OAI gNB, for a user who asked for
+session-setup times, throughput, RTT, the RAN's KPIs and the nodes' metrics.
 
 ```yaml
 namespace: monitoring
 node_name: node4
-kubeconfig: /etc/kubernetes/admin.conf
 metrics:
   ran:
-    ran_kpis: {ocudu_port: 8001}
-    csi: false
-    split_signaling: false
-    logs: true
+    ran_kpis: true
   core:
-    ngap: {port: 9102}
-    pfcp: {port: 9104}
+    ngap: true
+    pfcp: true
     throughput: {on_demand: false}
-    upf_transit: false
-    ue_mapper_coverage: false
-    logs: true
   e2e:
-    rtt: {on_demand: false, at: [gnb, upf], packet_pairing: false, debug: false, imsis: [], slices: []}
-    n3_one_way: false
-    user_plane_paths: false
+    rtt: {at: [gnb, upf], packet_pairing: false}
   host:
     node_metrics: true
-    logs: true
-    scheduler_wait: false
-    kernel_drops: false
-    attributed_drops: false
-    network_queues: false
-    socket_counters: false
-    tcp_flows: false
-    measurement_quality: false
 targets:
 - {category: core, component: amf, role: amf, container: amf, interface: eth0, metrics_port: 9090}
 - {category: core, component: smf, role: smf, container: smf, interface: eth0, metrics_port: 9090}

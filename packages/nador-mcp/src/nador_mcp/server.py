@@ -31,8 +31,8 @@ deploys and changes it. Read the nador://network and nador://profile resources f
 The user says what they want to see, not how: work out the steps and their order yourself, and ask only for what you
 cannot know, such as which metrics.
 With no monitoring deployed yet, ask the user which metrics to collect (or take them from the experiment they
-describe): never turn metrics on that nobody asked for. Write a profile following nador://guide/profiles for the
-network of nador://network, with those metrics and every other off, check it with nador_check_profile until it finds
+describe): never turn metrics on that nobody asked for. Write a profile with those metrics only, such as
+metrics: [rtt, throughput] (nador://guide/profiles has the rest), check it with nador_check_profile until it finds
 no problem, then deploy it with nador_deploy_monitoring, and follow it with nador_get_actions(action=...,
 wait_seconds=100). The order with IFRAN: settings ran_kpis or csi need before the RAN is deployed, the monitoring
 after the RAN and before the UEs, so its sniffers see them attach; show the user that plan before acting.
