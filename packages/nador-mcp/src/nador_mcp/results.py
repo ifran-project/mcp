@@ -134,6 +134,7 @@ class TrafficTest(BaseModel):
 
     test: str
     seconds: int
+    options: str = Field(description="The iperf3 options it ran with, besides those of every test")
     address: str = Field(description="The UE's tunnel address the test ran from")
     saved: str | None = Field(description="The report file in the experiment run, if one was given")
     ended_section: str | None = Field(
@@ -141,7 +142,9 @@ class TrafficTest(BaseModel):
     )
     sent_mbps: float | None = None
     received_mbps: float | None = None
-    retransmits: int | None = None
+    retransmits: int | None = Field(default=None, description="TCP only")
+    lost_percent: float | None = Field(default=None, description="UDP only")
+    jitter_ms: float | None = Field(default=None, description="UDP only")
     error: str | None = Field(default=None, description="iperf3's error, if the test failed")
 
 

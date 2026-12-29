@@ -18,6 +18,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - `nador-mcp`: a profile can be as short as `metrics: [rtt, throughput]`. The other metrics are off, the options left out
   take their defaults, and the targets are found in the network.
+- `ifran-mcp`: `ifran_ping` takes `options` of ping, such as the interval and the size, and up to 1000 requests.
+- `nador-mcp`: `nador_run_traffic` takes iperf3 `options`, such as the number of streams or UDP at a bitrate, and gives
+  UDP's loss and jitter. By default it uses 4 TCP streams instead of one. It needs the NADOR version whose `Iperf` takes
+  them.
 - `ifran-mcp`: `ifran_prepare_fronthaul` prepares a Benetel RU and the machine of its gNB or DU with the Ansible roles of
   IFRAN's `examples/benetel`. The RAN is refused until it is done, and again when the radio settings change after it.
 - `ifran-mcp`: an OAI gNB or DU on an O-RAN 7.2 RU gets a chart with the fronthaul of IFRAN's example and the metrics

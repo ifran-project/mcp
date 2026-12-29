@@ -639,6 +639,7 @@ async def test_a_metric_is_deployed_and_removed_on_the_running_monitoring(ansibl
 
 class FakeIperf:
     managers = []
+    options = []
     pause = 0.0  # seconds the setup and each server start take
 
     def __init__(self, manager, clients):
@@ -655,7 +656,8 @@ class FakeIperf:
     async def serve(self, port):
         await asyncio.sleep(self.pause)
 
-    async def client(self, client, direction, duration, port):
+    async def client(self, client, direction, duration, port, *options):
+        self.options.append(options)
         gate = getattr(type(self), "gate", None)
         if gate is not None:
             await gate.wait()
@@ -699,11 +701,14 @@ async def test_traffic_runs_from_the_ues_and_is_recorded_in_the_experiment(tmp_p
     assert test == {
         "test": "ue1_downlink_1",
         "seconds": 5,
+        "options": "--parallel 4",
         "address": "10.45.0.2",
         "saved": None,
         "sent_mbps": 100.0,
         "received_mbps": 98.77,
         "retransmits": 3,
+        "lost_percent": None,
+        "jitter_ms": None,
         "error": None,
         "ended_section": None,
     }
@@ -770,8 +775,8 @@ async def test_a_test_section_holds_the_traffic_only_not_the_iperf3_setup(tmp_pa
 class TimedIperf(FakeIperf):
     """iperf3 with a report that times the test: it started at T0 and lasted 20 s."""
 
-    async def client(self, client, direction, duration, port):
-        report = await super().client(client, direction, duration, port)
+    async def client(self, client, direction, duration, port, *options):
+        report = await super().client(client, direction, duration, port, *options)
         report["start"] = {"timestamp": {"timesecs": 1_700_000_005}}
         report["end"]["sum_sent"]["end"] = 20.0
         return report
@@ -790,6 +795,46 @@ async def test_a_test_section_is_the_traffic_as_iperf3_times_it(tmp_path, http, 
     events = [json.loads(line) for line in (tmp_path / experiment / "timeline_events.jsonl").read_text().splitlines()]
     when = {e["phase"]: e["epoch"] for e in events if e["name"] == test["test"]}
     assert when == {"start": 1_700_000_005.0, "end": 1_700_000_025.0}
+
+
+async def test_traffic_takes_iperf3_s_options_and_gives_udp_s_loss(tmp_path, monkeypatch):
+    class UdpIperf(FakeIperf):
+        async def client(self, *args):
+            report = await super().client(*args)
+            report["end"]["sum"] = {"lost_percent": 1.234, "jitter_ms": 0.63539}
+            return report
+
+    monkeypatch.setattr(traffic_tools, "Iperf", UdpIperf)
+    monkeypatch.setattr(traffic_tools, "UEManagement", UEManagement)
+    server = nador(runs=tmp_path)
+    traffic = {"clients": ["ue1"], "directions": ["downlink"], **TEST}
+    (test,) = (await call(server, "run_traffic", **traffic, options={"udp": True, "bitrate": "50M"}))["tests"]
+    assert FakeIperf.options[-1] == ("--parallel", "1", "--udp", "--bitrate", "50M")
+    assert (test["options"], test["lost_percent"], test["jitter_ms"]) == (
+        "--parallel 1 --udp --bitrate 50M",
+        1.23,
+        0.635,
+    )
+    await call(server, "run_traffic", **traffic, options={"parallel": 8, "set_mss": 1200, "no_delay": True})
+    assert FakeIperf.options[-1] == ("--parallel", "8", "--set-mss", "1200", "--no-delay")
+
+
+@pytest.mark.parametrize(
+    "options", [{"logfile": "/etc/passwd"}, {"file": "/etc/shadow"}, {"congestion": "bbr --file x"}, {"bitrate": "-1"}]
+)
+async def test_traffic_refuses_what_is_not_a_safe_iperf3_option(tmp_path, monkeypatch, options):
+    monkeypatch.setattr(traffic_tools, "Iperf", FakeIperf)
+    ran = len(FakeIperf.options)
+    await error(nador(runs=tmp_path), "run_traffic", clients=["ue1"], directions=["downlink"], options=options, **TEST)
+    assert len(FakeIperf.options) == ran
+
+
+def test_the_seconds_iperf3_omits_are_not_in_the_section():
+    report = {
+        "start": {"timestamp": {"timesecs": 100}, "test_start": {"omit": 3}},
+        "end": {"sum_sent": {"end": 10.0}},
+    }
+    assert traffic_tools._iperf_time_window(report) == (103.0, 113.0)
 
 
 async def test_iperf3_is_set_up_again_when_ifran_changes_the_network(tmp_path, monkeypatch):
@@ -836,8 +881,8 @@ async def test_a_long_batch_runs_in_the_background_and_holds_the_experiment(tmp_
     gate.set()
     done = await ended(server, {"action": started["action"]})
     assert done["output"] == {
-        "ue1_downlink_1": "sent 100.0 Mb/s, received 98.77 Mb/s, retransmits 3",
-        "ue2_downlink_2": "sent 100.0 Mb/s, received 98.77 Mb/s, retransmits 3",
+        "ue1_downlink_1": "sent 100.0 Mb/s, received 98.77 Mb/s, retransmits 3 (--parallel 4)",
+        "ue2_downlink_2": "sent 100.0 Mb/s, received 98.77 Mb/s, retransmits 3 (--parallel 4)",
     }
     run = await call(server, "finish_experiment", experiment=experiment)
     assert run["iperf"][0].startswith("ue1_downlink_1")

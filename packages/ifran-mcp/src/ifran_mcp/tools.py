@@ -38,7 +38,7 @@ from ifran.utils.utils import deep_merge
 from mcp.server.mcpserver.exceptions import ToolError
 from metamodel_3gpp.models.metamodel import MetaModel
 from metamodel_3gpp.models.ue import UEType
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ifran_mcp import credentials, fronthaul, networks
 from ifran_mcp.actions import ActionRunner, archive_with_time, why_it_failed, write_atomically
@@ -59,6 +59,7 @@ MANAGERS: dict[str, type[BaseManagement]] = {
     "ues": UEManagement,
 }
 MODELS = ("metamodel", "deployment_model")
+MAX_PING_SECONDS = 300  # one action runs at a time: a ping must not hold the others for long
 MAX_OUTPUT = 20_000  # characters of a command's output kept for each machine
 UENames = Annotated[list[str] | None, Field(default=None, description="The UEs to act on; all of them when not given")]
 MetamodelYAML = Annotated[str, Field(description="The metamodel (YAML): what the network is")]
@@ -68,6 +69,29 @@ NO_NETWORK = (
     "No network yet: read ifran://guide/networks, write a metamodel and a deployment model, check them with "
     "ifran_check_network, then make them the network with ifran_new_network"
 )
+
+
+class PingOptions(BaseModel):
+    """Options of ping that a UE's ping may set."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    interval: float | None = Field(
+        default=None, ge=0.01, le=10, description="Seconds between requests, 1 by default; below 0.2 may need root"
+    )
+    size: int | None = Field(default=None, ge=0, le=65507, description="Bytes of data in each request, 56 by default")
+    timeout: int | None = Field(default=None, ge=1, le=60, description="Seconds to wait for a reply")
+    ttl: int | None = Field(default=None, ge=1, le=255, description="Time to live of the packets")
+    tos: int | None = Field(default=None, ge=0, le=255, description="Type of service: 4 times the DSCP value")
+    quiet: bool = Field(default=False, description="Only the summary: loss, and min, average, max round-trip time")
+
+    def arguments(self) -> list[str]:
+        """The options as ping takes them on its command line."""
+        flags = {"interval": "-i", "size": "-s", "timeout": "-W", "ttl": "-t", "tos": "-Q"}
+        arguments = ["-q"] if self.quiet else []
+        for name, value in self.model_dump(exclude_none=True, exclude={"quiet"}).items():
+            arguments += [flags[name], str(value)]
+        return arguments
 
 
 class IfranTools:
@@ -548,7 +572,8 @@ class IfranTools:
                 "oaitun_ue1; found on each UE when not given",
             ),
         ] = None,
-        count: Annotated[int, Field(ge=1, le=60, description="Echo requests to send, one a second")] = 5,
+        count: Annotated[int, Field(ge=1, le=1000, description="Echo requests to send, one a second by default")] = 5,
+        options: Annotated[PingOptions | None, Field(description="ping's own options")] = None,
     ) -> Action:
         """Ping an address from UEs, through their 5G session: containerized UEs in their pod, COTS ones over SSH.
 
@@ -556,6 +581,9 @@ class IfranTools:
         ifran_get_actions gives what ping printed on each UE, or says that it failed there.
         """
         over_ssh, in_pods = self._command_targets("ues", ues)
+        chosen = options or PingOptions()
+        if count * (chosen.interval or 1) > MAX_PING_SECONDS:
+            raise ToolError(f"This ping would last over {MAX_PING_SECONDS} s: lower count or options.interval")
 
         async def run(base: BaseManagement) -> dict[str, str]:
             """Ping from every UE; one that fails does not hide the others."""
@@ -572,13 +600,14 @@ class IfranTools:
                     through = interface or _session_interface(
                         await on_ue("ip", "-o", "-4", "addr"), networks.ue_address_pools(base.metamodel, ue)
                     )
-                    return await on_ue("ping", "-I", through, "-c", str(count), destination)
+                    return await on_ue("ping", "-I", through, "-c", str(count), *chosen.arguments(), destination)
                 except Exception as exc:  # IFRAN's error has what Ansible or ping printed
                     return f"failed: {why_it_failed(exc)}"
 
             return dict(zip(ues, await asyncio.gather(*map(ping_from, ues)), strict=True))
 
         arguments = {"ues": ues, "destination": destination, "interface": interface, "count": count}
+        arguments["options"] = chosen.model_dump(exclude_defaults=True)
         return self._start_action("ping", arguments, BaseManagement, run)
 
     async def run_command(

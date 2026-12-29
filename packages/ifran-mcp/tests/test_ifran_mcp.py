@@ -621,6 +621,18 @@ async def test_ping_needs_no_allowed_commands_and_reports_each_ue(tools, monkeyp
     assert ended["output"]["sim_ue2"] == "failed: ping: SO_BINDTODEVICE oaitun_ue1: No such device"
 
 
+async def test_ping_takes_options(tools, monkeypatch):
+    monkeypatch.setitem(mcp_tools.MANAGERS, "ues", FakePings)
+    monkeypatch.setattr(tools, "_command_targets", lambda _target, names: ([], {"ues": names}))
+    options = {"interval": 0.2, "size": 1000, "quiet": True}
+    arguments = {"ues": ["sim_ue"], "destination": "11.1.1.1", "interface": "tun0", "count": 1000, "options": options}
+    async with Client(build_server(tools)) as client:
+        started = await client.call_tool("ifran_ping", arguments)
+        await until_ended(client, started.structured_content["action"])
+    ((_, called),) = CALLS
+    assert called["command"] == ["ping", "-I", "tun0", "-c", "1000", "-q", "-i", "0.2", "-s", "1000", "11.1.1.1"]
+
+
 ADDRESSES = """\
 1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
 3: eth0    inet 10.244.1.7/24 brd 10.244.1.255 scope global eth0\\       valid_lft forever preferred_lft forever
@@ -659,7 +671,11 @@ async def test_ping_finds_the_interface_of_each_ue_s_session(tools, monkeypatch)
         {"destination": "11.1.1.1;reboot"},
         {"interface": "-f"},
         {"interface": "tun0 -f"},
-        {"count": 61},
+        {"count": 1001},
+        {"count": 301},
+        {"count": 100, "options": {"interval": 10}},
+        {"options": {"interval": "0.2 -f"}},
+        {"options": {"flood": True}},
     ],
 )
 async def test_ping_refuses_unknown_ues_and_anything_but_a_ping(tools, wrong):
